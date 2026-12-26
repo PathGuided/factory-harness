@@ -1,6 +1,7 @@
 // The functions the Rust harness calls. Each takes and returns plain JSON values.
 // `scripts/update-engine.sh` bundles this file with Modulator and the decision-request checker.
 import { startModulator } from '@modulator/src/harness/modulator.mjs';
+import { changedFiles, compact, compactAt, isTooLong, noteRequest } from '@modulator/src/harness/compaction.mjs';
 import { parseSession } from '@modulator/src/harness/saved-session.mjs';
 import { checkRequest } from '@decision-requests/src/request.mjs';
 
@@ -24,7 +25,10 @@ export async function start({ saved, tools, ...options }) {
     onDelivery: (event, actions, outcomes) => deliveries.push({ event: event.type, actions, outcomes }),
     onWarning: warning => warnings.push(String(warning)),
   });
-  return { startText: session.startText, unrestoredChecks: session.unrestoredChecks, limits: session.parentLimits };
+  return {
+    startText: session.startText, unrestoredChecks: session.unrestoredChecks, limits: session.parentLimits,
+    noteRequest: noteRequest('build'),
+  };
 }
 
 export async function turnStart() { await session.controller.onTurnStart(); }
@@ -49,6 +53,43 @@ export async function finish({ brief, requirements }) {
     refused: Boolean(attempt.refused), stopped: Boolean(attempt.stopped), reason: attempt.reason ?? null,
     openGates: attempt.refused ? [] : session.openGates(),
   };
+}
+
+/** The context size at which to shorten the conversation, or null without a known window. */
+export async function shortenAt({ window, tokens }) {
+  const at = compactAt(window, tokens);
+  return Number.isFinite(at) ? Math.floor(at) : null;
+}
+
+export async function tooLong(reason) { return isTooLong(reason); }
+
+/** Replace older steps with a record of them. Returns null when nothing can go. */
+export async function shorten({ messages, window, note, cwd, startCommit }) {
+  // Modulator calls the decision tool "ask". Only use that name while it
+  // records old steps. Recent calls must keep the name sent to the model.
+  const decisions = messages.flatMap(message => message.role === 'assistant'
+    ? message.content.filter(block => block.type === 'toolCall' && block.name === 'request_decision') : []);
+  for (const call of decisions) call.name = 'ask';
+  const result = compact(messages, { window, note, changed: changedFiles(cwd, startCommit) });
+  for (const call of decisions) call.name = 'request_decision';
+  if (!result) return null;
+  // The most recent results may have been cut to a per-tool allowance.
+  // Operator answers must survive in full, even in a batch of long results.
+  const answers = new Map(messages
+    .filter(message => message.role === 'toolResult' && message.toolName === 'request_decision')
+    .map(message => [message.toolCallId, message.content]));
+  for (const message of result.inserted) {
+    if (message.role === 'toolResult' && answers.has(message.toolCallId)) {
+      message.content = answers.get(message.toolCallId);
+    }
+  }
+  const entries = list => () => list.map(message => ({ type: 'message', message }));
+  // Rules may repeat the reminders that are gone.
+  session.controller.onSessionCompact({}, {
+    sessionManager: { getEntries: entries(messages), buildContextEntries: entries(result.messages) },
+  });
+  const { inserted, kept, steps, leftOut, tokens } = result;
+  return { inserted, kept, steps, leftOut, tokens };
 }
 
 export async function cancel({ kind, reason }) {

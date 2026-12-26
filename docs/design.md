@@ -31,6 +31,14 @@ After each turn, the changed files are saved as a Git commit under `refs/factory
 
 A tool call that was running when the process died gets a result that says so. The harness does not repeat it, because it may have had an effect.
 
+## Shortening a long conversation
+
+Modulator decides what stays, so its own harness and this one behave the same. The Rust side asks the agent for its note, calls the engine, and saves the result as a `compaction` event. The event contains the new messages, not a recipe for them, so a resumed run sends exactly what the model saw before.
+
+The full conversation is still in the log. On `resume`, Modulator rebuilds its state from all of it, and the model gets the shortened one.
+
+A provider may number tool calls from zero in each reply. The harness remembers every ID of the run, because an ID that is no longer visible can still be in the log.
+
 ## Waiting for a decision
 
 A waiting process costs a container but answers fast. A stopped one costs nothing but must be started again. So the harness does both: it saves the run first, waits for a limited time, and then exits. The supervisor that started it decides where the run folder lives and when to resume.

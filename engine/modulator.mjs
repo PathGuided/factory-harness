@@ -132,6 +132,7 @@ var MODEL_GROUPS = deepFreeze({
   }
 });
 var CANONICAL_PHASES = deepFreeze(["chat", "build", "review", "repair"]);
+var ISOLATED_REVIEW_PHASE = "isolated-review";
 var EVENT_TYPES = deepFreeze(["start", "tool_call", "tool_result", "finish"]);
 var EVENT_TYPE_SET = new Set(EVENT_TYPES);
 var FINISH_STATUSES = deepFreeze(["attempt", "accepted", "cancelled", "timeout"]);
@@ -6544,8 +6545,25 @@ function readSmallFileInsideCheckout(root, targetPath, maxBytes = MAX_SMALL_CONF
     return null;
   }
 }
+function projectNodeVersion(cwd, { execPath = process.execPath, version = process.version } = {}) {
+  if (/^node(?:\.exe)?$/i.test(basename3(execPath)))
+    return version;
+  try {
+    const out = execFileSync("node", ["--version"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true
+    }).trim();
+    return /^v\d+\.\d+\.\d+\S{0,40}$/.test(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
 function startFacts(cwd, git) {
-  const state = [`node ${process.version}`, ...git?.branch ? [`git ${git.dirty ? "dirty" : "clean"} on ${git.branch}`] : []].join("; ");
+  const node = projectNodeVersion(cwd);
+  const state = [...node ? [`node ${node}`] : [], ...git?.branch ? [`git ${git.dirty ? "dirty" : "clean"} on ${git.branch}`] : []].join("; ");
   const checks = describeChecks(cwd, readSmallFileInsideCheckout, { maxBytes: MAX_START_FACTS_BYTES - Buffer.byteLength(state) - 1 });
   return [state, checks].filter(Boolean).join(`
 `);
@@ -13102,6 +13120,16 @@ function mapCompletionFindingsToV2(findings) {
     };
   });
 }
+function parseModelJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    const repaired = text.replace(/\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\/g, (match) => match === "\\" ? "\\\\" : match);
+    if (repaired === text)
+      throw error;
+    return JSON.parse(repaired);
+  }
+}
 function parseFinalMessage(message) {
   if (message.stopReason !== "stop" || !Array.isArray(message.content) || message.content.some((b) => b?.type === "toolCall"))
     return null;
@@ -13109,7 +13137,7 @@ function parseFinalMessage(message) {
 `).trim();
   const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text);
   try {
-    return JSON.parse(fence?.[1] ?? text);
+    return parseModelJson(fence?.[1] ?? text);
   } catch {
     return null;
   }
@@ -13654,11 +13682,11 @@ function formatModelLabel(model) {
   }
   return "unknown-model";
 }
-function defaultPhaseForRole(role) {
+function defaultPhaseForRole(role, reviewDepth = 0) {
   if (role === "build")
     return "build-1";
   if (role === "review")
-    return "review-1";
+    return reviewDepth > 0 ? ISOLATED_REVIEW_PHASE : "review-1";
   return "chat";
 }
 function detectOpenObligations(engine, sessionId) {
@@ -13735,7 +13763,7 @@ function createPiHookController({
   let sessionCwd = cwd;
   let sessionId = sanitizeSessionId("pi-session");
   let role = ROLE_SET.has(initialRole) ? initialRole : "chat";
-  let phase = defaultPhaseForRole(role);
+  let phase = defaultPhaseForRole(role, reviewDepth);
   let model = "unknown-model";
   let startedAtMs = clock();
   let turn = 0;
@@ -13989,7 +14017,7 @@ function createPiHookController({
       };
     }
     role = next;
-    phase = defaultPhaseForRole(role);
+    phase = defaultPhaseForRole(role, reviewDepth);
     verdictRefused = false;
     if (role === "build" && pausedAt) {
       const now = markHead(sessionCwd);
@@ -14023,7 +14051,7 @@ function createPiHookController({
     sessionId = sanitizeSessionId(rawSessionId);
     if (event.role && ROLE_SET.has(event.role)) {
       role = event.role;
-      phase = defaultPhaseForRole(role);
+      phase = defaultPhaseForRole(role, reviewDepth);
     }
     if (event.phase)
       phase = sanitizePhase(event.phase, phase);
@@ -19085,6 +19113,7 @@ var TEAM_EXAMPLE_DETECTORS = Object.freeze([
 
 // @modulator/src/detectors/universal-build.mjs
 import { createHash as createHash9 } from "node:crypto";
+var RE_READS_DIFF = /\bgit\b[^;&|\n]*\s(?:diff|show)\b/;
 function observedTestRevision(event) {
   if (hasMissingObservation(event, ["git"]))
     return null;
@@ -19441,7 +19470,7 @@ var UNIVERSAL_BUILD_DETECTORS = Object.freeze([
   }),
   Object.freeze({
     name: "long_shell_output",
-    description: "Matches verbose shell tool outputs exceeding `min_lines` or `min_bytes`.",
+    description: "Matches verbose shell tool outputs exceeding `min_lines` or `min_bytes`, except the diff that a reviewer reads.",
     events: ["tool_result"],
     supportsExpect: false,
     params: {
@@ -19450,6 +19479,8 @@ var UNIVERSAL_BUILD_DETECTORS = Object.freeze([
     },
     run: (event, _state, paramsOrOrigin) => {
       if (!SHELL_TOOLS.has(event?.tool))
+        return detectorResult(false);
+      if (event.role === "review" && RE_READS_DIFF.test(event.command ?? ""))
         return detectorResult(false);
       const params = extractParams(paramsOrOrigin);
       const hasLines = typeof params.min_lines === "number";
@@ -22319,7 +22350,7 @@ function resolvePacks(packInputs, options = {}) {
     if (existing) {
       existing.disabled = true;
       existing.disabledBy = disabledSource;
-      existing.disabledReason = `explicitly disabled via ${disabledSource}`;
+      existing.disabledReason = disabledSource === "adapter" && options.builtInRules?.[targetId] || `explicitly disabled via ${disabledSource}`;
     } else {
       explain.push({
         rule_id: targetId,
@@ -22666,6 +22697,188 @@ async function startModulator({
   };
 }
 
+// @modulator/src/harness/compaction.mjs
+import { execFileSync as execFileSync3 } from "node:child_process";
+var CHARS_PER_TOKEN = 3;
+var ASSUMED_WINDOW = 128000;
+var START_AT = 0.8;
+var LAST_STEP_MAX = 0.25;
+var RECORD_MAX = 0.25;
+var RECENT_MAX = 0.1;
+var RECENT_MAX_TOKENS = 20000;
+var SHORT_OUTPUT = 500;
+var THOUGHT_END = 300;
+var COMMAND = 400;
+var MAX_FILES = 60;
+var MARK = "[harness] Older steps of this conversation were shortened";
+var LEFT_OUT = /The oldest (\d+) steps were left out/;
+var HOW_TO_READ = `It had reached the model's context limit. The task above is complete and unchanged.
+Below are your own words, the last part of longer thoughts, and your tool calls in order, with results of up to ${SHORT_OUTPUT} characters. Longer results and the text of edits were removed.
+This shows what you said and did at the time. It does not prove how things are now: the files do. Read a file or run a command again when you need what it showed.`;
+var TEXT = {
+  build: {
+    note: `Write a note to yourself, in at most 400 words:
+1. The requirements of the task: which are done, in progress and not started. For each one that is done, name the file or the check that shows it.
+2. Decisions you made that the task left open, and why.
+3. Approaches you rejected, and what showed that they do not work.
+4. What you were doing just now, and the next step.`,
+    end: "Before you report, check each requirement of the task against the code, including what it says not to do and how it wants the work done."
+  },
+  review: {
+    note: `Write a note to yourself, in at most 400 words:
+1. The requirements of the task: which are met, not met and not checked yet.
+2. Problems you confirmed, each with its file, line and evidence.
+3. Suspicions you ruled out, and what ruled them out.
+4. What you were checking just now, and what is left.`,
+    end: "Before you give your verdict, make sure that every requirement is checked and that each problem is still in the code."
+  }
+};
+var noteRequest = (role) => `[harness] This conversation is nearly as long as the model accepts, so older steps will be shortened after your reply. The task stays complete. Results of commands, the text of edits and most of your reasoning go.
+Do not call a tool now. ${TEXT[role].note}
+Write "not checked" where you have not seen it in a file or in command output.`;
+var blocksOf = ({ content }) => typeof content === "string" ? [{ type: "text", text: content }] : content;
+var isRecord = (message) => message?.role === "user" && Array.isArray(message.content) && message.content.length >= 2 && message.content[0].text?.startsWith(MARK) && message.content.at(-1).text?.startsWith("[harness] The latest steps follow");
+function sizeOf(message) {
+  return blocksOf(message).reduce((sum, { type, text, thinking, arguments: input }) => sum + (type === "image" ? 4000 : (text ?? thinking ?? JSON.stringify(input ?? "")).length), 0);
+}
+var totalSize = (messages) => messages.reduce((sum, message) => sum + sizeOf(message), 0);
+var estimateTokens2 = (messages) => Math.ceil(totalSize(messages) / CHARS_PER_TOKEN);
+function compactAt(window, tokensAfterLast = 0) {
+  return window ? Math.max(window * START_AT, tokensAfterLast + window * RECENT_MAX) : Infinity;
+}
+function isTooLong(error) {
+  return !/rate limit|too many requests|per minute/i.test(error) && /context.{0,20}(length|window|size)|(prompt|input|request|body).{0,30}too (long|large)|maximum (prompt|input|allowed)|too many tokens|token limit|request_too_large|reduce the length|exceeds the limit of \d|\b413\b/i.test(error);
+}
+function changedFiles(cwd, base = "HEAD") {
+  const git = (...args) => execFileSync3("git", args, {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "ignore"]
+  }).split(`
+`).filter((line) => line.trim());
+  const cut = (lines) => lines.length > MAX_FILES ? [...lines.slice(0, MAX_FILES), ` ... and ${lines.length - MAX_FILES} more`] : lines;
+  try {
+    const added = git("ls-files", "--others", "--exclude-standard", "--full-name", ":/");
+    return [...cut(git("diff", "--stat=120", base)), ...cut(added.map((path) => ` ${path} (new)`))].join(`
+`);
+  } catch {
+    return null;
+  }
+}
+var tail = (text, length) => text.slice(-length).toWellFormed();
+var cutMiddle = (text, max) => text.length <= max ? text : `${text.slice(0, max / 2).toWellFormed()} [${text.length - max} characters removed] ${tail(text, max / 2)}`;
+function describeCall({ name, arguments: input }) {
+  if (name === "bash")
+    return cutMiddle(String(input.command ?? ""), COMMAND);
+  const { path, offset, limit } = input;
+  if (typeof path !== "string")
+    return cutMiddle(JSON.stringify(input), COMMAND);
+  return path + (offset || limit ? ` from line ${offset ?? 1}${limit ? `, ${limit} lines` : ""}` : "");
+}
+function describeResult(result) {
+  if (!result)
+    return "no result";
+  const code2 = result.details?.exitCode;
+  const state = Number.isInteger(code2) ? `exit code ${code2}` : result.isError ? "failed" : "ok";
+  const output = blocksOf(result)[0]?.text?.trim() ?? "";
+  if (output.length > SHORT_OUTPUT)
+    return `${state} (${output.length} characters removed)`;
+  return output ? `${state}:
+${output}` : state;
+}
+function stepsOf(messages) {
+  const results = new Map(messages.filter(({ role }) => role === "toolResult").map((message) => [message.toolCallId, message]));
+  return messages.flatMap((message) => {
+    if (message.role === "toolResult")
+      return [];
+    if (isRecord(message))
+      return blocksOf(message).slice(1, -1).map(({ text }) => text);
+    return blocksOf(message).flatMap((block) => {
+      if (block.type === "thinking") {
+        const thought = block.thinking.trim();
+        return thought ? [`[you thought] ${thought.length > THOUGHT_END ? "... " : ""}${tail(thought, THOUGHT_END)}`] : [];
+      }
+      if (block.type === "toolCall") {
+        const result = results.get(block.id);
+        const answer = result && blocksOf(result)[0]?.text;
+        if (block.name === "ask" && answer?.startsWith("[operator] "))
+          return [answer];
+        return [`[${block.name}] ${describeCall(block)} -> ${describeResult(result)}`];
+      }
+      if (!block.text?.trim())
+        return [];
+      if (message.role === "assistant")
+        return [`[you] ${block.text.trim()}`];
+      return [protectedMessage(block.text) ? block.text : `[message] ${block.text}`];
+    });
+  });
+}
+var protectedMessage = (step) => /^\[(operator|message|modulator second-look)\]/.test(step);
+var keepRank = (step) => protectedMessage(step) ? 2 : /^\[(you|modulator[^\]]*)\] /.test(step) ? 1 : 0;
+function leaveOutOldest(steps, max) {
+  let excess = steps.reduce((sum, step) => sum + step.length, 0) - max;
+  const gone = new Set;
+  for (const rank of [0, 1]) {
+    for (const [index, step] of steps.entries()) {
+      if (excess <= 0)
+        break;
+      if (keepRank(step) !== rank)
+        continue;
+      gone.add(index);
+      excess -= step.length;
+    }
+  }
+  return steps.filter((_, index) => !gone.has(index));
+}
+function cutResults(messages, max) {
+  if (totalSize(messages) <= max)
+    return messages;
+  const share = Math.floor(max / messages.filter(({ role }) => role === "toolResult").length);
+  const cut = (block) => block.type === "text" && block.text.length > share ? { ...block, text: cutMiddle(block.text, share - 100) } : block;
+  return messages.map((message) => message.role !== "toolResult" || sizeOf(message) <= share ? message : { ...message, content: message.content.map(cut) });
+}
+function compact(messages, { window, role = "build", note = "", changed = null }) {
+  const chars = (window || ASSUMED_WINDOW) * CHARS_PER_TOKEN;
+  const replies = messages.flatMap(({ role: from }, index) => from === "assistant" ? [index] : []);
+  if (!replies.length)
+    return null;
+  const last = replies.at(-1);
+  const recentMax = Math.min(chars * RECENT_MAX, RECENT_MAX_TOKENS * CHARS_PER_TOKEN);
+  const cut = replies.find((index) => totalSize(messages.slice(index)) <= recentMax) ?? last;
+  const old = messages.slice(1, cut);
+  const recent = cut === last ? cutResults(messages.slice(last), chars * LAST_STEP_MAX) : messages.slice(cut);
+  const shortened = recent.some((message, index) => message !== messages[cut + index]);
+  if (old.every(isRecord) && !shortened)
+    return null;
+  const all = stepsOf(old);
+  if (note.trim())
+    all.push(`[you] Note before the steps above were shortened:
+${note.trim()}`);
+  const steps = leaveOutOldest(all, chars * RECORD_MAX);
+  const earlier = Number(old.filter(isRecord).map((message) => blocksOf(message)[0].text.match(LEFT_OUT)?.[1])[0] ?? 0);
+  const leftOut = earlier + all.length - steps.length;
+  const header2 = [
+    `${MARK}. ${HOW_TO_READ}`,
+    leftOut && `The oldest ${leftOut} steps were left out.`,
+    changed !== null && (changed ? `Changed since the starting commit, according to Git just now:
+${changed}` : "Git shows no change since the starting commit.")
+  ].filter(Boolean).join(`
+`);
+  const end = `[harness] The latest steps follow in full. Carry on with the work in progress, and do not start again. If the task refers to other documents, read them again when you need them. ${TEXT[role].end}`;
+  const record = { role: "user", content: [header2, ...steps, end].map((text) => ({ type: "text", text })), timestamp: Date.now() };
+  const inserted = shortened ? [record, ...recent] : [record];
+  const result = [messages[0], record, ...recent];
+  return {
+    messages: result,
+    inserted,
+    kept: shortened ? 0 : recent.length,
+    steps: steps.length,
+    leftOut,
+    tokens: estimateTokens2(result.slice(0, result.findLastIndex(({ role: from }) => from === "assistant") + 1))
+  };
+}
+
 // @modulator/src/harness/saved-session.mjs
 var SESSION_VERSION = 1;
 var MAX_BYTES2 = 64 * 1024 * 1024;
@@ -22784,7 +22997,7 @@ function readMessages(saved, tools2) {
     throw new Error("The conversation ends with an assistant message, so there is nothing to answer. Add a user message or remove the reply.");
   return messages;
 }
-function readEvents(saved, messages) {
+function readEvents(saved, messages, compactedTurns) {
   if (!Array.isArray(saved))
     throw new Error('"events" must be an array.');
   const turnOf = new Map;
@@ -22807,7 +23020,7 @@ function readEvents(saved, messages) {
   const failed = new Set(messages.filter((message) => message.isError).map((message) => message.toolCallId));
   const retained = new Set;
   const retainedTurns = new Set;
-  let turns = 0;
+  let turns = compactedTurns;
   for (const message of messages) {
     const calls = callsOf(message);
     if (message.role === "assistant")
@@ -22889,12 +23102,17 @@ function parseSession(session, tools2) {
   if (!task.trim())
     throw new Error("The first message has no task.");
   const observed = session.events !== undefined;
+  const compactedTurns = observed && isRecord(messages[1]) ? session.compactedTurns ?? 0 : 0;
+  if (!Number.isSafeInteger(compactedTurns) || compactedTurns < 0 || compactedTurns > Number.MAX_SAFE_INTEGER - messages.length) {
+    throw new Error('"compactedTurns" must be a nonnegative safe turn count.');
+  }
   return {
     startCommit: session.startCommit,
     task,
     messages,
     observed,
-    ...observed ? readEvents(session.events, messages) : eventsFromMessages(messages)
+    ...compactedTurns && { compactedTurns },
+    ...observed ? readEvents(session.events, messages, compactedTurns) : eventsFromMessages(messages)
   };
 }
 
@@ -23027,7 +23245,12 @@ async function start({ saved, tools: tools2, ...options }) {
     onDelivery: (event, actions, outcomes) => deliveries.push({ event: event.type, actions, outcomes }),
     onWarning: (warning) => warnings.push(String(warning))
   });
-  return { startText: session.startText, unrestoredChecks: session.unrestoredChecks, limits: session.parentLimits };
+  return {
+    startText: session.startText,
+    unrestoredChecks: session.unrestoredChecks,
+    limits: session.parentLimits,
+    noteRequest: noteRequest("build")
+  };
 }
 async function turnStart() {
   await session.controller.onTurnStart();
@@ -23060,6 +23283,35 @@ async function finish({ brief, requirements }) {
     openGates: attempt.refused ? [] : session.openGates()
   };
 }
+async function shortenAt({ window, tokens }) {
+  const at = compactAt(window, tokens);
+  return Number.isFinite(at) ? Math.floor(at) : null;
+}
+async function tooLong(reason) {
+  return isTooLong(reason);
+}
+async function shorten({ messages, window, note, cwd, startCommit }) {
+  const decisions = messages.flatMap((message) => message.role === "assistant" ? message.content.filter((block) => block.type === "toolCall" && block.name === "request_decision") : []);
+  for (const call of decisions)
+    call.name = "ask";
+  const result = compact(messages, { window, note, changed: changedFiles(cwd, startCommit) });
+  for (const call of decisions)
+    call.name = "request_decision";
+  if (!result)
+    return null;
+  const answers = new Map(messages.filter((message) => message.role === "toolResult" && message.toolName === "request_decision").map((message) => [message.toolCallId, message.content]));
+  for (const message of result.inserted) {
+    if (message.role === "toolResult" && answers.has(message.toolCallId)) {
+      message.content = answers.get(message.toolCallId);
+    }
+  }
+  const entries2 = (list) => () => list.map((message) => ({ type: "message", message }));
+  session.controller.onSessionCompact({}, {
+    sessionManager: { getEntries: entries2(messages), buildContextEntries: entries2(result.messages) }
+  });
+  const { inserted, kept, steps, leftOut, tokens } = result;
+  return { inserted, kept, steps, leftOut, tokens };
+}
 async function cancel({ kind, reason }) {
   await session.controller.onCancelOrTimeout({ kind, reason });
 }
@@ -23077,7 +23329,10 @@ export {
   turnEnd,
   toolResult,
   toolCall,
+  tooLong,
   start,
+  shortenAt,
+  shorten,
   messageEnd,
   finish,
   drain,

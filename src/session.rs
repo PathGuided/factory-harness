@@ -5,11 +5,12 @@ use crate::engine::{hex, Engine};
 use crate::log::{now_ms, Log};
 use crate::openrouter::{Client, Failure, Model, Offer};
 use crate::process::{Group, Identity};
-use crate::saved::{answer_text, calls, check_answer, span, Pending, Queued, Saved};
+use crate::saved::{answer_text, calls, check_answer, shorten, span, Pending, Queued, Saved};
 use crate::tools::{self, failed, Outcome};
 use crate::workspace::{Snapshot, Workspace};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -84,6 +85,10 @@ pub struct Session {
     pub signals: crate::Signals,
 
     pub messages: Vec<Value>,
+    /// Every call of the run, also those that the conversation no longer shows.
+    pub call_ids: HashSet<String>,
+    pub note_request: Value,
+    pub shorten_at: Option<u64>,
     pub instructions: Vec<String>,
     pub queue: Vec<Queued>,
     pub pending: Option<Pending>,
@@ -97,6 +102,7 @@ pub struct Session {
     pub turns: u64,
     pub cost: f64,
     pub usage: [u64; 4],
+    /// The size of the conversation up to the last reply, in tokens.
     pub context: u64,
     pub started: Instant,
     /// Time spent waiting for decisions, which the time limit leaves out.
@@ -124,7 +130,13 @@ impl Session {
 
     /// Run until something ends the run, and return the result.
     pub async fn run(mut self) -> Value {
+        self.context = estimate(&self.messages[..self.last_reply_end()]);
         let stop = loop {
+            if self.shorten_at.is_none() {
+                if let Err(stop) = self.plan_shortening(0) {
+                    break stop;
+                }
+            }
             match self.turn().await {
                 Ok(()) => {}
                 Err(Stop::Redirect(id, text)) => {
@@ -142,15 +154,25 @@ impl Session {
 
     async fn turn(&mut self) -> Result<(), Stop> {
         self.continue_saved().await?;
-        self.drain_commands()?;
+        self.deliver_steers()?;
         self.check_limits()?;
-        while let Some(index) = self.queue.iter().position(|queued| !queued.follow_up) {
-            self.deliver(index)?;
+
+        if self.context_now() >= self.shorten_at.unwrap_or(u64::MAX) {
+            self.shorten(false).await?;
+            self.deliver_steers()?;
+            self.check_limits()?;
         }
 
         self.turns += 1;
         self.engine("turnStart", json!(null))?;
-        let mut reply = self.request().await?;
+        let mut answer = self.ask(self.messages.clone(), true).await?;
+        if let Err(reason) = &answer {
+            if self.engine("tooLong", json!(reason))? == true && self.shorten(true).await? {
+                self.deliver_steers()?;
+                answer = self.ask(self.messages.clone(), true).await?;
+            }
+        }
+        let mut reply = answer.or_else(|reason| end("provider-unavailable", reason))?;
         self.rename_repeated_calls(&mut reply);
         self.message(reply.clone(), json!({}))?;
         self.engine("messageEnd", reply.clone())?;
@@ -235,6 +257,14 @@ impl Session {
         stop.map_or(Ok(answer), Err)
     }
 
+    fn deliver_steers(&mut self) -> Result<(), Stop> {
+        self.drain_commands()?;
+        while let Some(index) = self.queue.iter().position(|queued| !queued.follow_up) {
+            self.deliver(index)?;
+        }
+        Ok(())
+    }
+
     fn deliver(&mut self, index: usize) -> Result<(), Stop> {
         let queued = self.queue.remove(index);
         self.instruct(queued.id, queued.text, Some(index))
@@ -256,13 +286,13 @@ impl Session {
     }
 
     /// Some providers number calls per reply. Results are matched to calls by ID.
-    fn rename_repeated_calls(&self, reply: &mut Value) {
-        let mut known: Vec<Value> = self.messages.iter().flat_map(calls).map(|call| call["id"].clone()).collect();
+    fn rename_repeated_calls(&mut self, reply: &mut Value) {
         for block in reply["content"].as_array_mut().into_iter().flatten().filter(|block| block["type"] == "toolCall") {
-            if known.contains(&block["id"]) {
-                block["id"] = json!(format!("call_{}", crate::engine::uuid()));
+            if !self.call_ids.insert(block["id"].as_str().unwrap_or_default().into()) {
+                let id = format!("call_{}", crate::engine::uuid());
+                block["id"] = json!(id);
+                self.call_ids.insert(id);
             }
-            known.push(block["id"].clone());
         }
     }
 
@@ -317,12 +347,13 @@ impl Session {
 
     // The model ------------------------------------------------------------------
 
-    async fn request(&mut self) -> Result<Value, Stop> {
+    /// Send `messages`. The inner error says why the provider gave no reply.
+    async fn ask(&mut self, messages: Vec<Value>, show: bool) -> Result<Result<Value, String>, Stop> {
         let mut attempt = 1;
         loop {
             // The request must not borrow the session, which handles commands meanwhile.
             let (client, model, offer) = (self.client.clone(), self.model.clone(), self.offer.clone());
-            let (system, messages, tools) = (self.system.clone(), self.messages.clone(), self.tools.clone());
+            let (system, messages, tools) = (self.system.clone(), messages.clone(), self.tools.clone());
             let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
             let work = async move {
                 client
@@ -342,22 +373,29 @@ impl Session {
                 };
                 match self.attend(step).await? {
                     Ok(reply) => break reply,
-                    Err((kind, text)) => self.log.delta(&kind, &text),
+                    Err((kind, text)) if show => self.log.delta(&kind, &text),
+                    Err(_) => {}
                 }
             };
             while let Ok((kind, text)) = deltas.try_recv() {
-                self.log.delta(&kind, &text);
+                if show {
+                    self.log.delta(&kind, &text);
+                }
             }
-            let Failure { reason, retry, after } = match reply {
+            let Failure { reason, retry, after, pin_mismatch } = match reply {
                 Ok(reply) => {
                     self.count(&reply);
-                    return Ok(reply);
+                    return Ok(Ok(reply));
                 }
                 Err(failure) => failure,
             };
+            // Even an optional compaction note must respect the provider pin.
+            if pin_mismatch {
+                return end("provider-unavailable", reason);
+            }
             let wait = after.unwrap_or(Duration::from_secs(1 << attempt.min(6)));
             if !retry || attempt >= MAX_ATTEMPTS || wait > MAX_RETRY_WAIT {
-                return end("provider-unavailable", reason);
+                return Ok(Err(reason));
             }
             self.log.event("retry", json!({ "attempt": attempt, "reason": reason, "wait_ms": wait.as_millis() as u64 })).map_err(broken)?;
             self.attend(tokio::time::sleep(wait)).await?;
@@ -372,6 +410,76 @@ impl Session {
         }
         self.cost += usage["cost"]["total"].as_f64().unwrap_or(0.);
         self.context = usage["totalTokens"].as_u64().unwrap_or(0);
+    }
+
+    // Long conversations -----------------------------------------------------------
+
+    fn last_reply_end(&self) -> usize {
+        self.messages.iter().rposition(|message| message["role"] == "assistant").map_or(0, |last| last + 1)
+    }
+
+    /// The provider reports the size with each reply. What came after it is estimated.
+    fn context_now(&self) -> u64 {
+        self.context + estimate(&self.messages[self.last_reply_end()..])
+    }
+
+    fn plan_shortening(&mut self, tokens: u64) -> Result<(), Stop> {
+        let at = self.engine("shortenAt", json!({ "window": self.offer.context, "tokens": tokens }))?;
+        self.shorten_at = Some(at.as_u64().unwrap_or(u64::MAX));
+        Ok(())
+    }
+
+    /// Replace older steps with a record of them, which Modulator writes. Returns whether anything went.
+    async fn shorten(&mut self, refused: bool) -> Result<bool, Stop> {
+        let (before, cost) = (self.context_now(), self.cost);
+        let mut note = String::new();
+        // Without a reply there is nothing to note. After a refusal there is no room to ask.
+        if !refused && self.last_reply_end() > 0 {
+            let mut messages = self.messages.clone();
+            messages.push(json!({ "role": "user", "content": self.note_request, "timestamp": now_ms() }));
+            let context = self.context;
+            // The record is useful without the note.
+            if let Ok(reply) = self.ask(messages, false).await? {
+                note = text_of(&reply);
+            }
+            self.context = context;
+        }
+        // A refusal shows that the real limit is lower than this conversation.
+        let window = match self.offer.context {
+            known if refused => {
+                if known == 0 {
+                    before
+                } else {
+                    known.min(before)
+                }
+            }
+            known => known,
+        };
+        let result = self.engine(
+            "shorten",
+            json!({
+                "messages": self.messages, "window": window, "note": note, "cwd": self.workspace.root, "startCommit": self.start_commit,
+            }),
+        )?;
+        let shortened = !result.is_null();
+        if shortened {
+            let inserted = result["inserted"].as_array().cloned().unwrap_or_default();
+            shorten(&mut self.messages, inserted, result["kept"].as_u64().unwrap_or(0) as usize);
+            self.context = result["tokens"].as_u64().unwrap_or(0);
+        }
+        let after = self.context_now();
+        self.log
+            .event(
+                "compaction",
+                json!({
+                    "reason": if refused { "refused" } else { "threshold" }, "shortened": shortened,
+                    "tokens_before": before, "tokens_after": after, "steps": result["steps"], "left_out": result["leftOut"],
+                    "note": note, "cost_usd": self.cost - cost, "inserted": result["inserted"], "kept": result["kept"],
+                }),
+            )
+            .map_err(broken)?;
+        self.plan_shortening(after)?;
+        Ok(shortened)
     }
 
     // Tools ----------------------------------------------------------------------
@@ -592,16 +700,7 @@ impl Session {
 
     /// End the run if the work passes Modulator's finish checks. Otherwise say why not.
     fn try_finish(&mut self, reply: &Value) -> Result<(), Stop> {
-        self.report = reply["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|block| block["type"] == "text")
-            .filter_map(|block| block["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string();
+        self.report = text_of(reply);
         self.drain_commands()?;
         // A new instruction arrived while the agent wrote its report.
         if self.queue.iter().any(|queued| !queued.follow_up) {
@@ -725,6 +824,16 @@ impl Session {
         self.log.close();
         result
     }
+}
+
+fn text_of(reply: &Value) -> String {
+    let blocks = reply["content"].as_array().into_iter().flatten().filter(|block| block["type"] == "text");
+    blocks.filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
+/// Tokens, from the size of the text. Too many rather than too few.
+fn estimate(messages: &[Value]) -> u64 {
+    messages.iter().map(|message| message["content"].to_string().len() as u64).sum::<u64>() / 3
 }
 
 /// Results for the calls that a dead process left open. The open decision stays open.

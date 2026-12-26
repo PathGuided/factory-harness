@@ -28,7 +28,10 @@ pub struct Saved {
     pub model: Model,
     pub stacks: Vec<String>,
     pub start_commit: String,
+    /// Every message of the run. Modulator rebuilds its state from them.
     pub messages: Vec<Value>,
+    /// The messages that the model still sees.
+    pub conversation: Vec<Value>,
     /// What the operator added to the task, in order.
     pub instructions: Vec<String>,
     pub queue: Vec<Queued>,
@@ -63,6 +66,7 @@ impl Saved {
                 reasoning: model["reasoning"].as_str().map(String::from),
             },
             messages: vec![],
+            conversation: vec![],
             instructions: vec![],
             queue: vec![],
             pending: None,
@@ -84,6 +88,12 @@ impl Saved {
                     text: text(&event["message"]),
                     follow_up: event["command"] == "follow_up",
                 }),
+                "compaction" => {
+                    saved.cost += event["cost_usd"].as_f64().unwrap_or(0.);
+                    if let Some(inserted) = event["inserted"].as_array() {
+                        shorten(&mut saved.conversation, inserted.clone(), event["kept"].as_u64().unwrap_or(0) as usize);
+                    }
+                }
                 "tool_start" => saved.started_calls.push(text(&event["call_id"])),
                 "snapshot" => {
                     let snapshot = Snapshot { head: text(&event["head"]), tree: text(&event["tree"]), commit: text(&event["commit"]) };
@@ -132,7 +142,12 @@ impl Saved {
                 self.queue.remove(queued as usize);
             }
         }
-        self.messages.push(message.clone());
+        self.push(message.clone());
+    }
+
+    pub fn push(&mut self, message: Value) {
+        self.conversation.push(message.clone());
+        self.messages.push(message);
     }
 
     /// Tool calls of the last reply that have no result yet.
@@ -141,6 +156,12 @@ impl Saved {
         let answered: Vec<_> = self.messages[last + 1..].iter().map(|message| &message["toolCallId"]).collect();
         calls(&self.messages[last]).into_iter().filter(|call| !answered.contains(&&call["id"])).collect()
     }
+}
+
+/// Keep the first message, which is the task, and the last `kept`. Put `inserted` between them.
+pub fn shorten(conversation: &mut Vec<Value>, inserted: Vec<Value>, kept: usize) {
+    let end = conversation.len().saturating_sub(kept).max(1);
+    conversation.splice(1..end, inserted);
 }
 
 pub fn calls(message: &Value) -> Vec<Value> {
