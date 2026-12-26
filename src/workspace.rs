@@ -1,5 +1,6 @@
 //! The Git checkout: what changed, and copies of it that survive the container.
 use crate::process::{self, Identity};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -142,7 +143,7 @@ impl Workspace {
             git reset -q --mixed "$2"
             git add --intent-to-add --all --force"#;
         let failed = |problem: String| format!("Cannot copy the work for the review: {problem}");
-        std::fs::create_dir(path).map_err(|error| failed(error.to_string()))?;
+        std::fs::DirBuilder::new().mode(0o700).create(path).map_err(|error| failed(error.to_string()))?;
         if let Some((uid, gid)) = self.identity.0 {
             std::os::unix::fs::chown(path, Some(uid), Some(gid)).map_err(|error| failed(error.to_string()))?;
         }

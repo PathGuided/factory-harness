@@ -218,16 +218,6 @@ fn write(path: String, data: String, flag: String, mode: u32) -> std::io::Result
     options.open(path)?.write_all(data.as_bytes())
 }
 
-/// Git runs as the shell user. What the engine creates in a folder of that user, Git must be able to change.
-fn hand_over(path: &str, identity: Identity, always: bool) -> std::io::Result<()> {
-    let Some((uid, gid)) = identity.0 else { return Ok(()) };
-    let parent = Path::new(path).parent().ok_or_else(missing)?;
-    if always || fs::metadata(parent)?.uid() == uid {
-        std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
-    }
-    Ok(())
-}
-
 fn access(path: String, mode: i32) -> std::io::Result<()> {
     let path = std::ffi::CString::new(path)?;
     if unsafe { libc::access(path.as_ptr(), mode) } == 0 {
@@ -288,22 +278,8 @@ fn host<'js>(ctx: &Ctx<'js>, identity: Identity, cwd: &Path) -> rquickjs::Result
         reply(if bundled(&path).is_some() { Ok(path) } else { fs::canonicalize(path).map(path_text) })
     });
     provide!("readlink", move |path: String| reply(fs::read_link(path).map(path_text)));
-    provide!("mkdir", move |path: String, recursive: bool, mode: u32| {
-        reply(fs::DirBuilder::new().recursive(recursive).mode(mode).create(&path).and_then(|()| hand_over(&path, identity, false)))
-    });
-    provide!("mkdirOwn", move |path: String| {
-        reply(fs::DirBuilder::new().mode(0o700).create(&path).and_then(|()| hand_over(&path, identity, true)))
-    });
-    provide!("copy", move |from: String, to: String| reply(fs::copy(from, &to).and_then(|_| hand_over(&to, identity, false))));
-    provide!("setTime", |path: String, seconds: f64| {
-        let time = std::time::UNIX_EPOCH + Duration::from_secs_f64(seconds.max(0.));
-        reply(fs::File::options().write(true).open(path).and_then(|file| file.set_modified(time)))
-    });
-    provide!("removeAll", |path: String, force: bool| {
-        reply(match fs::remove_dir_all(path) {
-            Err(error) if force && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        })
+    provide!("mkdir", |path: String, recursive: bool, mode: u32| {
+        reply(fs::DirBuilder::new().recursive(recursive).mode(mode).create(path))
     });
     provide!("write", |path: String, data: Lossy, flag: String, mode: u32| reply(write(path, data.0, flag, mode)));
     provide!("rename", |from: String, to: String| reply(fs::rename(from, to)));

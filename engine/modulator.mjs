@@ -12167,7 +12167,7 @@ function fixes(text, pyproject) {
       return false;
     options.set(match[1], match[2] === "true");
   }
-  return options.get("fix") === true || options.get("fix-only") === true && !options.has("fix");
+  return options.get("fix") === true || options.get("fix-only") === true;
 }
 function ruffProject(root, path) {
   if (skip.test(path) || !regular(root, path))

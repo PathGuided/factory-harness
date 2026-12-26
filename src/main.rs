@@ -455,6 +455,7 @@ fn assemble(
         unrestored_checks: started["unrestoredChecks"].clone(),
         resume_note,
         reviews: saved.reviews,
+        review_snapshot: None,
         review: json!({ "findings": [], "rejectedFindings": [] }),
         cost: 0.,
         usage: [0; 4],

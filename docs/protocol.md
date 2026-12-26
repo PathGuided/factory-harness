@@ -95,7 +95,7 @@ If the process was killed, there is no `run_end`. The run can still be resumed.
 | --- | --- |
 | `events.jsonl` | The complete record. Resume reads nothing else except the bundle it names. |
 | `files-<commit>.bundle` | A Git bundle with the changed files. Only the newest is kept. |
-| `review-<number>/` | The reviewer's copy of the checkout, while a review runs. |
+| `review-<number>/` | The reviewer's copy of the checkout while a review runs. With `--shell-user`, the copy and its scratch files live under a temporary directory in `/tmp` so the run folder can stay private. |
 | `scratch/` | Long outputs that Modulator stored for the agent. After a move to another machine, the agent may refer to a path that no longer exists. |
 
 The folder contains your source code, the task and everything the agent read. It never contains the API key, unless the agent printed it from somewhere else.

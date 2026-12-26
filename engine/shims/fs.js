@@ -1,5 +1,8 @@
 // Synchronous file access through the host. An import that is missing here stops
 // the engine from loading, so an engine update cannot silently lose one.
+import { execFileSync } from 'node:child_process';
+import { dirname } from 'node:path';
+
 const host = globalThis.__host;
 
 const pathOf = path => path instanceof URL ? path.pathname : String(path);
@@ -48,6 +51,10 @@ realpathSync.native = realpathSync;
 export const readlinkSync = path => check(host.readlink(pathOf(path)), path);
 
 export const mkdirSync = (path, options = {}) => {
+  if (temporary.has(dirname(pathOf(path)))) {
+    execFileSync('mkdir', ['-m', '700', '--', pathOf(path)]);
+    return;
+  }
   check(host.mkdir(pathOf(path), options.recursive === true, options.mode ?? 0o777), path);
 };
 export const writeFileSync = (path, data, options = {}) => {
@@ -74,14 +81,25 @@ export function readSync(file, buffer, offset = 0, length = buffer.length - offs
 }
 export const closeSync = file => { files.delete(file); };
 
+// Only the temporary Git index uses these operations. Run them as Git's user,
+// so the harness never writes as root through paths the shell user controls.
+const temporary = new Set();
 export const mkdtempSync = prefix => {
-  const path = `${prefix}${host.uuid().slice(0, 8)}`;
-  check(host.mkdirOwn(path), path);
+  const path = `${prefix}${host.uuid()}`;
+  execFileSync('mkdir', ['-m', '700', '--', path]);
+  temporary.add(path);
   return path;
 };
-export const copyFileSync = (from, to) => { check(host.copy(pathOf(from), pathOf(to)), from); };
-export const utimesSync = (path, atime, mtime) => { check(host.setTime(pathOf(path), mtime), path); };
-export const rmSync = (path, options = {}) => { check(host.removeAll(pathOf(path), options.force === true), path); };
+export const copyFileSync = (from, to) => { execFileSync('cp', ['--', pathOf(from), pathOf(to)]); };
+export const utimesSync = (path, atime, mtime) => {
+  // Modulator sets both times to the original index's last whole second.
+  const digits = new Date(mtime * 1000).toISOString().slice(0, 19).replace(/[^0-9]/g, '');
+  execFileSync('touch', ['-t', `${digits.slice(0, 12)}.${digits.slice(12)}`, pathOf(path)], { env: { TZ: 'UTC0' } });
+};
+export const rmSync = path => {
+  if (!temporary.delete(pathOf(path))) throw new Error('Expected a temporary Git directory');
+  execFileSync('rm', ['-rf', '--', pathOf(path)]);
+};
 
 // Used only by Modulator's own review copies. The harness makes its copies itself.
 const unsupported = name => () => { throw new Error(`${name} is not available in the embedded engine`); };

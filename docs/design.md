@@ -45,9 +45,9 @@ Modulator decides when a review is needed, what the reviewer is told, how many t
 
 The copy is a new repository made from the saved files. It borrows the Git objects of the checkout, so it is quick and has the full history, but no remote. A `git worktree` would share branches and settings with the checkout, and a reviewer could change them.
 
-Modulator compares the agent's checkout before and after a review. A pass does not count if anything changed.
+Modulator compares the agent's checkout before and after a review. The harness also checks the final saved HEAD and tree against the last review copy. A run cannot finish with different files.
 
-A review is not resumed. If the process stops during one, the agent reports again and a new review starts.
+A review is not resumed. If the process stops during one, the agent reports again. The harness counts every review start across resumes and blocks a fourth attempt.
 
 ## Waiting for a decision
 

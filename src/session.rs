@@ -20,6 +20,8 @@ use tokio::sync::mpsc::Receiver;
 
 const MAX_REFUSED_FINISHES: u32 = 8;
 const MAX_ATTEMPTS: u32 = 8;
+/// Modulator starts a new session on resume. Keep its three-review limit across processes.
+const MAX_REVIEWS: u64 = 3;
 /// Longer waits end the process, which can be resumed later.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(300);
 const CHECK_HINT: &str =
@@ -122,6 +124,8 @@ pub struct Session {
     pub unrestored_checks: Value,
     pub resume_note: Option<String>,
     pub reviews: u64,
+    /// The files in the last review copy, including when a finding was rejected.
+    pub review_snapshot: Option<Snapshot>,
     /// What the last finish attempt says about reviews: `reviewed`, `findings` and `rejectedFindings`.
     pub review: Value,
 
@@ -818,12 +822,26 @@ impl Session {
     /// Let a reviewer check a copy of the work in a conversation of its own. Returns
     /// what Modulator makes of the finish attempt with that verdict.
     async fn review(&mut self, task: &str) -> Result<Value, Stop> {
+        if self.reviews >= MAX_REVIEWS {
+            return end("blocked", "The run has already started three reviews.");
+        }
         self.reviews += 1;
         let number = self.reviews;
         let (cost, usage) = (self.cost, self.usage);
         self.log.event("review_start", json!({ "number": number, "model": self.review_model.id })).map_err(broken)?;
-        let copy = self.run_dir.join(format!("review-{number}"));
-        let verdict = match self.reviewer(number, &copy) {
+        // A private run folder (e.g. under root's home) need not be reachable by the shell user.
+        // Keep the parent owned by the harness so only it can replace the copy or the scratch folder.
+        let temporary = if self.identity.0.is_some() {
+            let dir = tempfile::tempdir_in("/tmp").map_err(|error| broken(error.to_string()))?;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).map_err(|error| broken(error.to_string()))?;
+            Some(dir)
+        } else {
+            None
+        };
+        let parent = temporary.as_ref().map_or(self.run_dir.as_path(), |dir| dir.path());
+        let copy = parent.join(format!("review-{number}"));
+        let scratch = if temporary.is_some() { parent.join("scratch") } else { parent.join(format!("scratch/review-{number}")) };
+        let verdict = match self.reviewer(number, &copy, scratch) {
             Ok(reviewer) => self.with_reviewer(reviewer, task).await,
             Err(problem) => Ok(json!({ "verdict": "failed", "error": problem })),
         };
@@ -833,6 +851,10 @@ impl Session {
         // Modulator still waits for an answer. It never takes this one for a pass.
         let mut result =
             verdict.as_ref().map_or_else(|_| json!({ "verdict": "cancelled", "error": "The review was interrupted." }), Value::clone);
+        if matches!(result["verdict"].as_str(), Some("pass" | "needs-fix")) {
+            // Only the builder saves files. This is still the snapshot used to create the copy.
+            self.review_snapshot = self.snapshot.clone();
+        }
         result["cost_usd"] = json!(self.cost - cost);
         let mut event = result.clone();
         event["number"] = json!(number);
@@ -845,13 +867,12 @@ impl Session {
         verdict.map(|_| attempt)
     }
 
-    fn reviewer(&mut self, number: u64, copy: &Path) -> Result<Agent, String> {
+    fn reviewer(&mut self, number: u64, copy: &Path, scratch: PathBuf) -> Result<Agent, String> {
         if let Some(problem) = self.save_files() {
             return Err(format!("The files could not be saved. {problem}"));
         }
         let snapshot = self.snapshot.as_ref().expect("the snapshot that was just saved");
         self.workspace.copy(snapshot, copy)?;
-        let scratch = self.run_dir.join(format!("scratch/review-{number}"));
         std::fs::create_dir_all(&scratch)
             .and_then(|()| std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)))
             .map_err(|error| format!("Cannot create {}: {error}", scratch.display()))?;
@@ -956,7 +977,7 @@ impl Session {
     }
 
     async fn finish_run(mut self, end: End) -> Value {
-        let End { outcome, reason } = end;
+        let End { mut outcome, mut reason } = end;
         self.background.clear();
         if let Some(kind) = match outcome {
             "cancelled" => Some("cancelled"),
@@ -966,6 +987,16 @@ impl Session {
             let _ = self.engine("cancel", json!({ "kind": kind, "reason": reason }));
         }
         let unsaved = self.save_files();
+        // Modulator remembers all prior revisions, including those with findings. Only the
+        // last verdict can cover this finish, and a background job may have changed the files.
+        if outcome == "finished"
+            && self.review_snapshot.as_ref().is_some_and(|reviewed| {
+                unsaved.is_some() || self.snapshot.as_ref().is_none_or(|saved| saved.head != reviewed.head || saved.tree != reviewed.tree)
+            })
+        {
+            outcome = "blocked";
+            reason = Some("The final files could not be matched to the last review.".into());
+        }
         let [input, output, cache_read, cache_write] = self.usage;
         let mut result = json!({
             "outcome": outcome, "reason": reason, "report": self.report,

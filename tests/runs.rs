@@ -470,3 +470,72 @@ fn a_review_does_not_cover_an_instruction_that_came_after_it_started() {
     assert_eq!((code, &result["reviewed"]), (0, &json!(false)), "{result}");
     assert!(provider.last_conversation().contains("[operator] Also keep it polite."));
 }
+
+// cargo test --test runs resume_cannot_start_a_fourth_review
+#[test]
+fn resume_cannot_start_a_fourth_review() {
+    let report = || Reply::Text("Changed the greeting.");
+    let interrupt = || Reply::Error(400, "No such model", None);
+    let (_root, project, provider) =
+        setup_review(vec![edit(), report(), interrupt(), report(), interrupt(), report(), interrupt(), report(), verdict(&[])]);
+    assert_eq!(project.run(&provider, &[]).end().0, 7);
+    for number in 2..=3 {
+        let (code, result) = project.resume(&provider, &project.checkout(), &[]).end();
+        assert_eq!((code, &result["reviews"]), (7, &json!(number)), "{result}");
+    }
+    let (code, result) = project.resume(&provider, &project.checkout(), &[]).end();
+    assert_eq!((code, &result["reviews"], &result["reviewed"]), (3, &json!(3), &json!(false)), "{result}");
+    assert_eq!(provider.requests().len(), 8);
+}
+
+// cargo test --test runs a_review_pass_does_not_cover_restored_findings
+#[test]
+fn a_review_pass_does_not_cover_restored_findings() {
+    let (ready, waiting) = std::sync::mpsc::channel();
+    let (proceed, resume) = std::sync::mpsc::channel();
+    let (_root, project, provider) = setup_review(vec![
+        edit(),
+        Reply::Text("Changed the greeting."),
+        verdict(&["Missing punctuation"]),
+        bash("echo 'goodbye!' > greeting.txt"),
+        Reply::PausedText(ready, resume, "Added punctuation."),
+        verdict(&[]),
+        bash("echo goodbye > greeting.txt"),
+        Reply::Text("Reverted the punctuation."),
+    ]);
+    let mut run = project.run(&provider, &[]);
+    waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+    run.send(json!({ "type": "follow_up", "message": "Double check the punctuation." }));
+    assert_eq!(run.event("response")["success"], true);
+    proceed.send(()).unwrap();
+    let (code, result) = run.end();
+    assert_eq!(project.read("checkout/greeting.txt"), "goodbye\n");
+    assert_eq!((code, &result["reviewed"], &result["reviews"]), (3, &json!(false), &json!(2)), "{result}");
+}
+
+// In a disposable Linux container as root, with the binary accessible to uid 1000:
+// cargo test --test runs shell_user_reviews_with_a_private_run_parent -- --ignored
+#[test]
+#[ignore = "requires root in a Linux container"]
+fn shell_user_reviews_with_a_private_run_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let mut project = Project::new(root.path());
+    project.review = true;
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    let checkout = project.checkout();
+    assert!(std::process::Command::new("chown").args(["-R", "1000:1000"]).arg(&checkout).status().unwrap().success());
+    let run_dir = project.root.join("private/run");
+    let provider = Provider::new(vec![
+        bash("echo goodbye > greeting.txt"),
+        Reply::Text("Changed the greeting."),
+        bash(r#"test "$(id -u)" = 1000 && test -w . && test ! -r "$TEST_LOG" && git diff HEAD -- greeting.txt"#),
+        verdict(&[]),
+    ]);
+    let mut command =
+        project.command(&provider, &checkout, &["run", "../spec.md", "--model", "example/model", "--shell-user", "1000:1000"]);
+    command.arg("--run-dir").arg(&run_dir).env("TEST_LOG", run_dir.join("events.jsonl")).env("TMPDIR", "/tmp");
+    let (code, result) = Run::spawn(command).end();
+    assert_eq!((code, &result["reviewed"]), (0, &json!(true)), "{result}");
+    assert!(provider.last_conversation().contains("+goodbye"));
+}
