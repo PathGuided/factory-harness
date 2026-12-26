@@ -244,7 +244,7 @@ It is off by default. This is what happens when the agent is done and its checks
 
 - **It takes the place of the review.** Then `reviewed` is `false` and `review_model` is `null` in the result. To have both, also give `--review-model`. The review comes first, and repairs are reviewed again.
 - **Read `witness` in the result.** Its `outcome` is `none` (nothing found), `passed` (found and repaired), `failing` or `skipped` (not everything was checked). A run with a failing probe can still end as `finished`, because the probe can be wrong. `probes` says what each one expects.
-- **It cannot fail the run.** If it stops with an error or reaches a limit, `reason` says why. The outcome is then `skipped`, or `failing` if a probe had already failed.
+- **If the witness stops with an error or reaches a limit,** `reason` says why. The outcome is then `skipped`, or `failing` if a probe had already failed. If the agent investigates a failing probe, it can still hit the run's spending, time or turn limit.
 - **It costs money and time.** The search gets at most half of the money and half of the time that is left. A probe has 90 seconds, and one that does not end counts as failing.
 - **It searches once,** and again after a new message from you or a `resume`.
 
@@ -265,7 +265,8 @@ factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --secon
 - **It is off by default.** We have not measured yet whether it makes runs better.
 - **It happens once.** A `resume` or a new message from you does not start another, even if the first was skipped or failed. With `--witness` and no `--review-model` there is no review, and the second look still happens.
 - **The agent gets the picks.** It works on them as it does on any other instruction. If it changes files, the checks, review and witness apply to the new files as usual.
-- **It cannot fail the run.** A provider error, a timeout, a reply that cannot be used or a limit ends the second look, and the run goes on to finish. It is skipped if the agent would have fewer than two turns, no money or less than a minute to check the parts.
+- **If the second look fails or is skipped,** the run can still finish. A provider error, a timeout or an unusable reply ends the second look. To start it, the agent needs at least two turns, some money and more than a minute left.
+- **Checking the picks uses the run's remaining budget, time and turns.** Even if the agent changes no files, the run can end as `out-of-budget` or `turn-limit`.
 - **Read `second_look` in the result.** It is `null` without the option or if it did not happen in this process. Otherwise it has the `model`, `status` (`delivered`, `skipped` or `failed`), `reason`, `picks` and `cost_usd`. The event with the same name has the same fields.
 - **It costs money and time.** The request counts toward `--budget` and `--minutes`, but not toward `--turns`. It has at most three minutes, and leaves the last minute of the run to the agent.
 - **Use another model.** `--second-look-provider` pins the provider, as `--witness-provider` does. `resume` keeps the model of the run.
