@@ -7,6 +7,8 @@ use std::process::Command;
 use std::time::Duration;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
+/// How much of the conflicts in one file the agent is shown.
+const MAX_CONFLICT: usize = 4000;
 
 pub struct Workspace {
     pub root: PathBuf,
@@ -21,6 +23,12 @@ pub struct Snapshot {
     pub head: String,
     pub tree: String,
     pub commit: String,
+}
+
+pub struct Conflict {
+    pub path: String,
+    /// Both versions, as Git marks them. Empty if one deleted the file or it is not text.
+    pub text: String,
 }
 
 impl Workspace {
@@ -43,8 +51,12 @@ impl Workspace {
     }
 
     fn output(&self, command: Command) -> Result<Vec<u8>, String> {
+        self.output_of(command, None)
+    }
+
+    fn output_of(&self, command: Command, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
         let args: Vec<_> = command.get_args().skip(4).map(|arg| arg.to_string_lossy().into_owned()).collect();
-        match process::run(command, None, GIT_TIMEOUT) {
+        match process::run(command, input, GIT_TIMEOUT) {
             Ok(run) if run.code == 0 => Ok(run.stdout),
             Ok(run) => Err(format!("git {} failed: {}", args.join(" "), run.stderr.trim())),
             Err(error) => Err(format!("git {} failed: {error}", args.join(" "))),
@@ -177,12 +189,12 @@ impl Workspace {
         self.git(&["merge-tree", "--write-tree", "HEAD", "HEAD"]).is_ok()
     }
 
-    /// Fetch what a subagent saved in its copy, and keep it. `None` if it changed nothing.
-    pub fn collect(&self, copy: &Path, result: &Value, number: u64) -> Result<Option<String>, String> {
+    /// Fetch what a subagent saved in its copy, and keep it. `None` if it changed nothing since `base`.
+    pub fn collect(&self, base: &Snapshot, copy: &Path, result: &Value, number: u64) -> Result<Option<String>, String> {
         let (Some(run), Some(commit)) = (result["run_id"].as_str(), result["snapshot"].as_str()) else { return Ok(None) };
         let kept = format!("{}-subagent-{number}", self.reference());
         self.git(&["fetch", "-q", "--no-tags", &copy.to_string_lossy(), &format!("refs/factory/{run}:{kept}")])?;
-        Ok((!self.changed(&format!("{commit}^"), commit).is_empty()).then(|| commit.into()))
+        Ok((!self.changed(&base.commit, commit).is_empty()).then(|| commit.into()))
     }
 
     pub fn changed(&self, from: &str, to: &str) -> Vec<String> {
@@ -190,22 +202,127 @@ impl Workspace {
         names.lines().map(String::from).collect()
     }
 
-    /// Add `commit`, which was made on `base`, to `merged`. The inner error names the files in conflict.
-    pub fn merge(&self, base: &Snapshot, merged: &Snapshot, commit: &str) -> Result<Result<Snapshot, Vec<String>>, String> {
-        let command = self.command(&["merge-tree", "--write-tree", "--name-only", "--no-messages", &merged.commit, commit]);
-        let run = process::run(command, None, GIT_TIMEOUT).map_err(|error| error.to_string())?;
-        let out = String::from_utf8_lossy(&run.stdout).into_owned();
-        let mut lines = out.lines().map(String::from);
-        let tree = lines.next().unwrap_or_default();
-        match run.code {
-            0 => {
-                // On `base`, so the next merge compares with the same files.
-                let commit = self.git(&["commit-tree", &tree, "-p", &base.commit, "-m", "factory-harness merge"])?;
-                Ok(Ok(Snapshot { head: base.head.clone(), tree, commit }))
+    /// Add `commit`, which was made on `base`, to `merged`. Files that conflict stay as they are in `merged`.
+    pub fn merge(&self, base: &Snapshot, merged: &Snapshot, commit: &str) -> Result<(Snapshot, Vec<Conflict>), String> {
+        let merge = |driver: &[String]| {
+            let mut args = vec!["-c", "merge.conflictStyle=zdiff3"];
+            args.extend(driver.iter().map(String::as_str));
+            args.extend(["merge-tree", "--write-tree", "-z", "--no-messages", &merged.commit, commit]);
+            process::run(self.command(&args), None, GIT_TIMEOUT).map_err(|error| error.to_string())
+        };
+        let first = |run: &process::Output| String::from_utf8_lossy(&run.stdout).split('\0').next().unwrap_or_default().to_string();
+        let driver = self.mergiraf();
+        let mut run = merge(&driver)?;
+        let mut marked = first(&run);
+        if run.code != 0 && !driver.is_empty() {
+            // Mergiraf may have crashed on a file, and then nothing marks the conflict.
+            let plain = merge(&[])?;
+            marked = first(&plain);
+            if run.code > 1 {
+                run = plain;
             }
-            1 => Ok(Err(lines.filter(|line| !line.is_empty()).collect())),
-            _ => Err(run.stderr.trim().into()),
         }
+        if run.code > 1 {
+            return Err(run.stderr.trim().into());
+        }
+        let out = String::from_utf8_lossy(&run.stdout).into_owned();
+        let mut fields = out.split('\0').filter(|field| !field.is_empty());
+        let mut tree = fields.next().unwrap_or_default().to_string();
+        // Each field is "<mode> <object> <stage>\t<path>". Stage 2 is the file in `merged`.
+        let mut ours = std::collections::BTreeMap::new();
+        for (entry, path) in fields.filter_map(|field| field.split_once('\t')) {
+            let file = ours.entry(path).or_insert(None);
+            if let Some(entry) = entry.strip_suffix(" 2") {
+                *file = Some(entry);
+            }
+        }
+        let conflicts: Vec<_> =
+            ours.keys().map(|path| Conflict { path: path.to_string(), text: self.conflict_text(&marked, path) }).collect();
+        if !conflicts.is_empty() {
+            let gone = format!("0 {}", "0".repeat(tree.len()));
+            let entries: String = ours.iter().map(|(path, file)| format!("{}\t{path}\0", file.unwrap_or(&gone))).collect();
+            let index = self.git_dir.join(format!("factory-{}.merge-index", self.run_id));
+            let with_index = |args: &[&str], input: Option<&[u8]>| {
+                let mut command = self.command(args);
+                command.env("GIT_INDEX_FILE", &index);
+                self.output_of(command, input).map(|out| String::from_utf8_lossy(&out).trim().to_string())
+            };
+            with_index(&["read-tree", &tree], None)?;
+            with_index(&["update-index", "-z", "--index-info"], Some(entries.as_bytes()))?;
+            tree = with_index(&["write-tree"], None)?;
+            // Git gives some conflicts, such as a file against a folder, new paths that nobody asked for.
+            let own = self.changed(&base.commit, commit);
+            let changed = self.changed(&merged.tree, &tree);
+            if changed.iter().any(|path| !own.contains(path)) {
+                let paths: Vec<_> = conflicts.into_iter().map(|conflict| conflict.path).collect();
+                return Err(format!("conflicts in {}", paths.join(", ")));
+            }
+            // When the incoming task renamed a file, stage 2 can hold our bytes at
+            // their new path. Undo that exact move in the temporary index.
+            if changed.iter().any(|path| ours.contains_key(path.as_str())) {
+                let moves = self.git(&["diff-tree", "-r", "-M100%", "--diff-filter=R", "--name-status", "-z", &merged.tree, &tree])?;
+                let mut undo = String::new();
+                let mut fields = moves.split_terminator('\0');
+                while let (Some(_), Some(from), Some(to)) = (fields.next(), fields.next(), fields.next()) {
+                    if let Some(Some(entry)) = ours.get(to) {
+                        undo += &format!("{gone}\t{to}\0{entry}\t{from}\0");
+                    }
+                }
+                with_index(&["update-index", "-z", "--index-info"], Some(undo.as_bytes()))?;
+                tree = with_index(&["write-tree"], None)?;
+                if self.changed(&merged.tree, &tree).iter().any(|path| ours.contains_key(path.as_str())) {
+                    return Err("a conflict would move or replace an earlier file".into());
+                }
+            }
+        }
+        // On `base`, so the next merge compares with the same files.
+        let commit = self.git(&["commit-tree", &tree, "-p", &base.commit, "-m", "factory-harness merge"])?;
+        Ok((Snapshot { head: base.head.clone(), tree, commit }, conflicts))
+    }
+
+    /// Git options that let Mergiraf merge the languages it knows. None if it is not installed.
+    fn mergiraf(&self) -> Vec<String> {
+        let mut command = self.identity.command("mergiraf");
+        command.args(["languages", "--gitattributes"]);
+        let Some(languages) = process::run(command, None, GIT_TIMEOUT).ok().filter(|run| run.code == 0) else { return vec![] };
+        // The checkout's own .gitattributes still come first.
+        let path = self.git_dir.join("factory-mergiraf.attributes");
+        let mut write = self.identity.command("tee");
+        write.arg(&path);
+        if !process::run(write, Some(&languages.stdout), GIT_TIMEOUT).is_ok_and(|run| run.code == 0) {
+            return vec![];
+        }
+        let attributes = format!("core.attributesFile={}", path.display());
+        // Git treats exit 1 as a content conflict even if the driver failed before
+        // writing a result. Keep the original input for a per-file Git fallback.
+        let driver = r#"merge.mergiraf.driver=trial=$(mktemp) || exit 129
+            trap 'rm -f "$trial"' EXIT
+            if cp %A "$trial" && mergiraf merge --git -t 10000 %O "$trial" %B -p %P -l %L; then
+                cat "$trial" > %A
+            else
+                git merge-file --zdiff3 --marker-size=%L -L first -L base -L second %A %O %B
+            fi"#;
+        ["-c", &attributes, "-c", driver].map(String::from).into()
+    }
+
+    /// The parts of a file in which Git marked a conflict.
+    fn conflict_text(&self, tree: &str, path: &str) -> String {
+        let file = self.output(self.command(&["cat-file", "blob", &format!("{tree}:{path}")])).unwrap_or_default();
+        let mut inside = false;
+        let mut text = String::new();
+        for line in String::from_utf8_lossy(&file).lines() {
+            inside |= line.starts_with("<<<<<<< ");
+            if inside {
+                text += &format!("{line}\n");
+            }
+            inside &= !line.starts_with(">>>>>>> ");
+        }
+        if text.len() > MAX_CONFLICT {
+            let cut = (0..=MAX_CONFLICT).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0);
+            text.truncate(cut);
+            text += "\n[cut]\n";
+        }
+        text
     }
 
     /// Bring the files from `base` to `merged`. Changes nothing if a file no longer fits.

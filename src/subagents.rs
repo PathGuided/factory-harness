@@ -3,7 +3,7 @@
 use crate::saved::Saved;
 use crate::session::{broken, Session, Stop};
 use crate::tools::{failed, Outcome};
-use crate::workspace::Snapshot;
+use crate::workspace::{Conflict, Snapshot};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -27,7 +27,11 @@ enum Work {
     Unsaved(PathBuf),
     /// This commit has them, but they were not merged.
     Left(String, String),
-    Merged(String),
+    Merged {
+        commit: String,
+        applied: Vec<String>,
+        conflicts: Vec<Conflict>,
+    },
 }
 
 impl Session {
@@ -127,7 +131,7 @@ impl Session {
                 // The reported snapshot may be an earlier checkpoint.
                 Err("The final files could not be saved.".into())
             } else {
-                self.workspace.collect(&part.copy, &result, part.number)
+                self.workspace.collect(&base, &part.copy, &result, part.number)
             };
             let work = match collected {
                 Ok(None) => Work::Nothing,
@@ -144,11 +148,12 @@ impl Session {
                 }
                 Ok(Some(commit)) if result["outcome"] != "finished" => Work::Left(commit, "it did not finish".into()),
                 Ok(Some(commit)) => match self.workspace.merge(&base, &merged, &commit) {
-                    Ok(Ok(both)) => {
+                    Ok((both, conflicts)) => {
+                        // Git can report a conflict under a different name after a rename.
+                        let applied = self.workspace.changed(&merged.tree, &both.tree);
                         merged = both;
-                        Work::Merged(commit)
+                        Work::Merged { commit, applied, conflicts }
                     }
-                    Ok(Err(files)) => Work::Left(commit, format!("they conflict with another task in {}", files.join(", "))),
                     Err(problem) => Work::Left(commit, format!("Git could not merge them ({problem})")),
                 },
             };
@@ -174,9 +179,22 @@ impl Session {
                 (Work::Nothing, _) => "It changed no files.".into(),
                 (Work::Unsaved(path), _) => format!("Its changes were not merged. Recover the files in {}.", path.display()),
                 (Work::Left(commit, why), _) => left(commit, why),
-                (Work::Merged(commit), Err(why)) => left(commit, why),
-                (Work::Merged(commit), Ok(())) => {
-                    format!("Its changes are in your checkout: {}.", self.workspace.changed(&base.commit, commit).join(", "))
+                (Work::Merged { commit, .. }, Err(why)) => left(commit, why),
+                (Work::Merged { commit, applied, conflicts }, Ok(())) => {
+                    let left_out: Vec<_> = conflicts.iter().map(|conflict| conflict.path.as_str()).collect();
+                    let mut text = match (applied.is_empty(), left_out.is_empty()) {
+                        (true, true) => "Its changes were already in your checkout.".into(),
+                        (true, false) => String::new(),
+                        (false, _) => format!("Its changes are in your checkout: {}. ", applied.join(", ")),
+                    };
+                    if !left_out.is_empty() {
+                        text += &format!(
+                            "Its changes to these files are NOT in your checkout, because they conflict with another task: {}. See them with `git diff {} {commit}`, and add what is missing.",
+                            left_out.join(", "),
+                            base.commit
+                        );
+                    }
+                    text.trim_end().into()
                 }
             };
             self.log
@@ -189,8 +207,14 @@ impl Session {
                 )
                 .map_err(broken)?;
             let reason = result["reason"].as_str().map(|reason| format!(": {reason}")).unwrap_or_default();
+            let mut conflicts = String::new();
+            if let (Work::Merged { conflicts: files, .. }, Ok(())) = (&work, &applied) {
+                for file in files.iter().filter(|file| !file.text.is_empty()) {
+                    conflicts += &format!("\n\nThe conflict in {}. Your checkout has the first version:\n\n{}", file.path, file.text);
+                }
+            }
             reports.push(format!(
-                "## {}\n\nEnded as {}{reason}. {changes}\n\n{}",
+                "## {}\n\nEnded as {}{reason}. {changes}{conflicts}\n\n{}",
                 part.title,
                 result["outcome"].as_str().unwrap_or("error"),
                 result["report"].as_str().unwrap_or(""),
