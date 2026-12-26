@@ -815,17 +815,43 @@ fn shell_user_subagents_with_a_private_run_parent() {
     assert_eq!(project.read("checkout/greeting.txt"), "goodbye\n");
 }
 
+// cargo test --test runs a_conflicting_rename
+#[test]
+fn a_conflicting_rename_keeps_the_first_path_and_reports_only_applied_changes() {
+    let rename = "mv greeting.txt renamed.txt";
+    for (first, second, kept, missing) in [(rename, ":", "renamed.txt", "greeting.txt"), (":", rename, "greeting.txt", "renamed.txt")] {
+        let (_root, project, provider) = setup(vec![
+            bash("printf 'one\\ntwo\\nthree\\nfour\\nfive\\n' > greeting.txt"),
+            delegate(&["first", "second"]),
+            part("first", bash(&format!("echo first >> greeting.txt; {first}"))),
+            part("first", Reply::Text("Done.")),
+            part("second", bash(&format!("echo second >> greeting.txt; {second}; echo extra > extra.txt"))),
+            part("second", Reply::Text("Done.")),
+            Reply::Text("Done."),
+        ]);
+        let (code, result) = project.run(&provider, &SUBAGENTS).end();
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(project.read(&format!("checkout/{kept}")), "one\ntwo\nthree\nfour\nfive\nfirst\n");
+        assert!(!project.checkout().join(missing).exists());
+        assert_eq!(project.read("checkout/extra.txt"), "extra\n");
+        let told = provider.last_conversation();
+        assert!(told.contains("Its changes are in your checkout: extra.txt."), "{told}");
+        assert!(told.contains("conflict with another task: renamed.txt"), "{told}");
+    }
+}
+
 #[test]
 fn mergiraf_merges_what_git_cannot() {
     use std::os::unix::fs::PermissionsExt;
     // Like the real one: it lists its languages, then replaces the second file with the merge of the three.
     let works = "git merge-file --union \"$6\" \"$5\" \"$7\"";
-    for (script, merged) in [(works, true), ("exit 200", false)] {
+    for (script, merged) in [(works, true), ("exit 200", false), ("exit 1", false)] {
         let (_root, project, provider) = setup(vec![
+            bash("printf 'one\\ntwo\\nthree\\n' > list.txt"),
             delegate(&["first", "second"]),
-            part("first", bash("echo first >> greeting.txt")),
+            part("first", bash("echo first >> greeting.txt; printf 'ONE\\ntwo\\nthree\\n' > list.txt")),
             part("first", Reply::Text("Done.")),
-            part("second", bash("echo second >> greeting.txt")),
+            part("second", bash("echo second >> greeting.txt; printf 'one\\ntwo\\nTHREE\\n' > list.txt")),
             part("second", Reply::Text("Done.")),
             Reply::Text("Done."),
         ]);
@@ -836,6 +862,7 @@ fn mergiraf_merges_what_git_cannot() {
         let (code, result) = project.run(&provider, &SUBAGENTS).end();
         assert_eq!(code, 0, "{result}");
         assert_eq!(project.read("checkout/greeting.txt"), if merged { "hello\nfirst\nsecond\n" } else { "hello\nfirst\n" });
+        assert_eq!(project.read("checkout/list.txt"), "ONE\ntwo\nTHREE\n");
         assert_eq!(provider.last_conversation().contains("The conflict in greeting.txt."), !merged);
     }
 }

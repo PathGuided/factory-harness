@@ -27,8 +27,11 @@ enum Work {
     Unsaved(PathBuf),
     /// This commit has them, but they were not merged.
     Left(String, String),
-    /// These files of it conflicted with another part and were left out.
-    Merged(String, Vec<Conflict>),
+    Merged {
+        commit: String,
+        applied: Vec<String>,
+        conflicts: Vec<Conflict>,
+    },
 }
 
 impl Session {
@@ -146,8 +149,10 @@ impl Session {
                 Ok(Some(commit)) if result["outcome"] != "finished" => Work::Left(commit, "it did not finish".into()),
                 Ok(Some(commit)) => match self.workspace.merge(&base, &merged, &commit) {
                     Ok((both, conflicts)) => {
+                        // Git can report a conflict under a different name after a rename.
+                        let applied = self.workspace.changed(&merged.tree, &both.tree);
                         merged = both;
-                        Work::Merged(commit, conflicts)
+                        Work::Merged { commit, applied, conflicts }
                     }
                     Err(problem) => Work::Left(commit, format!("Git could not merge them ({problem})")),
                 },
@@ -174,14 +179,13 @@ impl Session {
                 (Work::Nothing, _) => "It changed no files.".into(),
                 (Work::Unsaved(path), _) => format!("Its changes were not merged. Recover the files in {}.", path.display()),
                 (Work::Left(commit, why), _) => left(commit, why),
-                (Work::Merged(commit, _), Err(why)) => left(commit, why),
-                (Work::Merged(commit, conflicts), Ok(())) => {
+                (Work::Merged { commit, .. }, Err(why)) => left(commit, why),
+                (Work::Merged { commit, applied, conflicts }, Ok(())) => {
                     let left_out: Vec<_> = conflicts.iter().map(|conflict| conflict.path.as_str()).collect();
-                    let mut merged = self.workspace.changed(&base.commit, commit);
-                    merged.retain(|path| !left_out.contains(&path.as_str()));
-                    let mut text = match merged.is_empty() {
-                        true => String::new(),
-                        false => format!("Its changes are in your checkout: {}. ", merged.join(", ")),
+                    let mut text = match (applied.is_empty(), left_out.is_empty()) {
+                        (true, true) => "Its changes were already in your checkout.".into(),
+                        (true, false) => String::new(),
+                        (false, _) => format!("Its changes are in your checkout: {}. ", applied.join(", ")),
                     };
                     if !left_out.is_empty() {
                         text += &format!(
@@ -204,7 +208,7 @@ impl Session {
                 .map_err(broken)?;
             let reason = result["reason"].as_str().map(|reason| format!(": {reason}")).unwrap_or_default();
             let mut conflicts = String::new();
-            if let (Work::Merged(_, files), Ok(())) = (&work, &applied) {
+            if let (Work::Merged { conflicts: files, .. }, Ok(())) = (&work, &applied) {
                 for file in files.iter().filter(|file| !file.text.is_empty()) {
                     conflicts += &format!("\n\nThe conflict in {}. Your checkout has the first version:\n\n{}", file.path, file.text);
                 }
