@@ -1143,6 +1143,7 @@ fn a_witness_shows_a_failure_until_it_is_repaired() {
     let [save, reply] = witness(
         // The first imports an installed dependency. The second passes, and the third would replace a file.
         "git status --short | grep node_modules && exit
+         if [ -e target/.env ]; then touch \"$HOME/saw-target\"; fi
          echo '[ \"$(cat greeting.txt)\" = \"$(cat node_modules/dep/word)\" ] || { echo \"got $(cat greeting.txt)\"; exit 1; }' > PROBES/word.sh
          echo 'grep -q good greeting.txt' > passes.sh; cp PROBES/word.sh PROBES/other.sh; echo spoiled > node_modules/dep/word",
         r#"I found these: {"witnesses": [
@@ -1158,11 +1159,18 @@ fn a_witness_shows_a_failure_until_it_is_repaired() {
         call("write", json!({ "path": "greeting.txt", "content": "goodbye\n" })),
         Reply::Text("Repaired."),
     ]);
-    std::fs::write(project.checkout().join(".git/info/exclude"), "node_modules/\n").unwrap();
+    std::fs::write(project.checkout().join(".git/info/exclude"), "node_modules/\ntarget/\n").unwrap();
+    std::fs::create_dir(project.checkout().join("target")).unwrap();
+    std::fs::write(project.checkout().join("target/.env"), "private").unwrap();
     std::fs::create_dir_all(project.checkout().join("node_modules/dep")).unwrap();
     std::fs::write(project.checkout().join("node_modules/dep/word"), "goodbye\n").unwrap();
 
-    let (code, result) = project.run(&provider, &WITNESS).end();
+    let mut run = project.run(&provider, &WITNESS);
+    let files = run.event("subagent_start")["files"].clone();
+    let (code, result) = run.end();
+    if files == "copy" {
+        assert!(!project.root.join("home/saw-target").exists(), "the witness copy included ignored build output");
+    }
     assert_eq!((code, &result["report"], &result["witness"]["outcome"]), (0, &json!("Repaired."), &json!("passed")), "{result}");
     let probes = result["witness"]["probes"].as_array().unwrap();
     assert_eq!((probes.len(), &probes[0]["summary"], &probes[0]["status"]), (1, &json!("The word is cut off"), &json!("passed")));
@@ -1368,6 +1376,19 @@ fn a_probe_is_never_saved_over_the_work() {
     // Saving a probe makes it executable.
     let mode = std::os::unix::fs::PermissionsExt::mode(&checkout.join("greeting.txt").metadata().unwrap().permissions());
     assert_eq!(mode & 0o111, 0);
+}
+
+#[test]
+fn a_missing_witness_model_does_not_block_resume() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Error(400, "Stopped", None)]);
+    assert_eq!(project.run(&provider, &WITNESS).end().0, 7);
+
+    let provider = Provider::new(vec![Reply::MissingModel("example/other"), Reply::Text("Done.")]);
+    let clone = project.clone_checkout("clone");
+    let (code, result) = project.resume(&provider, &clone, &[]).end();
+    assert_eq!((code, &result["witness"]["outcome"]), (0, &json!("skipped")), "{result}");
+    assert!(result["witness"]["reason"].as_str().unwrap().contains("does not offer example/other"), "{result}");
+    assert_eq!(project.read("clone/greeting.txt"), "goodbye\n");
 }
 
 #[test]

@@ -420,7 +420,8 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         None => None,
     };
     let workspace = Workspace::open(&cwd()?, identity, &saved.run_id)?;
-    let (client, offers) = connect(&saved.model, &saved.review_model, saved.witness_model.as_ref()).await?;
+    // A saved witness may no longer be available. Let its own process check when the search starts.
+    let (client, offers) = connect(&saved.model, &saved.review_model, None).await?;
 
     let original = workspace.is_original();
     match &saved.snapshot {

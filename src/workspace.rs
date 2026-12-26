@@ -225,20 +225,18 @@ impl Workspace {
 
     /// Copy installed dependencies into a copy of the checkout, for programs that must run there.
     /// Nothing else that Git ignores goes with them, because it can hold secrets, such as `.env`.
-    /// Build output can be very large, so it is copied only if the file system can share the data.
     pub fn copy_dependencies(&self, path: &Path) -> std::process::Command {
         const COPY: &str = r#"
-            shares= copy="cp -RpH"
+            copy="cp -RpH"
             if [ "$(uname)" = Darwin ]; then
-                shares=yes copy="cp -RpcH"
-            elif cp --reflink=always "$(git rev-parse --git-path index)" "$1/.git/factory-shares" 2>/dev/null; then
-                shares=yes copy="cp -RpH --reflink=auto"
+                copy="cp -RpcH"
+            elif cp --reflink=auto --version >/dev/null 2>&1; then
+                copy="cp -RpH --reflink=auto"
             fi
             git ls-files --others --ignored --exclude-standard --directory -z | while IFS= read -r -d '' name; do
                 name=${name%/}
                 case "${name##*/}" in
                     node_modules | .venv | venv | vendor | deps | _build) ;;
-                    target) [ "$shares" ] || continue ;;
                     *) continue ;;
                 esac
                 # It can also be a link to the folder of another checkout, which the copy must not change.

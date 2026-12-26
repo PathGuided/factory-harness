@@ -22,6 +22,8 @@ pub enum Reply {
     PausedText(std::sync::mpsc::Sender<()>, Receiver<()>, &'static str),
     /// Wait for the client to disconnect during model discovery.
     PauseDiscovery(std::sync::mpsc::Sender<()>, std::sync::mpsc::Sender<()>),
+    /// Model discovery returns no endpoints for this model.
+    MissingModel(&'static str),
     /// Send some text, then nothing more.
     Hang,
     Error(u16, &'static str, Option<&'static str>),
@@ -122,6 +124,10 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
             }
             return Ok(());
         }
+        let request = first.split_whitespace().nth(1).unwrap_or_default();
+        if script.iter().any(|reply| matches!(reply, Reply::MissingModel(id) if request == format!("/models/{id}/endpoints"))) {
+            return respond(&mut stream, "200 OK", "", r#"{"data":{"endpoints":[]}}"#);
+        }
         let endpoints = json!({ "data": { "endpoints": [{ "tag": "example/fp8", "provider_name": PROVIDER, "context_length": window }] } });
         return respond(&mut stream, "200 OK", "", &endpoints.to_string());
     }
@@ -132,6 +138,7 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
     let mut script = script.lock().unwrap();
     let probes = task.split_once("Save it in \"").and_then(|(_, rest)| rest.split_once('"')).map(|(folder, _)| folder.to_string());
     let at = script.iter().position(|reply| match reply {
+        Reply::MissingModel(_) => false,
         Reply::Part("Witness", _) => probes.is_some(),
         Reply::Part(title, _) => task.contains(&format!("# {title}\n")),
         _ => probes.is_none() && !task.starts_with("Do this part"),
@@ -173,7 +180,7 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
             proceed.recv_timeout(PATIENCE).unwrap();
             (vec![json!({ "content": text })], Some("stop"))
         }
-        Reply::Part(..) | Reply::PauseDiscovery(..) => unreachable!("handled above"),
+        Reply::Part(..) | Reply::PauseDiscovery(..) | Reply::MissingModel(_) => unreachable!("handled above"),
         Reply::Hang => (vec![json!({ "content": "Thinking about it" })], None),
         Reply::From(name) => {
             provider = name;
