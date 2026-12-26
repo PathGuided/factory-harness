@@ -385,6 +385,7 @@ async fn start(
     let started = format!("run {run_id} saves to {}", run_dir.display());
     let saved = Saved {
         run_id,
+        cwd: workspace.root.clone(),
         task: task.clone(),
         model,
         review_model,
@@ -444,6 +445,10 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         None => None,
     };
     let workspace = Workspace::open(&cwd()?, identity, &saved.run_id)?;
+    for check in &mut saved.checks {
+        // A command must not reach the first checkout from a new clone.
+        check["command"] = json!(subagents::move_path(check["command"].as_str().unwrap_or(""), &saved.cwd, &workspace.root));
+    }
     // The witness and the second look are looked up when they start. Without them the work can still finish.
     let (client, offers) = connect(&saved.model, &saved.review_model, [None, None]).await?;
 

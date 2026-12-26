@@ -50,6 +50,8 @@ Modulator already asks the agent for a passing check of its last change. Require
 
 A result belongs to the Git tree of the files that it ran on. When the agent finishes, a check without a passing result for the current tree runs. After a failure, the failed checks run first, and the others wait until those pass. The results are events, so a resumed run with the same files does not repeat them.
 
+A layer shows the checkout, which a program that the agent left running can change. So the harness compares when the files changed last, before and after each check. This also shows a file that was changed and restored. A copy of all files would prevent the problem, but build tools would then see new times and build everything again.
+
 The checks run one after another, because two of them can need the same port or database.
 
 They run before the review. A review costs more, and the reviewer is told what passed on the same files.

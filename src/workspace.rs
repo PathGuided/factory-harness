@@ -2,6 +2,7 @@
 use crate::layer;
 use crate::process::{self, Identity};
 use serde_json::Value;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,6 +18,9 @@ pub struct Workspace {
     git_dir: PathBuf,
     run_id: String,
 }
+
+/// Each path with the seconds and nanoseconds of its last change, and its inode.
+pub type ChangeTimes = Vec<(PathBuf, Option<(i64, i64, u64)>)>;
 
 /// A commit that holds the files, on top of the checkout's `HEAD`.
 #[derive(Clone, Debug, PartialEq)]
@@ -117,6 +121,19 @@ impl Workspace {
         let commit = self.git(&["commit-tree", &tree, "-p", &head, "-m", "factory-harness snapshot"])?;
         self.git(&["update-ref", &self.reference(), &commit])?;
         Ok(Snapshot { head, tree, commit })
+    }
+
+    /// When the files that Git does not ignore, and their folders, changed last. A file that was
+    /// changed and restored has the same content, but not the same time.
+    pub fn change_times(&self) -> Result<ChangeTimes, String> {
+        let listed = self.output(self.command(&["ls-files", "-z", "--cached", "--others", "--exclude-standard"]))?;
+        let mut paths = std::collections::BTreeSet::from([self.root.clone()]);
+        for name in listed.split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
+            let path = self.root.join(std::ffi::OsStr::from_bytes(name));
+            paths.extend(path.ancestors().take_while(|path| *path != self.root).map(PathBuf::from));
+        }
+        let time = |path: &PathBuf| std::fs::symlink_metadata(path).ok().map(|file| (file.ctime(), file.ctime_nsec(), file.ino()));
+        Ok(paths.into_iter().map(|path| (path.clone(), time(&path))).collect())
     }
 
     /// The changes between two commits, as text. `diff-tree` ignores most of the user's settings for

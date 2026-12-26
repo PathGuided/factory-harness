@@ -225,11 +225,12 @@ A plan needs a list `gates`. Each one has an `id` and a `command`, which passes 
 This is part of the format of [Verification Planning](https://github.com/PathGuided/verification-planning), so a full plan works too. It also names what each check should prove.
 
 - **Checks run before the agent starts.** So the agent knows which ones fail already. In the result, `before` shows this. A check that failed before the change and passes after it says more than one that always passed.
-- **They run again when the agent is done,** before the review. If one fails, the agent gets its output and continues. A result counts only for exactly the files it ran on, so changed files need new results.
+- **They run again when the agent is done,** before the review. If one fails, the agent gets its output and continues. A result counts only for exactly the files it ran on, so changed files need new results. This includes files that a background program changes while a check runs.
 - **They cost time, not money.** They count toward `--minutes` and run one after another. Without a `timeout`, a check can take all the time that is left.
 - **Each one gets fresh files.** It runs in a private layer or a copy, as [subagents](#subagents) do, so nothing that it writes reaches your checkout or another check. A copy has installed dependencies, but no other files that Git ignores.
 - **Some gates do not run.** The harness leaves out those with `"required": false`, without a command, or with a `phase` other than `merge`. The result lists them as `not-run`.
 - **The plan cannot change during a run.** The agent cannot edit it, and `resume` uses the same one. But the agent can change the tests that a command runs, so look at those changes.
+- **After a `resume`,** a result of the plan still counts if the files are the same. This is different for the commands that the agent ran on its own: it must run those again.
 
 **Read `checks` in the result.** It has the `status`, exit code and time of every check. The events also have the output, and the ID of the files that it ran on.
 

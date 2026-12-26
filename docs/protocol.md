@@ -20,7 +20,7 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 | `tool_start` | `call_id`, `tool` | A tool begins. Its result is a `message` with the role `toolResult`. |
 | `rules` | `event`, `actions`, `outcomes` | Modulator acted. |
 | `snapshot` | `head`, `tree`, `commit`, `bundle`, `sha256` | The changed files were saved to `bundle`. |
-| `check` | `id`, `when`, `command`, `status`, `exit_code`, `seconds`, `tree`, `output` | The harness ran a [required check](../README.md#required-checks). `when` is `before` for the starting commit or `finish`. `status` is `passed`, `failed` or `timeout`. `tree` is the Git tree of the files that it ran on. |
+| `check` | `id`, `when`, `command`, `status`, `exit_code`, `seconds`, `tree`, `output` | The harness ran a [required check](../README.md#required-checks). `when` is `before` for the starting commit or `finish`. `status` is `passed`, `failed`, `timeout`, or `files-changed` if the checkout changed while it ran. `tree` is the Git tree of the files that it ran on. |
 | `review_start` | `number`, `model` | A reviewer starts on a copy of the work. |
 | `review` | `number`, `event` | Something happened in the review. `event` is a `message`, `tool_start`, `rules`, `retry`, `compaction` or `warning` event of the reviewer, without `seq` and `time`. |
 | `review_end` | `number`, `verdict`, `summary`, `findings`, `error`, `cost_usd` | `verdict` is `pass`, `needs-fix`, `failed` or `cancelled`. `error` says why a review failed or was interrupted. |
@@ -84,7 +84,7 @@ The request itself follows [Decision Requests](https://github.com/PathGuided/dec
 | `reviewed` | `true` when the run finished and a reviewer passed exactly these changes against the full task. |
 | `subagents` | How many subagents the run started, including a witness. |
 | `reviews`, `review_model` | How many reviews the run started, and with which model. The model is `null` if a witness takes the place of the review. |
-| `checks` | `null` without `--checks`. Otherwise every gate of the plan with `id`, `title`, `command`, `status`, `reason`, `exit_code`, `seconds` and `before`. `status` is `passed`, `failed` or `timeout` for exactly these files, `stale` if the files changed after the last result, or `not-run`. `before` is the status on the starting commit. |
+| `checks` | `null` without `--checks`. Otherwise every gate of the plan with `id`, `title`, `command`, `status`, `reason`, `exit_code`, `seconds` and `before`. `status` is `passed`, `failed`, `timeout` or `files-changed` for these files, `stale` if the files changed after the last result, or `not-run`. `before` is the status on the starting commit. |
 | `witness` | `null` without `--witness`. Otherwise `model`, `outcome` (`none`, `passed`, `failing` or `skipped`), `reason` and `probes`. A probe has `summary`, `requirement`, `command` and the `status` of its last run: `passed`, `failed`, `timeout` or `probe-invalid`. `none` and `passed` are for exactly these files. A failed probe stays in the list until it passes, also after a later search. |
 | `second_look` | `null` without `--second-look` or if it did not happen in this process. Otherwise `model`, `status` (`delivered`, `skipped` or `failed`), `reason`, `picks` and `cost_usd`. |
 | `findings`, `rejected_findings` | The findings of the last review in this process, and the ones that the agent rejected. A finding has `severity`, `summary`, `path`, `line` and `evidence`. A rejection has the `number` of the finding and the `requirement` that its fix would break. |

@@ -4,7 +4,7 @@ use crate::openrouter::Model;
 use crate::workspace::Snapshot;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const FORMAT: u64 = 1;
 
@@ -27,6 +27,8 @@ pub struct Pending {
 #[derive(Debug)]
 pub struct Saved {
     pub run_id: String,
+    /// The checkout in which the run started.
+    pub cwd: PathBuf,
     pub task: String,
     pub model: Model,
     pub review_model: Model,
@@ -80,6 +82,7 @@ impl Saved {
         };
         let mut saved = Self {
             run_id: text(&start["run_id"]),
+            cwd: text(&start["cwd"]).into(),
             task: text(&start["task"]),
             stacks: texts(&start["stacks"]),
             start_commit: text(&start["start_commit"]),

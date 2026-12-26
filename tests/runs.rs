@@ -1651,16 +1651,48 @@ fn a_result_for_other_files_is_not_reused_and_one_for_these_files_is() {
 
 #[test]
 fn files_that_change_after_a_required_check_do_not_finish() {
-    let (_root, project, provider) = setup(vec![
-        edit(),
-        bash("touch $HOME/armed; (until [ -e $HOME/checking ]; do sleep 0.02; done; echo more >> greeting.txt; touch $HOME/changed) > /dev/null 2>&1 &"),
-        Reply::Text("Done."),
-    ]);
-    let command = "[ -e $HOME/armed ] || exit 0; touch $HOME/checking; until [ -e $HOME/changed ]; do sleep 0.02; done";
-    let plan = plan(&project, json!([{ "id": "EV-1", "command": command, "timeout": 30 }]));
-    let (code, result) = project.run(&provider, &plan.each_ref().map(String::as_str)).end();
+    let (ready, asked) = std::sync::mpsc::channel();
+    let (go_on, resume) = std::sync::mpsc::channel();
+    let look = second_look(Reply::PausedText(ready, resume, "The change looks fine."));
+    let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), look]);
+    let plan = plan(&project, json!([{ "id": "EV-1", "command": "true" }]));
+    let mut run = project.run(&provider, &[&plan.each_ref().map(String::as_str)[..], &SECOND_LOOK].concat());
+    // The second look comes after the checks.
+    asked.recv_timeout(Duration::from_secs(30)).unwrap();
+    std::fs::write(project.checkout().join("greeting.txt"), "goodbye\nmore\n").unwrap();
+    go_on.send(()).unwrap();
+    let (code, result) = run.end();
     assert_eq!((code, checks_of(&result)), (3, vec![("EV-1", "stale", Some("passed"))]), "{result}");
     assert_eq!(result["reason"], "The files changed after the required checks.");
+}
+
+#[test]
+fn a_check_does_not_pass_on_files_that_were_there_only_for_a_moment() {
+    let mut script = vec![
+        edit(),
+        bash(
+            "touch $HOME/armed; (until [ -e $HOME/checking ]; do sleep 0.02; done; cp -p greeting.txt $HOME/kept; echo moment > greeting.txt
+              touch $HOME/changed; until [ -e $HOME/graded ]; do sleep 0.02; done; cp -p $HOME/kept greeting.txt; touch $HOME/restored) > /dev/null 2>&1 &",
+        ),
+    ];
+    script.extend((0..8).map(|_| Reply::Text("Done.")));
+    let (_root, project, provider) = setup(script);
+    let command = "[ -e $HOME/armed ] || exit 1; touch $HOME/checking; until [ -e $HOME/changed ]; do sleep 0.02; done
+        grep -q moment greeting.txt; code=$?; touch $HOME/graded; until [ -e $HOME/restored ]; do sleep 0.02; done; exit $code";
+    let plan = plan(&project, json!([{ "id": "EV-1", "command": command, "timeout": 30 }]));
+    let (code, result) = project.run(&provider, &plan.each_ref().map(String::as_str)).end();
+    assert_eq!((code, checks_of(&result)), (3, vec![("EV-1", "failed", Some("failed"))]), "{result}");
+}
+
+#[test]
+fn after_a_resume_in_a_clone_a_check_does_not_use_the_first_checkout() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Error(400, "Gone", None), Reply::Text("Done.")]);
+    let file = project.checkout().canonicalize().unwrap().join("greeting.txt");
+    let plan = plan(&project, json!([{ "id": "EV-1", "command": format!("grep -q goodbye '{}'", file.display()) }]));
+    assert_eq!(project.run(&provider, &plan.each_ref().map(String::as_str)).end().0, 7);
+    std::fs::write(&file, "something else\n").unwrap();
+    let (code, result) = project.resume(&provider, &project.clone_checkout("clone"), &[]).end();
+    assert_eq!((code, checks_of(&result)), (0, vec![("EV-1", "passed", Some("failed"))]), "{result}");
 }
 
 #[test]
