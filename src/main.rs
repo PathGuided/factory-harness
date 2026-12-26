@@ -156,6 +156,9 @@ struct Options {
     /// Internal: this run is a witness, and saves its probes in that folder
     #[arg(long, hide = true, requires = "part_of")]
     probes: Option<PathBuf>,
+    /// Internal: continue the conversation of the finished part in that run folder
+    #[arg(long, hide = true, requires = "part_of")]
+    after: Option<PathBuf>,
     /// Run commands and file tools as <uid>:<gid>. Needs root
     #[arg(long)]
     shell_user: Option<String>,
@@ -332,6 +335,15 @@ fn cwd() -> Result<PathBuf, String> {
     std::env::current_dir().and_then(|cwd| cwd.canonicalize()).map_err(|error| format!("Cannot read the current directory: {error}"))
 }
 
+/// What an earlier part said and saw, with its paths as they are in this checkout.
+fn conversation_of(run_dir: &Path, root: &Path) -> Result<Vec<Value>, String> {
+    let path = run_dir.join("events.jsonl");
+    let text = |error: String| format!("Cannot continue from {}: {error}", path.display());
+    let saved = Saved::read(&saved::complete_events(&std::fs::read(&path).map_err(|error| text(error.to_string()))?))?;
+    let messages = json!(saved.conversation).to_string();
+    serde_json::from_str(&subagents::move_path(&messages, &saved.cwd, root)).map_err(|error| text(error.to_string()))
+}
+
 async fn start(
     spec: &Path,
     Models { model, review, witness, second_look }: Models,
@@ -413,7 +425,7 @@ async fn start(
         stacks,
         start_commit,
         messages: vec![],
-        conversation: vec![],
+        conversation: options.after.as_deref().map(|dir| conversation_of(dir, &workspace.root)).transpose()?.unwrap_or_default(),
         instructions: vec![],
         queue: vec![],
         pending: None,
@@ -430,6 +442,9 @@ async fn start(
     };
     let mut session = assemble(saved, log, workspace, client, offers, run_dir, limits, identity, commands, None)?;
     session.log.event("run_start", event)?;
+    if let Some(after) = &options.after {
+        session.log.event("continued", json!({ "run_dir": after, "messages": session.agent.messages }))?;
+    }
     note(&started);
     session.open(&task)?;
     Ok(session.run().await)
@@ -607,7 +622,13 @@ fn assemble(
     if let Some(ms) = started["limits"]["max_elapsed_ms"].as_f64() {
         limits.time = limits.time.min(Duration::from_millis(ms as u64));
     }
-    let call_ids = saved.messages.iter().flat_map(saved::calls).filter_map(|call| call["id"].as_str().map(String::from)).collect();
+    let call_ids = saved
+        .messages
+        .iter()
+        .chain(&saved.conversation)
+        .flat_map(saved::calls)
+        .filter_map(|call| call["id"].as_str().map(String::from))
+        .collect();
     let (root, start_text) = (workspace.root.to_string_lossy(), started["startText"].as_str().unwrap_or(""));
     let system = match &limits.probes {
         Some(probes) => session::witness_prompt(&root, probes, start_text),

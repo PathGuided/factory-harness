@@ -111,6 +111,8 @@ Rounds of parallel work, in which all steps of a round must end before the next 
 
 Each subagent starts from the last merged commit. Its layer is mounted over the unchanged checkout, and Git then switches the files in the layer to that commit, which writes only the files that differ. So layers are not stacked, and a merge does not change the files under a step that is running.
 
+A subagent with an empty conversation reads the same code again that the step before it had read. So a step copies the conversation of a finished step that it requires, with the paths changed to its own checkout. Several steps can continue from the same one. The copied replies count toward the length of the conversation, but not toward its cost or turns. In a trial with 8 steps, this halved the time to the first review. With 5 steps it made no difference.
+
 A merge that conflicts keeps the version that was merged first. The next attempt starts from this result, with the step's other changes in it. It is not merged itself until the repair is done. A conflict does not count as a failure, because it needs another merge each time, so it cannot repeat for ever.
 
 The merged work is saved to the run folder after each step, before the step is `done`. A resumed run applies it to the checkout first. If it cannot be saved, the run ends as `blocked`, and the step is not done.

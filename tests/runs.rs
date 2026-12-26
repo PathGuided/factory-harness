@@ -1761,7 +1761,7 @@ fn status_of(result: &Value) -> Vec<(&str, u64)> {
 
 /// Wait until subagents with this text in their task have asked the model so many times.
 fn wait_for_requests(provider: &Provider, text: &str, count: usize) {
-    let asked = |request: &&Value| request["messages"][1]["content"].as_str().unwrap().contains(text);
+    let asked = |request: &&Value| task_of(request).contains(text);
     let deadline = Instant::now() + Duration::from_secs(60);
     while provider.requests().iter().filter(asked).count() < count {
         assert!(Instant::now() < deadline, "fewer than {count} requests for {text}");
@@ -1807,7 +1807,7 @@ fn independent_steps_change_one_file_at_the_same_time_and_the_next_step_sees_bot
     assert!(lines.contains("first\n") && lines.contains("second\n") && !project.checkout().join("greeting.txt").exists(), "{lines}");
 
     // The third step knows what the others reported. The main agent also gets what each step asked for.
-    let asked = |text: &str| provider.requests().iter().any(|request| request["messages"][1]["content"].as_str().unwrap().contains(text));
+    let asked = |text: &str| provider.requests().iter().any(|request| task_of(request).contains(text));
     assert!(asked("# Already done: Step 2: two\n\nReport of two.") && asked("EV-1: `grep second"));
     let conversation = provider.last_conversation();
     assert!(conversation.contains("## Step 3: three\n\nDo three.\n\n### Report of the subagent\n\nReport of three."), "{conversation}");
@@ -1823,6 +1823,74 @@ fn independent_steps_change_one_file_at_the_same_time_and_the_next_step_sees_bot
     );
     let first = events(&project, "step").into_iter().find(|step| step["step"] == 3).unwrap();
     assert_eq!((&first["status"], &first["waits_for"]), (&json!("waiting"), &json!([1, 2])));
+}
+
+#[test]
+fn a_step_continues_the_conversation_of_the_one_it_needs_that_has_seen_the_most() {
+    let (_root, project, provider) = setup(vec![
+        part("Step 1: one", bash("echo 1 > one")),
+        part("Step 1: one", Reply::Text("Report of one.")),
+        part("Step 2: two", bash("pwd; echo 2 > two; head -c 5000 /dev/zero | tr '\\0' y")),
+        part("Step 2: two", Reply::Text("Report of two.")),
+        part("Step 3: three", bash("test -e one && test -e two && echo 3 > three")),
+        part("Step 3: three", Reply::Text("Report of three.")),
+        part("Step 4: four", bash("test -e three && echo 4 > four")),
+        part("Step 4: four", Reply::Text("Report of four.")),
+        part("Step 5: five", bash("test -e three && echo 5 > five")),
+        part("Step 5: five", Reply::Text("Report of five.")),
+        Reply::Text("All steps are done."),
+    ]);
+    let steps = steps(&project, &[("one", &[]), ("two", &[]), ("three", &[1, 2]), ("four", &[3]), ("five", &[3])]);
+    let (code, result) = project.run(&provider, &steps.each_ref().map(String::as_str)).end();
+    assert_eq!((code, status_of(&result)), (0, vec![("done", 1); 5]), "{result}");
+    assert_eq!(result["total_cost_usd"].as_f64().map(|cost| format!("{cost:.2}")), Some("0.11".into()), "a copied reply costs nothing");
+
+    let first = |title: &str| provider.requests().into_iter().find(|request| task_of(request).contains(&format!("# {title}\n"))).unwrap();
+    let (two, three) = (first("Step 2: two"), first("Step 3: three"));
+    let conversation = three["messages"].as_array().unwrap();
+    assert!(conversation[3]["content"].as_str().unwrap().contains("yyyy"), "{three}");
+    assert_eq!(conversation[4]["content"], "Report of two.");
+    let news = task_of(&three);
+    assert!(news.contains("Others changed these files since you last saw them:\n\none\n\nThe rest"), "{news}");
+    assert_eq!(three["messages"][0], two["messages"][0].to_string().replace("2-copy", "3-copy").parse::<Value>().unwrap());
+    // Each of the last two goes on from the third step, with all that it had seen.
+    for title in ["Step 4: four", "Step 5: five"] {
+        let request = first(title);
+        let text = request["messages"].to_string();
+        assert!(text.contains("yyyy") && text.contains("Report of three."), "{text}");
+        assert!(!text.contains("2-copy") && !text.contains("3-copy"), "{text}");
+    }
+}
+
+#[test]
+fn a_step_that_continues_keeps_its_task_when_its_conversation_is_shortened() {
+    let root = tempfile::tempdir().unwrap();
+    let project = Project::new(root.path());
+    let provider = Provider::with_window(
+        vec![
+            part("Step 1: one", print("FIRST")),
+            part("Step 1: one", print("SECOND")),
+            part("Step 1: one", Reply::Text("Report of one.")),
+            part("Step 2: two", bash("echo 2 > two")),
+            part("Step 2: two", Reply::Text("Report of two.")),
+            part("Step 3: three", print("THIRD")),
+            part("Step 3: three", print("FOURTH")),
+            part("Step 3: three", Reply::Text("Note.")),
+            part("Step 3: three", bash("echo 3 > three")),
+            part("Step 3: three", Reply::Text("Report of three.")),
+            Reply::Text("All steps are done."),
+        ],
+        12_000,
+    );
+    let steps = steps(&project, &[("one", &[]), ("two", &[]), ("three", &[1, 2])]);
+    let (code, result) = project.run(&provider, &steps.each_ref().map(String::as_str)).end();
+    let log = project.read("run/subagents/3/events.jsonl");
+    let kinds: Vec<Value> = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["type"].clone()).collect();
+    assert!(kinds.contains(&json!("compaction")), "{kinds:?}");
+    assert_eq!((code, status_of(&result)), (0, vec![("done", 1); 3]), "{result}");
+    let last = provider.requests().into_iter().rfind(|request| task_of(request).contains("# Step 3: three")).unwrap();
+    let text = last["messages"].to_string();
+    assert!(!text.contains("THIRDx") && text.contains("Do three."), "{text}");
 }
 
 #[test]
@@ -1894,6 +1962,30 @@ fn steps_wait_for_a_provider_that_is_gone() {
     assert_eq!((code, status_of(&result)[0]), (7, ("ready", 1)), "{result}");
     let (code, result) = project.resume(&provider, &project.checkout(), &[]).end();
     assert_eq!((code, status_of(&result)), (0, vec![("done", 1), ("done", 1)]), "{result}");
+}
+
+// cargo test --test runs resumed_steps_do_not_continue_their_own_unmerged_attempt
+#[test]
+fn resumed_steps_do_not_continue_their_own_unmerged_attempt() {
+    let (_root, project, provider) = setup(vec![
+        part("Step 1: one", bash("echo discarded > one")),
+        part("Step 1: one", Reply::Error(400, "Gone", None)),
+        // Only the first request after resume matters.
+        part("Step 1: one", Reply::Error(400, "Gone", None)),
+    ]);
+    // Steps 1 and 2 share a subagent. Step 3 keeps the plan parallel on resume.
+    let steps = steps(&project, &[("one", &[]), ("two", &[1]), ("three", &[])]);
+    let args = [&steps.each_ref().map(String::as_str)[..], &["--parallel", "1"]].concat();
+    let (code, result) = project.run(&provider, &args).end();
+    assert_eq!(code, 7, "{result}");
+    assert!(!project.checkout().join("one").exists());
+
+    let before = provider.requests().len();
+    let (code, result) = project.resume(&provider, &project.checkout(), &["--parallel", "1"]).end();
+    assert_eq!(code, 7, "{result}");
+    let requests = provider.requests();
+    let retry = requests[before..].iter().find(|request| task_of(request).contains("# Step 1: one")).unwrap();
+    assert!(!retry["messages"].to_string().contains("echo discarded"), "{retry}");
 }
 
 // cargo test --test runs status_counts_a_running_delegate_without_using_a_step_slot
