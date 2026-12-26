@@ -6,6 +6,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Not looked up on the `PATH`: the agent may be able to write to a folder on it, and this
+/// program can run as root and passes on the API key.
+const BUBBLEWRAP: &str = "/usr/bin/bwrap";
+
 /// The way in which this machine allows such a mount.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mount {
@@ -36,7 +40,7 @@ pub fn command(mount: Mount, checkout: &Path, git_objects: &Path, upper: &Path, 
             command.arg("in-layer").args([checkout, git_objects, upper]).args(args);
         }
         Mount::Bubblewrap => {
-            command = Command::new("bwrap");
+            command = Command::new(BUBBLEWRAP);
             command.args(["--die-with-parent", "--dev-bind", "/", "/", "--bind"]).args([git_objects, &objects]);
             command.arg("--overlay-src").arg(checkout);
             command.arg("--overlay").args([upper, &work, checkout]).arg("--chdir").arg(checkout);

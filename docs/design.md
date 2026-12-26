@@ -65,7 +65,7 @@ On Linux the private view is an OverlayFS layer, mounted over the checkout at th
 
 Each layer has Git data of its own that hides the checkout's. Otherwise a commit in a linked worktree would move the `HEAD` of the checkout, because that Git data is outside the layer. The existing Git objects are shown at a second path.
 
-The harness first tries to mount the layer itself, and then with `bwrap`, which some systems allow where they refuse other programs. It checks that Git sees a clean checkout inside, and uses copies if not. `bwrap` stays as a process whose environment others can read, so the API key goes to the subagent through a pipe.
+The harness first tries to mount the layer itself, and then with `/usr/bin/bwrap`, which some systems allow where they refuse other programs. It does not look for `bwrap` on the `PATH`, where the agent could put a program of its own. It checks that Git sees a clean checkout inside, and uses copies if not. `bwrap` stays as a process whose environment others can read, so the API key goes to the subagent through a pipe.
 
 ## Waiting for a decision
 

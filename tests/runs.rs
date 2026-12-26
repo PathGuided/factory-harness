@@ -692,6 +692,14 @@ fn subagents_end_with_an_interruption_or_with_the_run() {
     assert!(gone(&second), "a killed run leaves nothing running");
 }
 
+fn wait_for(path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{} did not appear", path.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn a_merge_never_overwrites_a_file_that_changed_meanwhile() {
     let (_root, project, provider) = setup(vec![
@@ -704,9 +712,7 @@ fn a_merge_never_overwrites_a_file_that_changed_meanwhile() {
         Reply::Text("Done."),
     ]);
     let mut run = project.run(&provider, &SUBAGENTS);
-    while !project.root.join("home/started").exists() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for(&project.root.join("home/started"));
     std::fs::write(project.checkout().join("new.txt"), "mine\n").unwrap();
     std::fs::write(project.root.join("home/edited"), "").unwrap();
     let (code, result) = run.end();
@@ -729,9 +735,7 @@ fn subagent_changes_are_withheld_even_when_a_concurrent_edit_is_outside_the_patc
         Reply::Text("Done."),
     ]);
     let mut run = project.run(&provider, &SUBAGENTS);
-    while !project.root.join("home/started").exists() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for(&project.root.join("home/started"));
     std::fs::write(project.checkout().join("list.txt"), "1\n2\n3\n4\n5\n6\n7\n").unwrap();
     std::fs::write(project.root.join("home/edited"), "").unwrap();
     let (code, result) = run.end();
@@ -993,4 +997,23 @@ fn shell_user_subagents_in_a_layer() {
     assert_eq!((project.read("checkout/greeting.txt"), project.read("checkout/more.txt")), ("goodbye\n".into(), "more\n".into()));
     let owner = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(project.checkout().join("more.txt")).unwrap());
     assert_eq!(owner, 1000);
+}
+
+// Shows a failure only where the harness cannot mount a layer itself, such as a default Docker container.
+#[test]
+fn a_bwrap_that_the_agent_could_have_written_is_not_used() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_root, project, provider) = setup(vec![
+        delegate(&["first"]),
+        part("first", bash("echo new > new.txt")),
+        part("first", Reply::Text("Done.")),
+        Reply::Text("Done."),
+    ]);
+    let fake = project.root.join("bin/bwrap");
+    std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
+    std::fs::write(&fake, "#!/bin/sh\ntouch \"$HOME/used\"\nexit 1\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, result) = project.run(&provider, &SUBAGENTS).end();
+    assert_eq!(code, 0, "{result}");
+    assert!(!project.root.join("home/used").exists());
 }

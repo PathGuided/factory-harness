@@ -255,7 +255,7 @@ The harness tries this by itself, and `files` in the [`subagent_start` event](do
 | --- | --- |
 | Podman, rootless | Nothing |
 | Docker | `--security-opt seccomp=unconfined`. This also lifts Docker's other limits on system calls, so decide if you want that. |
-| Linux without a container | Nothing if programs may create user namespaces. On systems that restrict this, such as Ubuntu 24.04, `bwrap` (bubblewrap) `>= 0.11` |
+| Linux without a container | Nothing if programs may create user namespaces. On systems that restrict this, such as Ubuntu 24.04, bubblewrap `>= 0.11` at `/usr/bin/bwrap` |
 | Other containers, such as `crun` | Permission to create a user namespace. If the harness runs as root, also the capabilities `SETUID`, `SETGID` and `SETFCAP`. `CAP_SYS_ADMIN` works too. |
 
 The run folder must be on a normal file system, such as a volume. The file system of the container itself is often an overlay, and cannot hold another one.
