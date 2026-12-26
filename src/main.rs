@@ -1,0 +1,424 @@
+//! factory-harness: a coding agent for unattended work, with Modulator built in.
+mod control;
+mod engine;
+mod log;
+mod openrouter;
+mod process;
+mod saved;
+mod session;
+mod tools;
+mod workspace;
+
+use clap::{Args, Parser, Subcommand};
+use engine::Engine;
+use log::{now_ms, Log};
+use openrouter::{Client, Model, Offer};
+use process::Identity;
+use saved::{check_answer, span, Saved};
+use serde_json::{json, Value};
+use session::{interrupted_results, system_prompt, Limits, Session};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::signal::unix::{signal, Signal, SignalKind};
+use workspace::Workspace;
+
+#[derive(Parser)]
+#[command(version, about = "Run a coding agent on a spec, unattended, with Modulator's rules")]
+struct Cli {
+    #[command(subcommand)]
+    command: Task,
+}
+
+#[derive(Subcommand)]
+enum Task {
+    /// Start a run in the current Git checkout
+    Run {
+        /// A file with the task
+        spec: PathBuf,
+        /// OpenRouter model ID, or a Pi model reference
+        #[arg(long)]
+        model: String,
+        /// OpenRouter provider slug that must serve the model. Repeat to allow several
+        #[arg(long)]
+        provider: Vec<String>,
+        /// Reasoning effort, such as low, medium or high
+        #[arg(long)]
+        reasoning: Option<String>,
+        /// Modulator stack pack to turn on. Repeat for several
+        #[arg(long)]
+        stack: Vec<String>,
+        /// Folder for the event log and saved files. It must be new or empty
+        #[arg(long)]
+        run_dir: Option<PathBuf>,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// Continue a saved run, in the same checkout or in a fresh clone
+    Resume {
+        /// The run folder
+        run_dir: PathBuf,
+        /// A JSON file with the answer to the open decision request
+        #[arg(long)]
+        answer: Option<PathBuf>,
+        /// An instruction to add to the task
+        #[arg(long)]
+        message: Option<String>,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// Internal: run one file tool as the shell user
+    #[command(hide = true)]
+    FileTool,
+}
+
+#[derive(Args)]
+struct Options {
+    /// Stop after spending this many US dollars
+    #[arg(long, default_value_t = 5.0)]
+    budget: f64,
+    /// Stop after this many minutes, not counting waits for decisions
+    #[arg(long, default_value_t = 60.0)]
+    minutes: f64,
+    /// Stop after this many model replies
+    #[arg(long, default_value_t = 200)]
+    turns: u64,
+    /// Minutes to wait for a decision before saving the run and exiting
+    #[arg(long, default_value_t = 30.0)]
+    decision_wait: f64,
+    /// Run commands and file tools as <uid>:<gid>. Needs root
+    #[arg(long)]
+    shell_user: Option<String>,
+}
+
+pub struct Signals([(&'static str, Signal); 3]);
+
+impl Signals {
+    fn new() -> Result<Self, String> {
+        let on = |kind| signal(kind).map_err(|error| error.to_string());
+        Ok(Self([
+            ("SIGTERM", on(SignalKind::terminate())?),
+            ("SIGINT", on(SignalKind::interrupt())?),
+            ("SIGHUP", on(SignalKind::hangup())?),
+        ]))
+    }
+
+    pub async fn next(&mut self) -> &'static str {
+        let [a, b, c] = &mut self.0;
+        tokio::select! { _ = a.1.recv() => a.0, _ = b.1.recv() => b.0, _ = c.1.recv() => c.0 }
+    }
+}
+
+/// A line for a person. Stderr can be closed, which must not stop a run.
+pub fn note(text: &str) {
+    let _ = writeln!(std::io::stderr(), "factory-harness: {text}");
+}
+
+fn main() {
+    let task = Cli::parse().command;
+    if let Task::FileTool = task {
+        std::process::exit(tools::file_tool_main());
+    }
+    // Keeps other processes of the same user from reading the API key out of /proc.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0)
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("an async runtime");
+    let result = runtime.block_on(async {
+        match task {
+            Task::Run { spec, model, provider, reasoning, stack, run_dir, options } => {
+                let pi = pi_dir();
+                let model = openrouter::resolve(&model, provider, reasoning, pi.as_deref())?;
+                start(&spec, model, stack, run_dir, options).await
+            }
+            Task::Resume { run_dir, answer, message, options } => resume(&run_dir, answer.as_deref(), message, options).await,
+            Task::FileTool => unreachable!("handled above"),
+        }
+    });
+    let code = match result {
+        Ok(result) => {
+            let outcome = result["outcome"].as_str().unwrap_or("error");
+            note(&format!("{outcome}{}", result["reason"].as_str().map(|reason| format!(": {reason}")).unwrap_or_default()));
+            session::exit_code(outcome)
+        }
+        Err(problem) => {
+            note(&problem);
+            2
+        }
+    };
+    // The thread that reads stdin never ends by itself.
+    std::process::exit(code);
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn pi_dir() -> Option<PathBuf> {
+    std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from).or_else(|| Some(home()?.join(".pi/agent")))
+}
+
+fn limits(options: &Options) -> Result<(Limits, Identity), String> {
+    let minutes = |value: f64, name: &str| {
+        Duration::try_from_secs_f64(value * 60.).map_err(|_| format!("--{name} must be a number of minutes, 0 or more."))
+    };
+    if options.budget.is_nan() || options.budget <= 0. {
+        return Err("--budget must be more than 0.".into());
+    }
+    let limits = Limits {
+        budget_usd: options.budget,
+        turns: options.turns,
+        time: minutes(options.minutes, "minutes")?,
+        decision_wait: minutes(options.decision_wait, "decision-wait")?,
+    };
+    let identity = options.shell_user.as_deref().map(Identity::parse).transpose().map_err(|error| format!("--shell-user: {error}."))?;
+    Ok((limits, identity.unwrap_or_default()))
+}
+
+async fn connect(model: &Model) -> Result<(Client, Offer), String> {
+    let client = Client::new(openrouter::key(pi_dir().as_deref())?);
+    let offer = client.offer(model).await.map_err(|failure| failure.reason)?;
+    Ok((client, offer))
+}
+
+fn cwd() -> Result<PathBuf, String> {
+    std::env::current_dir().and_then(|cwd| cwd.canonicalize()).map_err(|error| format!("Cannot read the current directory: {error}"))
+}
+
+async fn start(spec: &Path, model: Model, stacks: Vec<String>, run_dir: Option<PathBuf>, options: Options) -> Result<Value, String> {
+    let (limits, identity) = limits(&options)?;
+    let task = std::fs::read_to_string(spec).map_err(|error| format!("Cannot read {}: {error}", spec.display()))?;
+    if task.trim().is_empty() {
+        return Err(format!("{} is empty.", spec.display()));
+    }
+    let time = humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string().replace(':', "-");
+    let run_id = format!("{}-{}", time.trim_end_matches('Z'), &engine::uuid()[..8]);
+    let workspace = Workspace::open(&cwd()?, identity, &run_id)?;
+    let start_commit = workspace.head().map_err(|_| "The checkout has no commit yet.")?;
+    if !workspace.clean()? {
+        return Err("The checkout has uncommitted changes. Commit them or use a clean clone.".into());
+    }
+    let (client, offer) = connect(&model).await?;
+
+    let run_dir = match run_dir {
+        Some(run_dir) => run_dir,
+        None => match std::env::var_os("FACTORY_STATE_DIR") {
+            Some(state) => PathBuf::from(state),
+            None => home().ok_or("Set HOME or FACTORY_STATE_DIR.")?.join(".local/state/factory-harness"),
+        }
+        .join("runs")
+        .join(&run_id),
+    };
+    let text = |error: std::io::Error| format!("Cannot use {}: {error}", run_dir.display());
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&run_dir).map_err(text)?;
+    let run_dir = run_dir.canonicalize().map_err(text)?;
+    if run_dir.starts_with(&workspace.root) {
+        return Err("The run folder must be outside the checkout.".into());
+    }
+    if std::fs::read_dir(&run_dir).map_err(text)?.next().is_some() {
+        return Err(format!("{} is not empty. Use `resume` to continue a saved run.", run_dir.display()));
+    }
+    let (log, _) = Log::open(&run_dir.join("events.jsonl"))?;
+    let event = json!({
+        "format": saved::FORMAT, "run_id": run_id, "version": env!("CARGO_PKG_VERSION"), "engine": engine::versions(),
+        "run_dir": run_dir, "cwd": workspace.root, "start_commit": start_commit,
+        "model": { "id": model.id, "providers": model.pins, "reasoning": model.reasoning }, "stacks": stacks, "task": task,
+    });
+    let started = format!("run {run_id} saves to {}", run_dir.display());
+    let saved = Saved {
+        run_id,
+        task: task.clone(),
+        model,
+        stacks,
+        start_commit,
+        messages: vec![],
+        instructions: vec![],
+        queue: vec![],
+        pending: None,
+        decisions: 0,
+        snapshot: None,
+        started_calls: vec![],
+        turns: 0,
+        cost: 0.,
+        last: now_ms(),
+        outcome: None,
+    };
+    let mut session = assemble(saved, log, workspace, client, offer, run_dir, limits, identity, None)?;
+    session.log.event("run_start", event)?;
+    note(&started);
+    session.open(&task)?;
+    Ok(session.run().await)
+}
+
+async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, options: Options) -> Result<Value, String> {
+    let (limits, identity) = limits(&options)?;
+    let run_dir = run_dir.canonicalize().map_err(|_| format!("There is no run folder at {}.", run_dir.display()))?;
+    let path = run_dir.join("events.jsonl");
+    if !path.exists() {
+        return Err(format!("There is no saved run in {}.", run_dir.display()));
+    }
+    let (mut log, events) = Log::open(&path)?;
+    let mut saved = Saved::read(&events)?;
+    drop(events);
+    if saved.outcome.as_deref() == Some("finished") && message.is_none() {
+        return Err("This run is finished. Use --message to give it more work.".into());
+    }
+    let answer = match answer {
+        Some(file) => {
+            let pending = saved.pending.as_ref().ok_or("This run has no open decision request.")?;
+            let answer = std::fs::read_to_string(file).map_err(|error| format!("Cannot read {}: {error}", file.display()))?;
+            let answer = serde_json::from_str(&answer).map_err(|error| format!("{} is not valid JSON: {error}", file.display()))?;
+            Some(check_answer(pending, &answer).map_err(|error| format!("{}: {error}.", file.display()))?)
+        }
+        None => None,
+    };
+    let workspace = Workspace::open(&cwd()?, identity, &saved.run_id)?;
+    let (client, offer) = connect(&saved.model).await?;
+
+    let original = workspace.is_original();
+    match &saved.snapshot {
+        _ if original => {}
+        Some((snapshot, bundle, sha256)) => {
+            let bytes = std::fs::read(run_dir.join(bundle)).map_err(|error| format!("Cannot read {bundle}: {error}"))?;
+            if engine::hex(&Sha256::digest(&bytes)) != *sha256 {
+                return Err(format!("{bundle} is damaged."));
+            }
+            workspace.restore(&bytes, snapshot)?;
+        }
+        // Stopped before the first snapshot, so the starting commit is all there is.
+        None => {
+            if !workspace.clean()? {
+                return Err("The checkout has uncommitted changes. Resume in a fresh clone.".into());
+            }
+            workspace.git(&["checkout", "-q", "--detach", &saved.start_commit])?;
+        }
+    }
+    let away = span(now_ms().saturating_sub(saved.last));
+    log.event(
+        "resume",
+        json!({ "run_id": saved.run_id, "version": env!("CARGO_PKG_VERSION"), "engine": engine::versions(), "restored": !original }),
+    )?;
+    if let (Some(answer), Some(pending)) = (answer, &mut saved.pending) {
+        log.event("decision_answer", json!({ "request_id": pending.request_id, "answer": answer }))?;
+        saved.instructions.push(saved::answer_text(&pending.request, &answer));
+        pending.answer = Some(answer);
+    }
+    for result in interrupted_results(&saved) {
+        log.event("message", json!({ "message": result }))?;
+        saved.messages.push(result);
+    }
+    let mut resume_note = format!("[harness] The run stopped and has been resumed after {away}. ");
+    if original {
+        resume_note += "The checkout is the same. Programs you left running have stopped.";
+    } else {
+        resume_note += "The checkout is a new one with your changes restored. Files that Git ignores, such as installed dependencies and build output, are missing, and nothing you started is running.";
+        if let Some(count) = workspace.commits_behind().filter(|count| *count > 0) {
+            resume_note +=
+                &format!(" The default branch has {count} commit{} that this work does not include.", if count == 1 { "" } else { "s" });
+        }
+    }
+    resume_note += " Earlier checks no longer count as passed: run them again before you finish.";
+    if let Some(text) = message {
+        // As a queued command, it survives another stop before it is delivered.
+        log.event("command", json!({ "command": "steer", "id": null, "message": text, "queued": true }))?;
+        saved.queue.push(saved::Queued { id: Value::Null, text, follow_up: false });
+    }
+    note(&format!("run {} resumed from {}", saved.run_id, run_dir.display()));
+    Ok(assemble(saved, log, workspace, client, offer, run_dir, limits, identity, Some(resume_note))?.run().await)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble(
+    saved: Saved,
+    log: Log,
+    workspace: Workspace,
+    client: Client,
+    offer: Offer,
+    run_dir: PathBuf,
+    mut limits: Limits,
+    identity: Identity,
+    resume_note: Option<String>,
+) -> Result<Session, String> {
+    let scratch = run_dir.join("scratch");
+    std::fs::create_dir_all(&scratch).map_err(|error| format!("Cannot create {}: {error}", scratch.display()))?;
+    if identity.0.is_some() {
+        // The shell user reads long outputs from `scratch`, and nothing else.
+        for (path, mode) in [(&run_dir, 0o711), (&scratch, 0o755)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| error.to_string())?;
+        }
+    }
+    let declarations = tools::declarations();
+    let engine = Engine::load(identity, &workspace.root)?;
+    let state = resume_note.as_ref().map(|note| {
+        let mut messages = saved.messages.clone();
+        // Modulator reads complete conversations. The real answer follows in the log.
+        if let Some(pending) = &saved.pending {
+            messages.push(json!({
+                "role": "toolResult", "toolCallId": pending.call_id, "toolName": "request_decision", "isError": false,
+                "content": [{ "type": "text", "text": "Waiting for the operator." }], "timestamp": now_ms(),
+            }));
+        }
+        messages.push(json!({ "role": "user", "content": note, "timestamp": now_ms() }));
+        json!({ "startCommit": saved.start_commit, "task": saved.task, "messages": messages })
+    });
+    // A model can also have called tools that do not exist. They are part of the conversation.
+    let mut names: Vec<_> = declarations.iter().map(|tool| tool["function"]["name"].clone()).collect();
+    names.extend(saved.messages.iter().flat_map(saved::calls).map(|call| call["name"].clone()));
+    let started = engine.call(
+        "start",
+        &json!({
+            "cwd": workspace.root, "repoPath": workspace.root, "stacks": saved.stacks, "scratchDir": scratch,
+            "model": format!("openrouter/{}", saved.model.id), "sessionId": saved.run_id, "tools": names, "saved": state,
+        }),
+    )?;
+    // A team pack can lower the limits.
+    if let Some(usd) = started["limits"]["max_spend_usd"].as_f64() {
+        limits.budget_usd = limits.budget_usd.min(usd);
+    }
+    if let Some(ms) = started["limits"]["max_elapsed_ms"].as_f64() {
+        limits.time = limits.time.min(Duration::from_millis(ms as u64));
+    }
+    let system = system_prompt(&workspace.root.to_string_lossy(), started["startText"].as_str().unwrap_or(""));
+    let (snapshot, bundle) = saved.snapshot.map_or((None, None), |(snapshot, bundle, _)| (Some(snapshot), Some(bundle)));
+    Ok(Session {
+        log,
+        engine,
+        client,
+        model: saved.model,
+        offer,
+        workspace,
+        identity,
+        limits,
+        run_dir,
+        system,
+        tools: declarations,
+        run_id: saved.run_id,
+        task: saved.task,
+        start_commit: saved.start_commit,
+        commands: control::listen(),
+        listening: true,
+        signals: Signals::new()?,
+        messages: saved.messages,
+        instructions: saved.instructions,
+        queue: saved.queue,
+        pending: saved.pending,
+        decisions: saved.decisions,
+        snapshot,
+        bundle,
+        earlier_turns: saved.turns,
+        unrestored_checks: started["unrestoredChecks"].clone(),
+        resume_note,
+        turns: 0,
+        cost: 0.,
+        usage: [0; 4],
+        context: 0,
+        started: Instant::now(),
+        waited: Duration::ZERO,
+        background: vec![],
+        refused: 0,
+        report: String::new(),
+    })
+}

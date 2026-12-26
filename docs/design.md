@@ -1,0 +1,64 @@
+# Design
+
+Factory Harness does one job: run one coding agent on one task, without a person present, in a container that can disappear. A factory starts many of these processes. It is not a scheduler, and it does not create containers, commits or pull requests.
+
+## Parts
+
+```text
+stdin  -> commands ─┐                         ┌─> OpenRouter
+                    ├─> session (agent loop) ─┼─> tools: bash, read, edit, write, request_decision
+stdout <- events  <─┘        │                └─> Modulator's rule engine (QuickJS)
+                             v
+                run folder: events.jsonl, saved files
+```
+
+| File | Responsibility |
+| --- | --- |
+| `src/main.rs` | Options, and what `run` and `resume` check before they start |
+| `src/session.rs` | The agent loop, limits, decisions and finishing |
+| `src/saved.rs` | Rebuilds the state of a run from its events |
+| `src/log.rs`, `src/control.rs` | Events out, commands in |
+| `src/openrouter.rs` | Requests, provider pins, retries, Pi's settings |
+| `src/tools.rs`, `src/process.rs` | Tools, and every program that the harness starts |
+| `src/workspace.rs` | Saves and restores the files in the checkout |
+| `src/engine.rs`, `engine/` | Modulator and the decision-request checker |
+
+## The event log is the checkpoint
+
+The harness writes each step to `events.jsonl` before it takes the next one. Resuming means reading that file. There is no second state file that can disagree with it, and a crash at any point leaves a log that can be continued. Half a line at the end is dropped.
+
+After each turn, the changed files are saved as a Git commit under `refs/factory/<run>`, and then as a bundle in the run folder. This uses a separate index, so the agent's own staging area does not change. The log names the new bundle before the old one is deleted, so a valid copy always exists.
+
+A tool call that was running when the process died gets a result that says so. The harness does not repeat it, because it may have had an effect.
+
+## Waiting for a decision
+
+A waiting process costs a container but answers fast. A stopped one costs nothing but must be started again. So the harness does both: it saves the run first, waits for a limited time, and then exits. The supervisor that started it decides where the run folder lives and when to resume.
+
+An old answer can meet a changed world. The agent is told how long the answer took, and to check that what it described is still true. The answer covers one request only.
+
+## Modulator runs in an embedded engine
+
+Modulator is JavaScript, and its rules change often. Porting about 23,000 bundled lines to Rust would create a second version that drifts from the first. Running Node beside the harness would bring back most of the memory that this harness exists to save.
+
+So the harness embeds [QuickJS](https://github.com/quickjs-ng/quickjs) and runs Modulator's own code. `engine/modulator.mjs` is a generated bundle of one Modulator commit. The files in `engine/shims/` provide the parts of Node that it uses: files, paths, hashes and short programs such as Git.
+
+A mistake in a shim could make a rule stay silent. One test therefore replays the same session in Node and in the embedded engine, and compares every decision. If the engine throws an error outside a rule, the run ends with `error` instead of continuing without rules. If one rule fails, its `rules` event has an outcome with the status `failed`.
+
+## What protects a run
+
+| Risk | Protection |
+| --- | --- |
+| The agent reports unchecked work as done | Modulator's finish checks. A check that stays open ends the run as `blocked`. |
+| The agent reads the API key | It is not in the environment of commands. With `--shell-user`, the agent runs as a user who cannot read it anywhere. |
+| The agent answers its own request | Commands arrive only on the harness's stdin. There is no socket or port. |
+| The agent leaves programs running | Each command has its own process group, which is killed on timeout, on `abort` and at the end. A program that starts its own session can escape, so the container must end too. |
+| A different provider answers | The provider's name is checked on the first event of each reply. |
+| A silent provider | A request ends after 5 minutes without data, and is retried. |
+| Two processes resume the same run | The event log is locked. |
+
+The harness does not restrict the network or the file system. That is the container's job.
+
+## File systems
+
+The harness needs nothing from the file system except what Git needs. Isolated reviews and parallel agents will need several copies of a checkout. The first version will use Git for that. OverlayFS can make copies faster, but it needs privileges that many containers do not have, so it will be an option and not a requirement.

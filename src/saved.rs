@@ -1,0 +1,215 @@
+//! What an event log says about a run. `resume` continues from this.
+use crate::openrouter::Model;
+use crate::workspace::Snapshot;
+use serde_json::{json, Value};
+
+pub const FORMAT: u64 = 1;
+
+#[derive(Clone, Debug)]
+pub struct Queued {
+    pub id: Value,
+    pub text: String,
+    pub follow_up: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Pending {
+    pub request_id: String,
+    pub call_id: String,
+    pub request: Value,
+    pub asked: u64,
+    pub answer: Option<Value>,
+}
+
+#[derive(Debug)]
+pub struct Saved {
+    pub run_id: String,
+    pub task: String,
+    pub model: Model,
+    pub stacks: Vec<String>,
+    pub start_commit: String,
+    pub messages: Vec<Value>,
+    /// What the operator added to the task, in order.
+    pub instructions: Vec<String>,
+    pub queue: Vec<Queued>,
+    pub pending: Option<Pending>,
+    pub decisions: usize,
+    pub snapshot: Option<(Snapshot, String, String)>,
+    pub started_calls: Vec<String>,
+    pub turns: u64,
+    pub cost: f64,
+    /// When the last event was written, and how the last process ended.
+    pub last: u64,
+    pub outcome: Option<String>,
+}
+
+impl Saved {
+    pub fn read(events: &[Value]) -> Result<Self, String> {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+        let texts = |value: &Value| value.as_array().into_iter().flatten().map(text).collect::<Vec<_>>();
+        let start = events.first().filter(|event| event["type"] == "run_start").ok_or("The run folder has no saved run.")?;
+        if start["format"] != FORMAT {
+            return Err(format!("The run was saved in format {}. This harness reads format {FORMAT}.", start["format"]));
+        }
+        let model = &start["model"];
+        let mut saved = Self {
+            run_id: text(&start["run_id"]),
+            task: text(&start["task"]),
+            stacks: texts(&start["stacks"]),
+            start_commit: text(&start["start_commit"]),
+            model: Model {
+                id: text(&model["id"]),
+                pins: texts(&model["providers"]),
+                reasoning: model["reasoning"].as_str().map(String::from),
+            },
+            messages: vec![],
+            instructions: vec![],
+            queue: vec![],
+            pending: None,
+            decisions: 0,
+            snapshot: None,
+            started_calls: vec![],
+            turns: 0,
+            cost: 0.,
+            last: 0,
+            outcome: None,
+        };
+        for event in events {
+            saved.last = event["time"].as_u64().unwrap_or(saved.last);
+            match event["type"].as_str().unwrap_or("") {
+                "resume" => saved.outcome = None,
+                "message" => saved.add_message(event),
+                "command" if event["queued"] == true => saved.queue.push(Queued {
+                    id: event["id"].clone(),
+                    text: text(&event["message"]),
+                    follow_up: event["command"] == "follow_up",
+                }),
+                "tool_start" => saved.started_calls.push(text(&event["call_id"])),
+                "snapshot" => {
+                    let snapshot = Snapshot { head: text(&event["head"]), tree: text(&event["tree"]), commit: text(&event["commit"]) };
+                    saved.snapshot = Some((snapshot, text(&event["bundle"]), text(&event["sha256"])));
+                }
+                "decision_request" => {
+                    saved.decisions += 1;
+                    saved.pending = Some(Pending {
+                        request_id: text(&event["request_id"]),
+                        call_id: text(&event["call_id"]),
+                        request: event["request"].clone(),
+                        asked: saved.last,
+                        answer: None,
+                    });
+                }
+                "decision_answer" => {
+                    if let Some(pending) = &mut saved.pending {
+                        pending.answer = Some(event["answer"].clone());
+                        saved.instructions.push(answer_text(&pending.request, &event["answer"]));
+                    }
+                }
+                "run_end" => saved.outcome = event["result"]["outcome"].as_str().map(String::from),
+                _ => {}
+            }
+        }
+        Ok(saved)
+    }
+
+    fn add_message(&mut self, event: &Value) {
+        let message = &event["message"];
+        match message["role"].as_str() {
+            Some("assistant") => {
+                self.turns += 1;
+                self.cost += message["usage"]["cost"]["total"].as_f64().unwrap_or(0.);
+            }
+            Some("toolResult") if self.pending.as_ref().is_some_and(|pending| message["toolCallId"] == pending.call_id.as_str()) => {
+                self.pending = None
+            }
+            _ => {}
+        }
+        if let Some(text) = event["operator"].as_str() {
+            self.instructions.push(text.into());
+        }
+        if let Some(queued) = event["delivers"].as_u64() {
+            if (queued as usize) < self.queue.len() {
+                self.queue.remove(queued as usize);
+            }
+        }
+        self.messages.push(message.clone());
+    }
+
+    /// Tool calls of the last reply that have no result yet.
+    pub fn open_calls(&self) -> Vec<Value> {
+        let Some(last) = self.messages.iter().rposition(|message| message["role"] == "assistant") else { return vec![] };
+        let answered: Vec<_> = self.messages[last + 1..].iter().map(|message| &message["toolCallId"]).collect();
+        calls(&self.messages[last]).into_iter().filter(|call| !answered.contains(&&call["id"])).collect()
+    }
+}
+
+pub fn calls(message: &Value) -> Vec<Value> {
+    message["content"].as_array().into_iter().flatten().filter(|block| block["type"] == "toolCall").cloned().collect()
+}
+
+/// Check an answer against the request it is for. Returns it without unknown fields.
+pub fn check_answer(pending: &Pending, answer: &Value) -> Result<Value, String> {
+    if answer["request_id"] != pending.request_id.as_str() {
+        return Err(format!("The open request is {}, not {}", pending.request_id, answer["request_id"]));
+    }
+    if pending.answer.is_some() {
+        return Err(format!("{} is already answered", pending.request_id));
+    }
+    let options = pending.request["alternatives"].as_array().map_or(0, Vec::len) as u64;
+    match &answer["choice"] {
+        Value::Null => {}
+        choice if choice.as_u64().is_some_and(|choice| (1..=options).contains(&choice)) => {}
+        _ => return Err(format!("\"choice\" must be a number from 1 to {options}")),
+    }
+    let text = answer["text"].as_str().map(str::trim).filter(|text| !text.is_empty());
+    if answer["choice"].is_null() && text.is_none() {
+        return Err("Give a \"choice\", a \"text\" or both".into());
+    }
+    Ok(json!({ "request_id": pending.request_id, "choice": answer["choice"], "text": text, "by": answer["by"].as_str() }))
+}
+
+pub fn answer_text(request: &Value, answer: &Value) -> String {
+    let mut text = format!("Decision on \"{}\":", request["headline"].as_str().unwrap_or_default());
+    if let Some(choice) = answer["choice"].as_u64() {
+        let label = request["alternatives"][choice as usize - 1]["label"].as_str().unwrap_or_default();
+        text += &format!(" choice {choice}, \"{label}\".");
+    }
+    if let Some(note) = answer["text"].as_str() {
+        text += &format!(" {note}");
+    }
+    text
+}
+
+pub fn span(ms: u64) -> String {
+    match ms / 60_000 {
+        0 => "less than a minute".into(),
+        minutes @ 1..=119 => format!("{minutes} min"),
+        minutes @ 120..=2879 => format!("{} hours", minutes / 60),
+        minutes => format!("{} days", minutes / 1440),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_must_fit_the_open_request() {
+        let mut pending = Pending {
+            request_id: "r-d1".into(),
+            call_id: "c".into(),
+            asked: 0,
+            answer: None,
+            request: json!({ "headline": "Keep?", "alternatives": [{ "label": "Keep" }, { "label": "Delete" }] }),
+        };
+        let check = |pending: &Pending, answer: Value| check_answer(pending, &answer).is_ok();
+        assert!(check(&pending, json!({ "request_id": "r-d1", "choice": 2 })));
+        assert!(check(&pending, json!({ "request_id": "r-d1", "text": "Neither. Stop." })));
+        assert!(!check(&pending, json!({ "request_id": "r-d2", "choice": 2 })));
+        assert!(!check(&pending, json!({ "request_id": "r-d1", "choice": 3 })));
+        assert!(!check(&pending, json!({ "request_id": "r-d1", "choice": 0 })));
+        assert!(!check(&pending, json!({ "request_id": "r-d1", "text": " " })));
+        pending.answer = Some(json!({ "choice": 1 }));
+        assert!(!check(&pending, json!({ "request_id": "r-d1", "choice": 2 })));
+    }
+}

@@ -1,0 +1,239 @@
+//! Complete runs of the real binary against a scripted OpenRouter server.
+//! Run one with `cargo test --test runs <name>`.
+mod support;
+
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+use support::*;
+
+fn setup(script: Vec<Reply>) -> (tempfile::TempDir, Project, Provider) {
+    let root = tempfile::tempdir().unwrap();
+    let project = Project::new(root.path());
+    (root, project, Provider::new(script))
+}
+
+fn edit() -> Reply {
+    call("edit", json!({ "path": "greeting.txt", "edits": [{ "oldText": "hello", "newText": "goodbye" }] }))
+}
+
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill").args(["-0", pid.trim()]).stderr(std::process::Stdio::null()).status().unwrap().success()
+}
+
+fn gone(pid: &str) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while alive(pid) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    !alive(pid)
+}
+
+fn write_go() -> Reply {
+    call("write", json!({ "path": "greeting.go", "content": "package greeting\n" }))
+}
+
+#[test]
+fn a_finish_with_unchecked_code_is_refused_until_a_check_passes() {
+    let (_root, project, provider) =
+        setup(vec![write_go(), Reply::Text("Done."), bash("go test ./..."), Reply::Text("Added the package. The tests pass.")]);
+    project.use_go();
+    let (code, result) = project.run(&provider, &["--stack", "go"]).end();
+    assert_eq!((code, &result["report"]), (0, &json!("Added the package. The tests pass.")), "{result}");
+    assert_eq!((&result["turns"], &result["usage"]["cache_read"], &result["reviewed"]), (&json!(4), &json!(1600), &json!(false)));
+    let requests = provider.requests();
+    assert_eq!(requests[0]["provider"], json!({ "only": ["example"], "allow_fallbacks": false }));
+    let messages = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(messages[2]["reasoning_details"][0]["text"], "Next step.");
+    assert_eq!(messages[3]["tool_call_id"], messages[2]["tool_calls"][0]["id"]);
+    let refusal = requests[2]["messages"].as_array().unwrap().last().unwrap().clone();
+    assert!(refusal["content"].as_str().unwrap().contains("Go code has no passing check"), "{refusal}");
+}
+
+#[test]
+fn a_run_that_ignores_a_failing_check_is_not_finished() {
+    let (_root, project, provider) = setup(vec![write_go(), Reply::Text("Done."), Reply::Text("Done anyway.")]);
+    project.use_go();
+    let (code, result) = project.run(&provider, &["--stack", "go"]).end();
+    assert_eq!((code, &result["reason"]), (3, &json!("Finish checks still open: go-check-before-finish.")));
+}
+
+#[test]
+fn a_check_from_before_a_resume_does_not_count() {
+    let (_root, project, provider) = setup(vec![
+        write_go(),
+        bash("go test ./..."),
+        Reply::Hang,
+        Reply::Text("Done."),
+        bash("go test ./..."),
+        Reply::Text("Added the package. The tests pass."),
+    ]);
+    project.use_go();
+    let mut run = project.run(&provider, &["--stack", "go"]);
+    run.until(|event| event["type"] == "delta" && event["text"] == "Thinking about it");
+    assert!(std::process::Command::new("kill").arg(run.child.id().to_string()).status().unwrap().success());
+    assert_eq!(run.end().0, 130);
+    let (code, result) = project.resume(&provider, &project.clone_checkout("clone"), &[]).end();
+    assert_eq!((code, &result["turns"]), (0, &json!(3)), "{result}\n{}", provider.last_conversation());
+}
+
+#[test]
+fn a_run_waits_for_a_decision_and_continues_with_the_answer() {
+    let (_root, project, provider) = setup(vec![edit(), call("request_decision", decision()), Reply::Text("Kept the greetings.")]);
+    let mut run = project.run(&provider, &[]);
+    let request = run.event("decision_wait");
+    let id = request["request_id"].clone();
+    run.send(json!({ "type": "answer", "id": 1, "request_id": "other", "choice": 1 }));
+    assert_eq!(run.event("response")["success"], false);
+    run.send(json!({ "type": "answer", "id": 2, "request_id": id, "choice": 1, "text": "Ask again in March.", "by": "Sam" }));
+    assert_eq!(run.event("response")["success"], true);
+    let (code, _) = run.end();
+    assert_eq!(code, 0);
+    let conversation = provider.last_conversation();
+    assert!(conversation.contains("choice 1, \"Keep them\". Ask again in March."), "{conversation}");
+}
+
+#[test]
+fn an_unanswered_decision_saves_the_run_which_resumes_in_a_fresh_clone() {
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        bash("mkdir ignored && touch ignored/x && echo new > new.txt && git add new.txt"),
+        call("request_decision", decision()),
+        Reply::Text("Kept the greetings."),
+    ]);
+    let (code, result) = project.run(&provider, &["--decision-wait", "0.01"]).end();
+    assert_eq!((code, &result["outcome"], &result["resumable"]), (6, &json!("needs-decision"), &json!(true)));
+    let id = result["decision"]["request_id"].clone();
+
+    let clone = project.clone_checkout("clone");
+    let answer = project.root.join("answer.json");
+    std::fs::write(&answer, json!({ "request_id": id, "choice": 2 }).to_string()).unwrap();
+    let (code, result) = project.resume(&provider, &clone, &["--answer", answer.to_str().unwrap()]).end();
+    assert_eq!((code, &result["turns"]), (0, &json!(1)), "{result}");
+    assert_eq!((project.read("clone/greeting.txt"), project.read("clone/new.txt")), ("goodbye\n".into(), "new\n".into()));
+    assert_eq!(project.git(&clone, &["status", "--porcelain"]), "M greeting.txt\n?? new.txt");
+    let conversation = provider.last_conversation();
+    let (answered, resumed) =
+        (conversation.find("choice 2, \"Delete them\"").unwrap(), conversation.find("The checkout is a new one").unwrap());
+    assert!(answered < resumed, "{conversation}");
+}
+
+#[test]
+fn a_decision_without_an_authority_goes_back_to_the_agent() {
+    let mut needless = decision();
+    needless["authority"] = Value::Null;
+    let (_root, project, provider) = setup(vec![edit(), call("request_decision", needless), Reply::Text("Kept the greetings.")]);
+    let mut run = project.run(&provider, &[]);
+    let (code, _) = run.end();
+    assert_eq!(code, 0);
+    assert!(run.seen.iter().all(|event| event["type"] != "decision_request"));
+}
+
+#[test]
+fn a_killed_run_resumes_in_its_checkout() {
+    let (_root, project, provider) = setup(vec![edit(), bash("echo $$ > ../pid; sleep 60"), Reply::Text("Changed the greeting.")]);
+    let mut run = project.run(&provider, &[]);
+    run.until(|event| event["type"] == "tool_start" && event["tool"] == "bash");
+    run.send(json!({ "type": "steer", "id": "s1", "message": "Keep the comma." }));
+    run.event("response");
+    run.child.kill().unwrap();
+    run.child.wait().unwrap();
+    // As a machine that dies while it writes.
+    let log = project.run_dir().join("events.jsonl");
+    let saved = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, saved + "{\"seq\":99,\"ty").unwrap();
+
+    let (code, _) = project.resume(&provider, &project.checkout(), &[]).end();
+    assert_eq!(code, 0);
+    let conversation = provider.last_conversation();
+    assert!(conversation.contains("The harness stopped while this ran"), "{conversation}");
+    assert!(conversation.contains("[operator] Keep the comma."), "{conversation}");
+    let _ = std::process::Command::new("kill").args(["-9", project.read("pid").trim()]).status();
+}
+
+#[test]
+fn an_operator_interrupts_steers_and_queues_work() {
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        bash("echo $$ > ../pid; sleep 60"),
+        Reply::Hang,
+        Reply::Text("Changed the greeting."),
+        Reply::Text("Also checked the notes."),
+    ]);
+    let mut run = project.run(&provider, &[]);
+    run.send(json!({ "type": "follow_up", "id": "f", "message": "Then check the notes." }));
+    run.until(|event| event["type"] == "tool_start" && event["tool"] == "bash");
+    while project.read("pid").is_empty() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    run.send(json!({ "type": "abort", "id": "a", "message": "Do not wait for that." }));
+    run.until(|event| event["type"] == "delta" && event["text"] == "Thinking about it");
+    assert!(gone(&project.read("pid")), "the interrupted command must stop");
+    run.send(json!({ "type": "abort", "id": "b", "message": "Finish now." }));
+    let (code, result) = run.end();
+    assert_eq!((code, &result["report"]), (0, &json!("Also checked the notes.")));
+    let conversation = provider.last_conversation();
+    let order: Vec<_> =
+        ["Do not wait for that.", "Finish now.", "Then check the notes."].iter().map(|text| conversation.find(text).unwrap()).collect();
+    assert!(order.is_sorted(), "{conversation}");
+}
+
+#[test]
+fn an_abort_without_a_message_ends_a_run_that_can_resume() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Hang, Reply::Text("Changed the greeting.")]);
+    let mut run = project.run(&provider, &[]);
+    // The text of a reply arrives before the reply, also when all of it comes at once.
+    let first = run.until(|event| event["type"] == "delta" || event["message"]["role"] == "assistant");
+    assert_eq!(first["type"], "delta");
+    run.until(|event| event["type"] == "delta" && event["text"] == "Thinking about it");
+    run.send(json!({ "type": "abort" }));
+    let (code, result) = run.end();
+    assert_eq!((code, &result["outcome"]), (130, &json!("cancelled")));
+    // Meanwhile somebody else changed the project.
+    project.git(&project.checkout(), &["stash", "-q"]);
+    project.git(&project.checkout(), &["commit", "-q", "--allow-empty", "-m", "Later work"]);
+    assert_eq!(project.resume(&provider, &project.clone_checkout("clone"), &[]).end().0, 0);
+    assert_eq!(project.read("clone/greeting.txt"), "goodbye\n");
+    assert!(provider.last_conversation().contains("The default branch has 1 commit that this work does not include."));
+}
+
+#[test]
+fn provider_errors_are_retried_only_when_waiting_can_help() {
+    let (_root, project, provider) = setup(vec![Reply::Error(429, "Busy", Some("0")), edit(), Reply::Error(402, "No credits", None)]);
+    let (code, result) = project.run(&provider, &[]).end();
+    assert_eq!((code, &result["outcome"]), (7, &json!("provider-unavailable")));
+    assert_eq!(provider.requests().len(), 3);
+
+    let (_root, project, provider) = setup(vec![Reply::From("Somebody Else")]);
+    let (code, result) = project.run(&provider, &[]).end();
+    assert_eq!(code, 7);
+    assert!(result["reason"].as_str().unwrap().contains("pinned to Example Cloud"), "{result}");
+}
+
+#[test]
+fn a_listener_that_stops_reading_does_not_stop_the_run() {
+    let mut script: Vec<_> = (0..12).map(|i| bash(&format!("head -c 30000 /dev/zero | tr '\\0' {}", i % 10))).collect();
+    script.extend([edit(), Reply::Text("Changed the greeting.")]);
+    let (_root, project, provider) = setup(script);
+    let (spec, run_dir) = (project.root.join("spec.md"), project.run_dir());
+    let mut command = project.command(
+        &provider,
+        &project.checkout(),
+        &["run", spec.to_str().unwrap(), "--model", "example/model", "--run-dir", run_dir.to_str().unwrap()],
+    );
+    let mut child = command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn commands_and_their_children_stop_on_time() {
+    let (_root, project, provider) = setup(vec![
+        call("bash", json!({ "command": "sleep 60 & echo $! > ../slow; wait", "timeout_s": 1 })),
+        bash("sleep 60 >/dev/null 2>&1 & echo $! > ../left"),
+        edit(),
+        Reply::Text("Changed the greeting."),
+    ]);
+    let (code, _) = project.run(&provider, &[]).end();
+    assert_eq!(code, 0);
+    assert!(provider.last_conversation().contains("Killed after 1 s."));
+    assert!(gone(&project.read("slow")) && gone(&project.read("left")));
+}

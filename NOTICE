@@ -1,0 +1,10 @@
+Factory Harness
+Copyright 2026 PathGuided
+
+This product includes software developed at PathGuided
+(https://pathguided.com/).
+
+The folder engine/ contains bundled code from Modulator
+(https://github.com/PathGuided/modulator) and Decision Requests
+(https://github.com/PathGuided/decision-requests), both licensed under
+Apache-2.0. engine/versions.json names their commits.

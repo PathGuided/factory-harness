@@ -1,0 +1,125 @@
+//! Every program the harness starts: as the shell user, in its own process
+//! group, without credentials in its environment.
+use std::ffi::CStr;
+use std::io::{Read, Write};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The user that runs commands. `None` is the user running the harness.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Identity(pub Option<(u32, u32)>);
+
+impl Identity {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let ids = text.split_once(':').and_then(|(u, g)| Some((u.parse().ok()?, g.parse().ok()?)));
+        let (uid, gid) = ids.ok_or("use <uid>:<gid>, such as 1000:1000")?;
+        if unsafe { libc::geteuid() } != 0 {
+            return Err("only root can run commands as another user".into());
+        }
+        if uid == 0 {
+            return Err("the shell user must not be root".into());
+        }
+        Ok(Self(Some((uid, gid))))
+    }
+
+    /// The environment for a command. It keeps credentials out of `env` output, and
+    /// drops variables that point Git at another repository.
+    pub fn env(&self) -> Vec<(String, String)> {
+        let mut env: Vec<_> = std::env::vars().filter(|(name, _)| !hidden(name)).collect();
+        if let Some(home) = self.0.and_then(|(uid, _)| home_of(uid)) {
+            env.retain(|(name, _)| name != "HOME" && !name.starts_with("XDG_"));
+            env.push(("HOME".into(), home));
+        }
+        env
+    }
+
+    pub fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command.env_clear().envs(self.env()).process_group(0);
+        if let Some((uid, gid)) = self.0 {
+            // As root, `uid` also drops root's supplementary groups.
+            command.uid(uid).gid(gid);
+        }
+        command
+    }
+}
+
+fn hidden(name: &str) -> bool {
+    let upper = name.to_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIALS"].iter().any(|end| upper.ends_with(end)) || upper.starts_with("GIT_")
+}
+
+fn home_of(uid: u32) -> Option<String> {
+    let entry = unsafe { libc::getpwuid(uid) };
+    if entry.is_null() {
+        return None;
+    }
+    Some(unsafe { CStr::from_ptr((*entry).pw_dir) }.to_string_lossy().into_owned())
+}
+
+/// Kills a process group when dropped, so a cancelled command cannot survive.
+pub struct Group(pub i32);
+
+impl Group {
+    pub fn alive(&self) -> bool {
+        unsafe { libc::kill(-self.0, 0) == 0 }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        unsafe { libc::kill(-self.0, libc::SIGKILL) };
+    }
+}
+
+pub struct Output {
+    /// The exit code, or 128 plus the signal number.
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+/// Run a short program and wait. Used for Git, the file tools and the engine.
+pub fn run(mut command: Command, input: Option<&[u8]>, timeout: Duration) -> std::io::Result<Output> {
+    command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let group = Group(child.id() as i32);
+    let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let stdin = child.stdin.take();
+    std::thread::scope(|scope| {
+        let out = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let err = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        scope.spawn(move || {
+            // A program may exit without reading its input.
+            stdin.zip(input).map(|(mut pipe, input)| pipe.write_all(input))
+        });
+        let deadline = Instant::now() + timeout;
+        let mut pause = Duration::from_micros(200);
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    drop(group);
+                    child.wait()?;
+                    return Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                }
+                None => std::thread::sleep(pause),
+            }
+            pause = (pause * 2).min(Duration::from_millis(10));
+        };
+        // Anything it left running would hold the pipes open.
+        drop(group);
+        Ok(Output {
+            code: status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+            stdout: out.join().expect("reader")?,
+            stderr: String::from_utf8_lossy(&err.join().expect("reader")?).into_owned(),
+        })
+    })
+}

@@ -1,0 +1,94 @@
+# Protocol
+
+This page is for programs that start, watch and control runs. The [README](../README.md) shows the common cases.
+
+- **stdout** carries events: one JSON object per line.
+- **stdin** accepts commands: one JSON object per line, up to 1 MB. Closing stdin does not stop a run. It only means that no command or answer can arrive.
+- **stderr** has short lines for people. Do not parse them.
+
+If a run cannot start, for example because the checkout has uncommitted changes, stdout stays empty, stderr says why, and the exit code is `2`.
+
+## Events
+
+Every event except `delta` has `seq`, `time` and `type`, and is saved in `events.jsonl`. `seq` counts up by one and continues after a resume. `time` is in milliseconds since 1970. A resumed process prints only new events. Ignore event types and fields that you do not know.
+
+| Type | Fields | When |
+| --- | --- | --- |
+| `run_start` | `format`, `run_id`, `version`, `engine`, `run_dir`, `cwd`, `start_commit`, `model`, `stacks`, `task` | Once, as the first event of a run. |
+| `resume` | `run_id`, `version`, `engine`, `restored` | A new process continues the run. `restored` is true in a new checkout. |
+| `message` | `message` | A message joined the conversation. It uses Pi's message format. For your messages, `command_id` is the `id` of your command. |
+| `tool_start` | `call_id`, `tool` | A tool begins. Its result is a `message` with the role `toolResult`. |
+| `rules` | `event`, `actions`, `outcomes` | Modulator acted. |
+| `snapshot` | `head`, `tree`, `commit`, `bundle`, `sha256` | The changed files were saved to `bundle`. |
+| `decision_request` | `request_id`, `call_id`, `request` | The agent needs a decision. |
+| `decision_wait` | `request_id`, `until` | Everything is saved. An answer on stdin is accepted until `until`. |
+| `decision_answer` | `request_id`, `answer` | An answer was accepted. |
+| `decision_returned` | `request` | A request named no missing authority, so the agent decides itself. |
+| `command` | `command`, `id`, `message`, `queued` | A `steer`, `follow_up` or `abort` was saved. |
+| `response` | `command`, `id`, `success`, `error` | The reply to a command. |
+| `retry` | `attempt`, `reason`, `wait_ms` | A model request failed and will be repeated. |
+| `warning` | `message` | Something needs attention, but the run continues. |
+| `run_end` | `result` | The last event of a process. |
+| `delta` | `kind`, `text` | A piece of `text` or `reasoning` as the model writes it. Not saved. A slow listener misses some, but never misses other events. |
+
+## Commands
+
+Each command can have an `id` of any JSON type. The harness answers with a `response` event that repeats it.
+
+| Type | Fields | Effect |
+| --- | --- | --- |
+| `steer` | `message` | Delivered before the next model request. A running command finishes first. |
+| `follow_up` | `message` | Delivered when the agent finishes and its checks pass. One at a time, in order. |
+| `abort` | `message` (optional) | Closes the model request or kills the running command. With `message`, the run continues from it. Without, the run ends as `cancelled`. |
+| `answer` | `request_id`, `choice`, `text`, `by` | Answers the open request. |
+| `get_state` | | The response has `state`: `status`, `request_id`, `turns`, `cost_usd`, `context_tokens` and `queued`. |
+
+`steer`, `follow_up` and `abort` messages become part of the task, so finish checks see them as requirements.
+
+`SIGTERM`, `SIGINT` and `SIGHUP` save the run and end it as `cancelled`. Allow a few seconds before you kill the process.
+
+## Answers
+
+```json
+{ "type": "answer", "request_id": "<from the request>", "choice": 1, "text": "Optional note", "by": "Sam" }
+```
+
+- `request_id` must match the open request, so a late answer cannot settle a different question.
+- `choice` is the number of an entry in the request's `alternatives`. The first is `1`.
+- Give `choice`, `text` or both. `by` is optional and is shown to the agent.
+- A request accepts one answer.
+
+`resume --answer <file>` takes the same object. `type` is not needed there.
+
+The request itself follows [Decision Requests](https://github.com/PathGuided/decision-requests), version 1. Its `headline`, `situation`, `question`, `recommendation` and `alternatives` are written for a reader who has not seen the work.
+
+## Result
+
+`run_end` holds one `result`:
+
+| Field | Meaning |
+| --- | --- |
+| `outcome`, `reason` | How the process ended. See the [exit codes](../README.md#exit-codes). |
+| `report` | The agent's last report. It is the agent's own claim. |
+| `reviewed` | Always `false` in this version. |
+| `turns`, `cost_usd`, `usage` | For this process only. The cost is what OpenRouter reported. An interrupted request can cost more than is shown. |
+| `run_id`, `run_dir`, `model`, `start_commit` | Identify the run. |
+| `snapshot` | The commit that holds the saved files, on top of the checkout's `HEAD`. |
+| `resumable` | `false` when the files could not be saved. The checkout is then the only copy. |
+| `undelivered` | Messages that the agent did not receive. A resume delivers them. |
+| `decision` | The open request, when the outcome is `needs-decision`. |
+| `unrestored_checks` | After a resume: rules that no longer know what happened before it. |
+
+If the process was killed, there is no `run_end`. The run can still be resumed.
+
+## Run folder
+
+| File | Content |
+| --- | --- |
+| `events.jsonl` | The complete record. Resume reads nothing else except the bundle it names. |
+| `files-<commit>.bundle` | A Git bundle with the changed files. Only the newest is kept. |
+| `scratch/` | Long outputs that Modulator stored for the agent. After a move to another machine, the agent may refer to a path that no longer exists. |
+
+The folder contains your source code, the task and everything the agent read. It never contains the API key, unless the agent printed it from somewhere else.
+
+One process can use a run folder at a time. On a network file system, this protection depends on its support for file locks.

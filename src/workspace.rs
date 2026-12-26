@@ -1,0 +1,134 @@
+//! The Git checkout: what changed, and copies of it that survive the container.
+use crate::process::{self, Identity};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub struct Workspace {
+    pub root: PathBuf,
+    identity: Identity,
+    git_dir: PathBuf,
+    run_id: String,
+}
+
+/// A commit that holds the files, on top of the checkout's `HEAD`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub head: String,
+    pub tree: String,
+    pub commit: String,
+}
+
+impl Workspace {
+    pub fn open(cwd: &Path, identity: Identity, run_id: &str) -> Result<Self, String> {
+        let mut workspace = Self { root: cwd.into(), identity, git_dir: PathBuf::new(), run_id: run_id.into() };
+        let root = workspace.git(&["rev-parse", "--show-toplevel"]).map_err(|error| format!("Run this inside a Git checkout. {error}"))?;
+        workspace.root = root.into();
+        workspace.git_dir = workspace.git(&["rev-parse", "--absolute-git-dir"])?.into();
+        Ok(workspace)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.identity.command("git");
+        command.current_dir(&self.root).args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false"]).args(args);
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+        for role in ["AUTHOR", "COMMITTER"] {
+            command.env(format!("GIT_{role}_NAME"), "factory-harness").env(format!("GIT_{role}_EMAIL"), "factory-harness@localhost");
+        }
+        command
+    }
+
+    fn output(&self, command: Command) -> Result<Vec<u8>, String> {
+        let args: Vec<_> = command.get_args().skip(4).map(|arg| arg.to_string_lossy().into_owned()).collect();
+        match process::run(command, None, GIT_TIMEOUT) {
+            Ok(run) if run.code == 0 => Ok(run.stdout),
+            Ok(run) => Err(format!("git {} failed: {}", args.join(" "), run.stderr.trim())),
+            Err(error) => Err(format!("git {} failed: {error}", args.join(" "))),
+        }
+    }
+
+    pub fn git(&self, args: &[&str]) -> Result<String, String> {
+        self.output(self.command(args)).map(|out| String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    pub fn head(&self) -> Result<String, String> {
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    pub fn clean(&self) -> Result<bool, String> {
+        Ok(self.git(&["status", "--porcelain"])?.is_empty())
+    }
+
+    fn reference(&self) -> String {
+        format!("refs/factory/{}", self.run_id)
+    }
+
+    /// Whether this checkout is the one the run worked in.
+    pub fn is_original(&self) -> bool {
+        self.git(&["rev-parse", "--verify", "--quiet", &self.reference()]).is_ok()
+    }
+
+    /// Save all files that Git does not ignore. The checkout and its index stay as they are.
+    pub fn snapshot(&self, last: Option<&Snapshot>) -> Result<Snapshot, String> {
+        // A separate index, kept between snapshots so Git reads only changed files again.
+        let index = self.git_dir.join(format!("factory-{}.index", self.run_id));
+        if !index.exists() {
+            let mut copy = self.identity.command("cp");
+            copy.arg("-p").arg(self.git_dir.join("index")).arg(&index);
+            // Without a copy, Git reads every file once.
+            let _ = process::run(copy, None, GIT_TIMEOUT);
+        }
+        let with_index = |args: &[&str]| {
+            let mut command = self.command(args);
+            command.env("GIT_INDEX_FILE", &index);
+            self.output(command).map(|out| String::from_utf8_lossy(&out).trim().to_string())
+        };
+        with_index(&["add", "--all", "--", "."])?;
+        let tree = with_index(&["write-tree"])?;
+        let head = self.head()?;
+        if let Some(last) = last.filter(|last| last.tree == tree && last.head == head) {
+            return Ok(last.clone());
+        }
+        let commit = self.git(&["commit-tree", &tree, "-p", &head, "-m", "factory-harness snapshot"])?;
+        self.git(&["update-ref", &self.reference(), &commit])?;
+        Ok(Snapshot { head, tree, commit })
+    }
+
+    /// Everything after `start` that a clone of the project needs to restore a snapshot.
+    pub fn bundle(&self, start: &str) -> Result<Vec<u8>, String> {
+        self.output(self.command(&["bundle", "create", "-q", "-", &self.reference(), &format!("^{start}")]))
+    }
+
+    pub fn restore(&self, bundle: &[u8], snapshot: &Snapshot) -> Result<(), String> {
+        if !self.clean()? {
+            return Err("The checkout has uncommitted changes. Resume in a fresh clone.".into());
+        }
+        // The shell user may not be able to read the run folder, so write a copy as that user.
+        let copy = self.git_dir.join(format!("factory-{}.bundle", self.run_id));
+        let mut write = self.identity.command("sh");
+        write.args(["-c", "cat > \"$1\"", "sh"]).arg(&copy);
+        let written = process::run(write, Some(bundle), GIT_TIMEOUT).map_err(|error| format!("Cannot copy the saved files: {error}"))?;
+        if written.code != 0 {
+            return Err(format!("Cannot copy the saved files: {}", written.stderr.trim()));
+        }
+        let reference = self.reference();
+        let fetched = self.git(&["fetch", "-q", "--no-tags", &copy.to_string_lossy(), &reference]);
+        let _ = std::fs::remove_file(&copy);
+        fetched.map_err(|error| format!("Cannot restore the saved files. The clone needs the commit the run started from. {error}"))?;
+        if self.head()? != snapshot.head {
+            self.git(&["checkout", "-q", "--detach", &snapshot.head])?;
+        }
+        self.git(&["read-tree", "--reset", "-u", &snapshot.commit])?;
+        self.git(&["reset", "-q", "--mixed", &snapshot.head])?;
+        // Last, because `is_original` trusts the files of a checkout that has it.
+        self.git(&["update-ref", &reference, &snapshot.commit])?;
+        Ok(())
+    }
+
+    /// Commits on the remote's default branch that the run does not have.
+    pub fn commits_behind(&self) -> Option<u64> {
+        self.git(&["rev-list", "--count", "HEAD..refs/remotes/origin/HEAD"]).ok()?.parse().ok()
+    }
+}

@@ -1,0 +1,250 @@
+# Factory Harness (`factory-harness`)
+
+**One small program that runs a coding agent unattended in a container, with [Modulator](https://github.com/PathGuided/modulator) built in.**
+
+Give it a Git checkout, a spec and an OpenRouter model. It works until the spec is done, a limit is reached, or it needs a decision that only a person can make. It has no interface: events go out on stdout, and commands come in on stdin.
+
+| When this happens during a run... | Factory Harness... |
+| --- | --- |
+| The agent says it is done, but the changed code has no passing check | Refuses the finish and says which check to run. A run that keeps ignoring the check ends as `blocked`, not `finished`. |
+| The agent needs a decision that it has no authority to make | Sends you a [decision request](https://github.com/PathGuided/decision-requests) and waits 30 minutes. Answer in time and the run continues at once. |
+| Nobody answers in time | Saves the run and exits. Answer days later, and it continues in a fresh clone. |
+| The container is killed | Continues from the last completed step, if the run folder survived. |
+| You want to correct the agent | Takes your message before the next model request, stops the current work for it, or keeps it until the agent finishes. |
+| OpenRouter is busy or fails | Retries with increasing waits, then saves the run and exits. |
+| A provider other than the pinned one answers | Ends the run instead of using the answer. |
+
+> **Status: first milestone.** The agent loop, tools, Modulator's rules, live control, decisions and resume work and are tested on Linux and macOS. **There is no isolated review yet**, so every result says `"reviewed": false`. Subagents, compaction and parallel workspaces are [not built yet](#what-is-not-built-yet). Options and formats can still change.
+
+**Contents**
+- [Install and Quickstart](#install-and-quickstart)
+- [Watch and Steer a Run](#watch-and-steer-a-run)
+- [Decisions: Answer Now or Next Week](#decisions-answer-now-or-next-week)
+- [Run It in a Container](#run-it-in-a-container)
+- [Modulator's Rules](#modulators-rules)
+- [Options, Limits and Exit Codes](#options-limits-and-exit-codes)
+- [What Is Not Built Yet](#what-is-not-built-yet)
+- [Documentation Map](#documentation-map)
+
+---
+
+## Install and Quickstart
+
+You need Git, `bash` and Rust `>= 1.89` to build it. The result is one file of about 5 MB. It does not need Node.js, Pi or Modulator on the machine where it runs.
+
+### 1. Try the `$0` offline demo (no API key required)
+
+A script plays the part of the model. The agent changes a file, is refused because it ran no tests, asks for a decision, gets no answer, and finishes later in a fresh clone:
+
+```sh
+git clone https://github.com/PathGuided/factory-harness.git
+cd factory-harness
+cargo build
+cargo run --example demo
+```
+
+### 2. Build the program
+
+```sh
+cargo build --release
+cp target/release/factory-harness ~/.local/bin/    # or another folder on your PATH
+```
+
+### 3. Give it a key
+
+It works with [OpenRouter](https://openrouter.ai) API keys only.
+
+```sh
+export OPENROUTER_API_KEY=...
+```
+
+If the variable is not set, it uses the OpenRouter key that you saved in Pi.
+
+### 4. Run a spec
+
+Start in a clean Git checkout. The spec is a text file outside it.
+
+```sh
+cd /path/to/your-project
+factory-harness run ../spec.md --model tencent/hy4.1-flash --provider tencent/fp8 --budget 2
+```
+
+> **This costs money.** Each run stops at $5 unless you set `--budget`. The limit is checked before each model request, so the last request can pass it by its own price.
+
+The agent leaves its changes **uncommitted** in the checkout. The last line on stdout is the result, and the [exit code](#exit-codes) says how the run ended.
+
+**Use your Pi settings.** `--model` also accepts a Pi model reference, such as `openrouter-tencent/tencent/hy4.1-flash`. Without `--provider`, the harness uses the provider pin that Pi's `models.json` has for the model. If Pi pins the model to different providers in different places, it asks you to choose.
+
+---
+
+## Watch and Steer a Run
+
+### Events: stdout
+
+Each line is one JSON object. This is a shortened example:
+
+```json
+{"seq":4,"time":1798248395331,"type":"message","message":{"role":"assistant","content":[...]}}
+{"type":"delta","kind":"text","text":"Now I will"}
+```
+
+- `delta` lines show text while the model writes it. They are not saved.
+- All other events are also saved in `events.jsonl` in the run folder. To add a listener, follow that file with `tail -f`.
+- A listener that reads slowly or stops reading does not slow the run.
+
+### Commands: stdin
+
+Send one JSON object per line. Add an `id` to match the response to the command.
+
+| Command | What it does |
+| --- | --- |
+| `{"type":"steer","message":"Keep the old API."}` | Gives the agent the message before its next model request. |
+| `{"type":"follow_up","message":"Then update the docs."}` | Gives the agent the message when it finishes its current task. |
+| `{"type":"abort","message":"Stop. Use the v2 client."}` | Stops the current request or command now, and continues with the message. |
+| `{"type":"abort"}` | Stops the run and saves it. |
+| `{"type":"answer", ...}` | Answers a [decision request](#decisions-answer-now-or-next-week). |
+| `{"type":"get_state"}` | Returns the status, turns, cost and queued messages. |
+
+A message is saved before the harness confirms it, so a confirmed message survives a crash. See the [protocol](docs/protocol.md) for every event and field.
+
+---
+
+## Decisions: Answer Now or Next Week
+
+The agent decides technical questions itself. It can ask only when the next step needs an authority that it lacks, such as deploying, spending money or deleting data that someone may need. The harness checks each request before you see it. A request that is incomplete goes back to the agent, and so does one that names no missing authority.
+
+**1. The request arrives** as an event. It has a plain description, the options and a recommendation:
+
+```json
+{"type":"decision_request","request_id":"2026-01-05T09-12-44-1f0c2a77-d1","request":{"headline":"Delete the 40 stored greetings?", ...}}
+```
+
+**2. Answer within 30 minutes** and the run continues where it was. Send this on stdin, with the number of an option, your own text, or both:
+
+```json
+{"type":"answer","request_id":"2026-01-05T09-12-44-1f0c2a77-d1","choice":1,"text":"Ask again in March.","by":"Sam"}
+```
+
+**3. Or answer later.** After 30 minutes the harness saves everything and exits with code `6`, so no container has to wait. When you have an answer, put the same JSON in a file and resume, in the same checkout or in a fresh clone:
+
+```sh
+git clone <your project> work && cd work
+factory-harness resume /path/to/run-folder --answer answer.json
+```
+
+The harness restores the agent's changes and tells it how long it was away, what is missing in the new checkout, and how far the default branch has moved. Checks that passed before no longer count, so the agent runs them again before it can finish.
+
+Silence is never an answer. Change the wait with `--decision-wait <minutes>`. With `0`, or when stdin is closed, the harness saves and exits at once.
+
+### What you must keep
+
+A run continues from its **run folder**. Keep it on storage that outlives the container:
+
+```sh
+factory-harness run ../spec.md --model ... --run-dir /mnt/runs/task-42
+```
+
+It holds the event log and the agent's changes. It does not hold files that Git ignores, so installed dependencies and build output must be created again. The clone must contain the commit where the run started; a shallow clone may not.
+
+---
+
+## Run It in a Container
+
+Put `factory-harness`, Git, `bash` and **the tools that check your project** in the image. Modulator skips a finish check when its tool is not installed: without `go`, for example, changed Go code can finish unchecked.
+
+The agent can run any command, so the container is the security boundary. Give it only the network access and files that the task needs.
+
+**Protect the key and the event log.** Start the harness as root and let the agent work as another user:
+
+```sh
+factory-harness run /work/spec.md --model ... --run-dir /mnt/runs/task-42 --shell-user 1000:1000
+```
+
+Commands, file tools and Git then run as that user, who must own the checkout. That user cannot read the harness's memory or environment, or the event log. Without `--shell-user`, the harness removes credentials from the environment of commands, but the agent can still read every file that you can.
+
+**It uses little memory.** Measured on Linux (arm64, release build) with a scripted model and a checkout of 500 small files:
+
+| | 80 tool calls | 400 tool calls |
+| --- | --- | --- |
+| Peak memory of the harness | 15 MB | 27 MB |
+| Harness time per turn, including rules, the command and the saved copy | 20 ms | 25 ms |
+
+It starts in less than 0.1 seconds. Large repositories take longer, because Git has to look at more files.
+
+---
+
+## Modulator's Rules
+
+The rule engine from Modulator runs unchanged inside the program, in the `build` role. The harness uses the [universal pack](https://github.com/PathGuided/modulator/blob/main/packs/universal/README.md) and the stack packs that fit the project's files. To choose them yourself, name them with `--stack go --stack react`.
+
+Rules from your repository's `.modulator/` folder work too. Approve them first with [`modulator trust approve`](https://github.com/PathGuided/modulator/blob/main/docs/cli-and-configuration.md), and set `MODULATOR_STATE_DIR` to the folder that holds the approval. An approval is for one checkout path, so use the same path in every container. Rules without approval are skipped, and a `warning` event says so. The limits in `.modulator/config.json` can lower the spending and time limits of a run.
+
+[`engine/versions.json`](engine/versions.json) names the Modulator commit that is built in.
+
+---
+
+## Options, Limits and Exit Codes
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--model <id>` | required | OpenRouter model ID or Pi model reference. `run` only. |
+| `--provider <slug>` | Pi's pin, or any | Provider that must serve the model. Repeat to allow several. `run` only. |
+| `--reasoning <effort>` | the model's default | Such as `low`, `medium` or `high`. `run` only. |
+| `--stack <name>` | detected | Modulator stack pack. Repeat for several. `run` only. |
+| `--run-dir <folder>` | `~/.local/state/factory-harness/runs/<id>` | Where the run is saved. `run` only. |
+| `--answer <file>` | | The answer to the open request. `resume` only. |
+| `--message <text>` | | An instruction to add. `resume` only. |
+| `--budget <dollars>` | `5` | Stop after this much spending. |
+| `--minutes <n>` | `60` | Stop after this time. Waiting for a decision does not count. |
+| `--turns <n>` | `200` | Stop after this many model replies. |
+| `--decision-wait <minutes>` | `30` | How long to wait for a decision before saving and exiting. |
+| `--shell-user <uid>:<gid>` | the current user | Run commands and file tools as this user. |
+
+`resume` keeps the model, providers and stacks of the run. The limits start again from zero.
+
+### Exit codes
+
+| Code | Outcome | What to do |
+| --- | --- | --- |
+| `0` | `finished` | Review the changes. No other model has reviewed them. |
+| `2` | `error` | Read the message on stderr. |
+| `3` | `blocked` | Read `reason`: a check is still failing, or nothing was changed. |
+| `4` | `out-of-budget` | Resume to give it more money or time. |
+| `5` | `turn-limit` | Resume to give it more turns. |
+| `6` | `needs-decision` | Answer, then resume with `--answer`. |
+| `7` | `provider-unavailable` | Fix the cause or wait, then resume. |
+| `130` | `cancelled` | Resume to continue. |
+
+---
+
+## What Is Not Built Yet
+
+In the order we plan to add them:
+
+1. **Isolated review.** A fresh session, and optionally other models, check a copy of the finished work.
+2. **Subagents and compaction.** Until then, a run cannot grow past the model's context window. The agent sees its context size after each step.
+3. **Parallel workspaces with OverlayFS.** Only if copying checkouts proves slow in practice. The harness already works on any file system that Git works on.
+
+---
+
+## Documentation Map
+
+| Guide | What it covers |
+| --- | --- |
+| **[Protocol](docs/protocol.md)** | Every event, command and result field, the answer format, and the files in a run folder. For programs that start and watch runs. |
+| **[Design](docs/design.md)** | How the parts fit together, what protects a run, and why Modulator runs in an embedded engine. |
+| **[Contributing](AGENTS.md)** | Checks to run, and how to update the built-in Modulator. |
+
+## Development
+
+```sh
+cargo test                  # Complete runs against a scripted OpenRouter server, and unit tests
+cargo clippy --all-targets  # Lint
+cargo run --example demo    # Zero-API-key walkthrough
+```
+
+The tests make no paid requests. One test compares the embedded rule engine with Node.js and needs Node `>= 22.19`.
+
+## License
+
+Factory Harness uses [Apache-2.0](LICENSE). It includes code from Modulator and Decision Requests under the same license.

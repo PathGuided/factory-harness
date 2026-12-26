@@ -1,0 +1,31 @@
+[package]
+name = "factory-harness"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "A small coding-agent harness for unattended work in containers"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+humantime = "2"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rquickjs = { version = "0.15", features = ["loader"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+# The embedded engine is slow without optimization, and rarely recompiled.
+[profile.dev.package."*"]
+opt-level = 2
