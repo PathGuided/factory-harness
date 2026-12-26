@@ -673,9 +673,7 @@ fn subagents_end_with_an_interruption_or_with_the_run() {
         setup(vec![delegate(&["first"]), part("first", bash(hang)), edit(), delegate(&["second"]), part("second", bash(hang))]);
     let pid = || {
         let path = project.root.join("home/pid");
-        while !path.exists() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for(&path);
         let pid = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         pid.trim().to_string()
@@ -1750,10 +1748,12 @@ fn status_of(result: &Value) -> Vec<(&str, u64)> {
     steps.iter().map(|step| (step["status"].as_str().unwrap(), step["attempts"].as_u64().unwrap())).collect()
 }
 
-/// Wait until a subagent with this text in its task has asked the model.
-fn wait_for_request(provider: &Provider, text: &str) {
-    let asked = || provider.requests().iter().any(|request| request["messages"][1]["content"].as_str().unwrap().contains(text));
-    while !asked() {
+/// Wait until subagents with this text in their task have asked the model so many times.
+fn wait_for_requests(provider: &Provider, text: &str, count: usize) {
+    let asked = |request: &&Value| request["messages"][1]["content"].as_str().unwrap().contains(text);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while provider.requests().iter().filter(asked).count() < count {
+        assert!(Instant::now() < deadline, "fewer than {count} requests for {text}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1795,10 +1795,11 @@ fn independent_steps_change_one_file_at_the_same_time_and_the_next_step_sees_bot
     let lines = std::fs::read_to_string(project.checkout().join("lines.txt")).unwrap();
     assert!(lines.contains("first\n") && lines.contains("second\n") && !project.checkout().join("greeting.txt").exists(), "{lines}");
 
-    // The third step knows what the others reported, and the main agent gets all of it.
+    // The third step knows what the others reported. The main agent also gets what each step asked for.
     let asked = |text: &str| provider.requests().iter().any(|request| request["messages"][1]["content"].as_str().unwrap().contains(text));
     assert!(asked("# Already done: Step 2: two\n\nReport of two.") && asked("EV-1: `grep second"));
-    assert!(provider.last_conversation().contains("## Step 3: three\n\nReport of three."), "{}", provider.last_conversation());
+    let conversation = provider.last_conversation();
+    assert!(conversation.contains("## Step 3: three\n\nDo three.\n\n### Report of the subagent\n\nReport of three."), "{conversation}");
     // The check of the third step passed on the final files, so it did not run again.
     assert_eq!(
         events(&project, "check").iter().map(|check| check["when"].as_str().unwrap().to_string()).collect::<Vec<_>>(),
@@ -1933,10 +1934,7 @@ fn a_killed_run_does_not_repeat_the_steps_that_are_merged() {
         let args = [&steps.each_ref().map(String::as_str)[..], &["--parallel", "1"]].concat();
         let mut run = project.run(&provider, &args);
         run.until(|event| event["type"] == "step" && event["step"] == 1 && event["status"] == "done");
-        let asked = || provider.requests().iter().filter(|request| request.to_string().contains("# Step 2: two\\n")).count();
-        while asked() < 2 {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_for_requests(&provider, "# Step 2: two\n", 2);
         // The file has what the subagent that still runs has spent, too. It is written every 10 seconds.
         let cost = || serde_json::from_str::<Value>(&project.read("run/status.json")).unwrap()["total_cost_usd"].as_f64().unwrap();
         let since = Instant::now();
@@ -1966,8 +1964,8 @@ fn an_abort_with_a_message_starts_the_unfinished_steps_again() {
     let steps = steps(&project, &[("one", &[]), ("two", &[]), ("three", &[])]);
     let mut run = project.run(&provider, &steps.each_ref().map(String::as_str));
     run.until(|event| event["type"] == "step" && event["step"] == 1 && event["status"] == "done");
-    wait_for_request(&provider, "# Step 2: two\n");
-    wait_for_request(&provider, "# Step 3: three\n");
+    wait_for_requests(&provider, "# Step 2: two\n", 1);
+    wait_for_requests(&provider, "# Step 3: three\n", 1);
     run.send(json!({ "type": "abort", "message": "Use small letters." }));
     let (code, result) = run.end();
     assert_eq!((code, status_of(&result), &result["subagents"]), (0, vec![("done", 1); 3], &json!(5)), "{result}");
@@ -2008,9 +2006,7 @@ fn a_run_killed_after_the_steps_keeps_what_the_main_agent_did_since() {
     ]);
     let steps = steps(&project, &[("one", &[]), ("two", &[])]);
     let mut run = project.run(&provider, &steps.each_ref().map(String::as_str));
-    while !project.root.join("home/edited").exists() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for(&project.root.join("home/edited"));
     run.child.kill().unwrap();
     run.child.wait().unwrap();
     let (code, result) = project.resume(&provider, &project.checkout(), &[]).end();

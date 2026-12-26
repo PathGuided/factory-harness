@@ -599,9 +599,10 @@ impl Session {
         if !done.is_empty() {
             text += " Subagents did these steps, and their work is merged in your checkout.";
             for step in done {
-                text += &format!("\n\n## {}\n\n{}", title(step), step.report);
+                text += &format!("\n\n## {}\n\n{}\n\n### Report of the subagent\n\n{}", title(step), step.text, step.report);
             }
-            text += "\n\nNobody has checked the result as a whole. Compare it with the task, and repair what is wrong.";
+            text +=
+                "\n\nNobody has checked the result as a whole. Compare it with the task and with these steps, and repair what is wrong.";
         }
         let order: Vec<u64> = steps.open().into_iter().map(|(number, _)| number).collect();
         if !open.is_empty() {
