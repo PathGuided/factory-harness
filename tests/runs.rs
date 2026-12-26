@@ -689,3 +689,34 @@ fn a_merge_never_overwrites_a_file_that_changed_meanwhile() {
     let told = provider.last_conversation();
     assert!(told.contains("NOT in your checkout, because your checkout changed") && !told.contains("Its changes are in"), "{told}");
 }
+
+// cargo test --test runs shell_user_subagents_with_a_private_run_parent -- --ignored
+#[test]
+#[ignore = "requires root on Linux"]
+fn shell_user_subagents_with_a_private_run_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let project = Project::new(root.path());
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    let checkout = project.checkout();
+    assert!(std::process::Command::new("chown").args(["-R", "1000:1000"]).arg(&checkout).status().unwrap().success());
+    let run_dir = project.root.join("private/run");
+    let provider = Provider::new(vec![
+        delegate(&["first"]),
+        part(
+            "first",
+            bash(r#"test "$(id -u)" = 1000 && test ! -r "$TEST_LOG" && test -z "$OPENROUTER_API_KEY" && echo goodbye > greeting.txt"#),
+        ),
+        part("first", Reply::Text("Done.")),
+        Reply::Text("Done."),
+    ]);
+    let mut command = project.command(
+        &provider,
+        &checkout,
+        &["run", "../spec.md", "--model", "example/model", "--shell-user", "1000:1000", "--subagents", "1"],
+    );
+    command.arg("--run-dir").arg(&run_dir).env("TEST_LOG", run_dir.join("subagents/1/events.jsonl")).env("TMPDIR", "/tmp");
+    let (code, result) = Run::spawn(command).end();
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(project.read("checkout/greeting.txt"), "goodbye\n");
+}
