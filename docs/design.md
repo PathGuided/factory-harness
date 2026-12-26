@@ -23,6 +23,7 @@ stdout <- events  <─┘        │                └─> Modulator's rule eng
 | `src/layer.rs` | Mounts a private layer over the checkout for a subagent |
 | `src/subagents.rs` | Starts subagents and merges their changes |
 | `src/checks.rs` | Reads the plan and runs the required checks |
+| `src/steps.rs` | Schedules the steps of a plan, merges them and writes `status.json` |
 | `src/witness.rs` | Lets another model look for failures, and runs its probes |
 | `src/second_look.rs` | Asks another model which parts of the task the change may still break |
 | `src/workspace.rs` | Saves, restores, copies and merges the files in the checkout |
@@ -103,6 +104,18 @@ On Linux the private view is an OverlayFS layer, mounted over the checkout at th
 Each layer has Git data of its own that hides the checkout's. Otherwise a commit in a linked worktree would move the `HEAD` of the checkout, because that Git data is outside the layer. The existing Git objects are shown at a second path.
 
 The harness first tries to mount the layer itself, and then with `/usr/bin/bwrap`, which some systems allow where they refuse other programs. It does not look for `bwrap` on the `PATH`, where the agent could put a program of its own. It checks that Git sees a clean checkout inside, and uses copies if not. `bwrap` stays as a process whose environment others can read, so the API key goes to the subagent through a pipe.
+
+## Steps
+
+Rounds of parallel work, in which all steps of a round must end before the next one starts, leave places empty while the slowest step runs. So there are no rounds. Whenever a step ends, the harness fills its place, merges the step, runs its checks and looks for steps that can start now. Merges and checks happen one after another, which keeps one line of merged commits.
+
+Each subagent starts from the last merged commit. Its layer is mounted over the unchanged checkout, and Git then switches the files in the layer to that commit, which writes only the files that differ. So layers are not stacked, and a merge does not change the files under a step that is running.
+
+A merge that conflicts keeps the version that was merged first. The next attempt starts from this result, with the step's other changes in it. It is not merged itself until the repair is done. A conflict does not count as a failure, because it needs another merge each time, so it cannot repeat for ever.
+
+The merged work is saved to the run folder after each step, before the step is `done`. A resumed run applies it to the checkout first. If it cannot be saved, the run ends as `blocked`, and the step is not done.
+
+If the provider stops answering, the run ends as `provider-unavailable`, because another attempt or the main agent would end the same way.
 
 ## Waiting for a decision
 

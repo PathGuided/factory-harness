@@ -9,6 +9,7 @@ mod process;
 mod saved;
 mod second_look;
 mod session;
+mod steps;
 mod subagents;
 mod tools;
 mod witness;
@@ -75,6 +76,9 @@ enum Task {
         /// A verification plan. The harness runs its checks itself, and they must pass
         #[arg(long)]
         checks: Option<PathBuf>,
+        /// The steps of a prepared plan. Subagents do independent ones at the same time
+        #[arg(long)]
+        steps: Option<PathBuf>,
         /// Modulator stack pack to turn on. Repeat for several
         #[arg(long)]
         stack: Vec<String>,
@@ -143,6 +147,9 @@ struct Options {
     /// Let the agent give parts of the work to this many subagents at once
     #[arg(long)]
     subagents: Option<usize>,
+    /// How many steps of --steps can run at once [default: 4]
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..))]
+    parallel: Option<u8>,
     /// Internal: this run does a part of the work in that checkout
     #[arg(long, hide = true)]
     part_of: Option<PathBuf>,
@@ -228,6 +235,7 @@ fn main() {
                 second_look,
                 second_look_provider,
                 checks,
+                steps,
                 stack,
                 run_dir,
                 options,
@@ -240,7 +248,7 @@ fn main() {
                     witness: witness.map(|id| resolve(&id, witness_provider)).transpose()?,
                     second_look: second_look.map(|id| resolve(&id, second_look_provider)).transpose()?,
                 };
-                start(&spec, models, checks.as_deref(), stack, run_dir, *options).await
+                start(&spec, models, [checks.as_deref(), steps.as_deref()], stack, run_dir, *options).await
             }
             Task::Resume { run_dir, answer, message, options } => resume(&run_dir, answer.as_deref(), message, options).await,
             Task::FileTool | Task::InLayer { .. } | Task::InShell { .. } | Task::CheckLayer { .. } => unreachable!("handled above"),
@@ -327,7 +335,7 @@ fn cwd() -> Result<PathBuf, String> {
 async fn start(
     spec: &Path,
     Models { model, review, witness, second_look }: Models,
-    checks: Option<&Path>,
+    [checks, steps]: [Option<&Path>; 2],
     stacks: Vec<String>,
     run_dir: Option<PathBuf>,
     options: Options,
@@ -338,6 +346,8 @@ async fn start(
         return Err(format!("{} is empty.", spec.display()));
     }
     let checks = checks.map(checks::read_plan).transpose()?.unwrap_or_default();
+    let steps = steps.map(steps::read_plan).transpose()?.unwrap_or_default();
+    let parallel = options.parallel.unwrap_or(4) as usize;
     let time = humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string().replace(':', "-");
     let run_id = format!("{}-{}", time.trim_end_matches('Z'), &engine::uuid()[..8]);
     let workspace = Workspace::open(&cwd()?, identity, &run_id)?;
@@ -380,7 +390,7 @@ async fn start(
         "run_dir": run_dir, "cwd": workspace.root, "start_commit": start_commit,
         "model": name(&model), "review_model": self_review.then(|| name(&review_model)), "witness_model": witness.as_ref().map(name),
         "second_look_model": second_look.as_ref().map(name), "checks": checks, "stacks": stacks, "task": task,
-        "max_subagents": limits.subagents,
+        "max_subagents": limits.subagents, "steps": steps, "parallel": parallel,
     });
     let started = format!("run {run_id} saves to {}", run_dir.display());
     let saved = Saved {
@@ -395,6 +405,11 @@ async fn start(
         second_look_used: false,
         checks,
         check_results: Default::default(),
+        steps,
+        step_events: Default::default(),
+        parallel,
+        steps_over: false,
+        unmerged: None,
         stacks,
         start_commit,
         messages: vec![],
@@ -432,6 +447,7 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
     saved.add_unsettled_subagents(&events, &run_dir);
     drop(events);
     limits.subagents = options.subagents.unwrap_or(saved.max_subagents);
+    saved.parallel = options.parallel.map_or(saved.parallel, usize::from);
     if saved.outcome.as_deref() == Some("finished") && message.is_none() {
         return Err("This run is finished. Use --message to give it more work.".into());
     }
@@ -454,6 +470,14 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
 
     let original = workspace.is_original();
     match &saved.snapshot {
+        Some((merged, ..)) if original => {
+            if let Some(before) = &saved.unmerged {
+                if workspace.working_tree()? != merged.tree {
+                    let apply = workspace.apply(before, merged);
+                    apply.map_err(|problem| format!("The merged steps do not fit the checkout: {problem}. Resume in a fresh clone."))?;
+                }
+            }
+        }
         _ if original => {}
         Some((snapshot, bundle, sha256)) => {
             let bytes = std::fs::read(run_dir.join(bundle)).map_err(|error| format!("Cannot read {bundle}: {error}"))?;
@@ -488,7 +512,7 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         "resume",
         json!({
             "run_id": saved.run_id, "version": env!("CARGO_PKG_VERSION"), "engine": engine::versions(),
-            "restored": !original, "max_subagents": limits.subagents,
+            "restored": !original, "max_subagents": limits.subagents, "parallel": saved.parallel,
         }),
     )?;
     if let (Some(answer), Some(pending)) = (answer, &mut saved.pending) {
@@ -542,8 +566,8 @@ fn assemble(
         }
     }
     let part_of = limits.part_of.take();
-    if limits.subagents > 0 && !workspace.can_merge() {
-        return Err("--subagents needs Git 2.38 or later.".into());
+    if (limits.subagents > 0 || !saved.steps.is_empty()) && !workspace.can_merge() {
+        return Err("--subagents and --steps need Git 2.38 or later.".into());
     }
     let mut declarations = tools::declarations(limits.subagents);
     let is_witness = limits.probes.is_some();
@@ -618,6 +642,7 @@ fn assemble(
         witness: saved.witness_model.map(witness::Witness::new),
         second_look: saved.second_look_model.map(|model| SecondLook { model, used: saved.second_look_used, result: Value::Null }),
         checks: (!saved.checks.is_empty()).then(|| checks::Checks::new(saved.checks, saved.check_results)),
+        steps: steps::Steps::new(&saved.steps, &saved.step_events, saved.parallel, saved.steps_over),
         stacks: saved.stacks,
         workspace,
         identity,

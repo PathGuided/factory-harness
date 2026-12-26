@@ -19,8 +19,11 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 | `message` | `message` | A message joined the conversation. It uses Pi's message format. For your messages, `command_id` is the `id` of your command. |
 | `tool_start` | `call_id`, `tool` | A tool begins. Its result is a `message` with the role `toolResult`. |
 | `rules` | `event`, `actions`, `outcomes` | Modulator acted. |
-| `snapshot` | `head`, `tree`, `commit`, `bundle`, `sha256` | The changed files were saved to `bundle`. |
-| `check` | `id`, `when`, `command`, `status`, `exit_code`, `seconds`, `tree`, `output` | The harness ran a [required check](../README.md#required-checks). `when` is `before` for the starting commit or `finish`. `status` is `passed`, `failed`, `timeout`, or `files-changed` if the checkout changed while it ran. `tree` is the Git tree of the files that it ran on. |
+| `snapshot` | `head`, `tree`, `commit`, `bundle`, `sha256`, `in_checkout` | The changed files were saved to `bundle`. `in_checkout` is `false` for merged steps that the checkout does not have yet. |
+| `check` | `id`, `when`, `command`, `status`, `exit_code`, `seconds`, `tree`, `output` | The harness ran a [required check](../README.md#required-checks). `when` is `before` for the starting commit, `step` for the merged work of a step, or `finish`. `status` is `passed`, `failed`, `timeout`, or `files-changed` if the checkout changed while it ran. `tree` is the Git tree of the files that it ran on. |
+| `step` | `step`, `name`, `status`, `reason`, `attempt`, `subagent` | A [step](../README.md#steps) of the plan changed. See [status of the steps](#status-of-the-steps). With `waiting` it also has `waits_for`, and with `done` the `report` of the subagent and the `commit` with the merged work. |
+| `steps_applied` | | The checkout has the merged steps now. |
+| `steps_end` | | The main agent has the work now. |
 | `review_start` | `number`, `model` | A reviewer starts on a copy of the work. |
 | `review` | `number`, `event` | Something happened in the review. `event` is a `message`, `tool_start`, `rules`, `retry`, `compaction` or `warning` event of the reviewer, without `seq` and `time`. |
 | `review_end` | `number`, `verdict`, `summary`, `findings`, `error`, `cost_usd` | `verdict` is `pass`, `needs-fix`, `failed` or `cancelled`. `error` says why a review failed or was interrupted. |
@@ -52,7 +55,7 @@ Each command can have an `id` of any JSON type. The harness answers with a `resp
 | `answer` | `request_id`, `choice`, `text`, `by` | Answers the open request. |
 | `get_state` | | The response has `state`: `status`, `request_id`, `turns`, `cost_usd`, `context_tokens` and `queued`. |
 
-During a review, `steer` waits until the review ends, and then goes to the agent. `abort` with a `message` stops the review, and the agent continues from the message. The same holds while a [second look](../README.md#second-look) is in flight. `status` is `working`, `reviewing` or `waiting-for-decision`.
+During a review, `steer` waits until the review ends, and then goes to the agent. `abort` with a `message` stops the review, and the agent continues from the message. The same holds while a [second look](../README.md#second-look) is in flight. While [steps](../README.md#steps) run, `steer` waits until they are merged. `abort` with a `message` starts the unfinished ones again, and their subagents see the message. `status` is `working`, `reviewing` or `waiting-for-decision`.
 
 `steer`, `follow_up` and `abort` messages become part of the task, so finish checks see them as requirements.
 
@@ -85,6 +88,7 @@ The request itself follows [Decision Requests](https://github.com/PathGuided/dec
 | `subagents` | How many subagents the run started, including a witness. |
 | `reviews`, `review_model` | How many reviews the run started, and with which model. The model is `null` if a witness takes the place of the review. |
 | `checks` | `null` without `--checks`. Otherwise every gate of the plan with `id`, `title`, `command`, `status`, `reason`, `exit_code`, `seconds` and `before`. `status` is `passed`, `failed`, `timeout` or `files-changed` for these files, `stale` if the files changed after the last result, or `not-run`. `before` is the status on the starting commit. |
+| `steps` | `null` without `--steps`. Otherwise every step with `step`, `name`, `status`, `reason` and `attempts`. |
 | `witness` | `null` without `--witness`. Otherwise `model`, `outcome` (`none`, `passed`, `failing` or `skipped`), `reason` and `probes`. A probe has `summary`, `requirement`, `command` and the `status` of its last run: `passed`, `failed`, `timeout` or `probe-invalid`. `none` and `passed` are for exactly these files. A failed probe stays in the list until it passes, also after a later search. |
 | `second_look` | `null` without `--second-look` or if it did not happen in this process. Otherwise `model`, `status` (`delivered`, `skipped` or `failed`), `reason`, `picks` and `cost_usd`. |
 | `findings`, `rejected_findings` | The findings of the last review in this process, and the ones that the agent rejected. A finding has `severity`, `summary`, `path`, `line` and `evidence`. A rejection has the `number` of the finding and the `requirement` that its fix would break. |
@@ -99,12 +103,40 @@ The request itself follows [Decision Requests](https://github.com/PathGuided/dec
 
 If the process was killed, there is no `run_end`. The run can still be resumed.
 
+## Status of the steps
+
+With `--steps`, the `status` of a step is one of these:
+
+| Status | Meaning |
+| --- | --- |
+| `waiting` | It needs other steps first. |
+| `ready` | It can start when a place is free, or when the run is resumed. `reason` says why it stopped before. |
+| `working` | A subagent does it. After `steps_end`, the main agent does it. |
+| `merging`, `checking` | Its changes are merged, then its required checks run. |
+| `repairing` | Another subagent repairs what `reason` says. |
+| `done` | It is merged, and its checks pass. |
+| `failed` | Its work was not good enough three times. The main agent does it at the end. |
+| `skipped` | It needs a step that failed. The main agent does it at the end. |
+
+`status.json` in the run folder has the same information for programs that only want the current state. It is replaced as a whole, so a reader never sees half a file. It is written after each change and at least every 10 seconds.
+
+| Field | Content |
+| --- | --- |
+| `run_id`, `total_cost_usd` | As in the result. The cost of a subagent is added when it ends. |
+| `time` | When the file was written, in milliseconds. If it is old, the run has stopped. |
+| `outcome` | `null` while the run works, then the outcome of the run. |
+| `slots` | How many steps can run at once (`total`), and how many more could run now (`free`). |
+| `steps` | Every step with `step`, `name`, `status`, `reason`, `attempt` and `requires`. While it runs, `last_activity` is the time of the last reply or tool call. |
+
+A `reason` can have parts of files and the output of checks.
+
 ## Run folder
 
 | File | Content |
 | --- | --- |
 | `events.jsonl` | The complete record. Resume reads nothing else except the bundle it names, and the logs of subagents that were running when the process died, for their cost. |
 | `files-<commit>.bundle` | A Git bundle with the changed files. Only the newest is kept. |
+| `status.json` | With `--steps`, the [current state](#status-of-the-steps) for other programs. Resume does not read it. |
 | `review-<number>/` | The reviewer's copy of the checkout while a review runs. With `--shell-user`, the copy and its scratch files live under a temporary directory in `/tmp` so the run folder can stay private. |
 | `subagents/<number>/` | The run folder of a subagent, with the same files as this one. `<number>.md` beside it has its instructions. |
 | `scratch/` | Long outputs that Modulator stored for the agent. After a move to another machine, the agent may refer to a path that no longer exists. |

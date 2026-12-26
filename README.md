@@ -22,6 +22,7 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 - [Watch and Steer a Run](#watch-and-steer-a-run)
 - [Decisions: Answer Now or Next Week](#decisions-answer-now-or-next-week)
 - [Run It in a Container](#run-it-in-a-container)
+- [Steps](#steps)
 - [Required Checks](#required-checks)
 - [Isolated Review](#isolated-review)
 - [Witness Check](#witness-check)
@@ -205,6 +206,37 @@ A [review](#isolated-review) of 80 tool calls adds about 8 MB while it runs. It 
 
 ---
 
+## Steps
+
+If your spec is already divided into steps, the harness can do the independent ones at the same time. It is **off by default**: we have not measured yet whether it makes runs faster or cheaper.
+
+```sh
+factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --steps ../spec-steps.json --checks ../plan.json
+```
+
+```json
+{ "steps": [
+  { "step": 1, "name": "Parse durations", "description": "Write `durations.py` with ..." },
+  { "step": 2, "name": "Parse sizes", "description": "Write `sizes.py` with ..." },
+  { "step": 3, "name": "Command line", "description": "Write `cli.py` ...", "requires": [1, 2] }
+] }
+```
+
+If the file `step-001-subspec.md` is beside the plan, it takes the place of the description of step 1.
+
+- **A step starts when the steps in its `requires` are merged.** It does not wait for others. Up to four run at once; change this with `--parallel`. The step with the longest row of steps behind it goes first.
+- **Steps can change the same files.** Each one is done by a [subagent](#subagents) on a private view of the checkout that has all merged work so far. Git merges its changes as soon as it ends. Your checkout gets the result once, at the end.
+- **Each step is checked when it is merged.** A gate in [`--checks`](#required-checks) belongs to a step if it has its number as `ownerStep`. It runs on the merged work, before any other step can build on it.
+- **Problems are repaired at once.** After a conflict or a failed check, another subagent continues with the merged files and is told what is wrong. After three failures, the main agent gets the step at the end, with the ones that need it.
+- **Steps in a row stay together.** If nothing else can run between two steps, one subagent does both. If the whole plan is one row, or what is left of it after a stop, the main agent does it without subagents.
+- **The main agent has the last word.** It gets the merged work and the reports, compares them with the spec, and finishes as usual, with the checks and the review.
+
+**Watch the steps.** Each change of a step is a `step` event. The run folder also has `status.json`, with the state of every step, the cost and the free places. It is written at least every 10 seconds, so an old `time` means that the run has stopped. See [the protocol](docs/protocol.md#status-of-the-steps).
+
+**Limits.** A `steer` message waits until the steps are merged. `abort` with a message stops the ones that are running and starts them again with it. After a stop, `resume` keeps the merged steps and starts the others again. A step does not see files that Git ignores from another step, such as a package that it installed. The budget is divided equally among the steps that are left.
+
+---
+
 ## Required Checks
 
 An agent can say that the tests pass when they did not run, or ran before its last change. With `--checks`, the harness runs the checks that you name itself, and the run finishes only when they all pass on the final files.
@@ -366,6 +398,7 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `--second-look <id>` | off | Model for the [second look](#second-look). `run` only. |
 | `--second-look-provider <slug>` | Pi's pin, or any | Provider that must serve the second look model. Repeat to allow several. `run` only. |
 | `--checks <file>` | off | Plan with [required checks](#required-checks). `run` only. |
+| `--steps <file>` | off | Plan with [steps](#steps) to do at the same time where possible. `run` only. |
 | `--stack <name>` | detected | Modulator stack pack. Repeat for several. `run` only. |
 | `--run-dir <folder>` | `~/.local/state/factory-harness/runs/<id>` | Where the run is saved. `run` only. |
 | `--answer <file>` | | The answer to the open request. `resume` only. |
@@ -375,6 +408,7 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `--turns <n>` | `200` | Stop after this many model replies. Each review has its own count with the same limit. The notes for [long runs](#long-runs) and the [second look](#second-look) cost money but are not counted. |
 | `--decision-wait <minutes>` | `30` | How long to wait for a decision before saving and exiting. |
 | `--subagents <n>` | `0` | Let the agent use up to this many [subagents](#subagents) at once. `resume` keeps the number of the run. |
+| `--parallel <n>` | `4` | How many [steps](#steps) can run at once. `resume` keeps the number of the run. |
 | `--shell-user <uid>:<gid>` | the current user | Run commands and file tools as this user. |
 
 `resume` keeps the models, providers and stacks of the run, and its `--subagents` unless you give another number. The other limits start again from zero, so `--budget` applies to each process alone. `total_cost_usd` in the result is what the whole run has cost so far.

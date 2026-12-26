@@ -80,7 +80,7 @@ impl Workspace {
         Ok(self.git(&["status", "--porcelain"])?.is_empty())
     }
 
-    fn reference(&self) -> String {
+    pub fn reference(&self) -> String {
         format!("refs/factory/{}", self.run_id)
     }
 
@@ -90,7 +90,7 @@ impl Workspace {
     }
 
     /// Save all files that Git does not ignore. The checkout and its index stay as they are.
-    fn working_tree(&self) -> Result<String, String> {
+    pub fn working_tree(&self) -> Result<String, String> {
         // A separate index, kept between snapshots so Git reads only changed files again.
         let index = self.index();
         if !index.exists() {
@@ -388,8 +388,8 @@ impl Workspace {
                 }
             }
         }
-        // On `base`, so the next merge compares with the same files.
-        let commit = self.git(&["commit-tree", &tree, "-p", &base.commit, "-m", "factory-harness merge"])?;
+        // On `merged`, so work that starts from this can be merged the same way later.
+        let commit = self.git(&["commit-tree", &tree, "-p", &merged.commit, "-m", "factory-harness merge"])?;
         Ok((Snapshot { head: base.head.clone(), tree, commit }, conflicts))
     }
 
