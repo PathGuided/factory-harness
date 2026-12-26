@@ -2,6 +2,8 @@
 use crate::openrouter::Model;
 use crate::workspace::Snapshot;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 pub const FORMAT: u64 = 1;
 
@@ -39,11 +41,15 @@ pub struct Saved {
     pub pending: Option<Pending>,
     pub decisions: usize,
     pub reviews: u64,
+    /// How many subagents the run started.
     pub subagents: u64,
+    /// How many subagents the run may use at once.
+    pub max_subagents: usize,
     pub snapshot: Option<(Snapshot, String, String)>,
     pub started_calls: Vec<String>,
     pub turns: u64,
-    pub cost: f64,
+    /// What all processes of the run have spent so far.
+    pub total_cost: f64,
     /// When the last event was written, and how the last process ended.
     pub last: u64,
     pub outcome: Option<String>,
@@ -78,17 +84,25 @@ impl Saved {
             decisions: 0,
             reviews: 0,
             subagents: 0,
+            max_subagents: start["max_subagents"].as_u64().unwrap_or(0) as usize,
             snapshot: None,
             started_calls: vec![],
             turns: 0,
-            cost: 0.,
+            total_cost: 0.,
             last: 0,
             outcome: None,
         };
+        // A killed review has no `review_end`. Keep its logged costs until one arrives.
+        let mut review_costs: HashMap<u64, f64> = HashMap::new();
         for event in events {
             saved.last = event["time"].as_u64().unwrap_or(saved.last);
             match event["type"].as_str().unwrap_or("") {
-                "resume" => saved.outcome = None,
+                "resume" => {
+                    saved.outcome = None;
+                    if let Some(limit) = event["max_subagents"].as_u64() {
+                        saved.max_subagents = limit as usize;
+                    }
+                }
                 "message" => saved.add_message(event),
                 "command" if event["queued"] == true => saved.queue.push(Queued {
                     id: event["id"].clone(),
@@ -96,14 +110,31 @@ impl Saved {
                     follow_up: event["command"] == "follow_up",
                 }),
                 "compaction" => {
-                    saved.cost += event["cost_usd"].as_f64().unwrap_or(0.);
+                    saved.total_cost += event["cost_usd"].as_f64().unwrap_or(0.);
                     if let Some(inserted) = event["inserted"].as_array() {
                         shorten(&mut saved.conversation, inserted.clone(), event["kept"].as_u64().unwrap_or(0) as usize);
                     }
                 }
+                "review" => {
+                    let nested = &event["event"];
+                    let cost = match nested["type"].as_str() {
+                        Some("message") if nested["message"]["role"] == "assistant" => {
+                            nested["message"]["usage"]["cost"]["total"].as_f64().unwrap_or(0.)
+                        }
+                        Some("compaction") => nested["cost_usd"].as_f64().unwrap_or(0.),
+                        _ => 0.,
+                    };
+                    if cost > 0. {
+                        *review_costs.entry(event["number"].as_u64().unwrap_or(0)).or_default() += cost;
+                    }
+                }
                 "review_start" => saved.reviews += 1,
                 "subagent_start" => saved.subagents += 1,
-                "review_end" | "subagent_end" => saved.cost += event["cost_usd"].as_f64().unwrap_or(0.),
+                "review_end" => {
+                    saved.total_cost += event["cost_usd"].as_f64().unwrap_or(0.);
+                    review_costs.remove(&event["number"].as_u64().unwrap_or(0));
+                }
+                "subagent_end" => saved.total_cost += event["cost_usd"].as_f64().unwrap_or(0.),
                 "tool_start" => saved.started_calls.push(text(&event["call_id"])),
                 "snapshot" => {
                     let snapshot = Snapshot { head: text(&event["head"]), tree: text(&event["tree"]), commit: text(&event["commit"]) };
@@ -129,7 +160,27 @@ impl Saved {
                 _ => {}
             }
         }
+        saved.total_cost += review_costs.values().sum::<f64>();
         Ok(saved)
+    }
+
+    /// Add what the logs of killed subagents record. Their parent died before `subagent_end`,
+    /// so those costs are not in this log yet.
+    pub fn add_unsettled_subagents(&mut self, events: &[Value], run_dir: &Path) {
+        let settled: HashSet<_> =
+            events.iter().filter(|event| event["type"] == "subagent_end").filter_map(|event| event["number"].as_u64()).collect();
+        for event in events.iter().filter(|event| event["type"] == "subagent_start") {
+            let Some(number) = event["number"].as_u64() else { continue };
+            if settled.contains(&number) {
+                continue;
+            }
+            let path = run_dir.join("subagents").join(number.to_string()).join("events.jsonl");
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(sub) = Self::read(&complete_events(&bytes)) {
+                    self.total_cost += sub.total_cost;
+                }
+            }
+        }
     }
 
     fn add_message(&mut self, event: &Value) {
@@ -137,7 +188,7 @@ impl Saved {
         match message["role"].as_str() {
             Some("assistant") => {
                 self.turns += 1;
-                self.cost += message["usage"]["cost"]["total"].as_f64().unwrap_or(0.);
+                self.total_cost += message["usage"]["cost"]["total"].as_f64().unwrap_or(0.);
             }
             Some("toolResult") if self.pending.as_ref().is_some_and(|pending| message["toolCallId"] == pending.call_id.as_str()) => {
                 self.pending = None
@@ -166,6 +217,14 @@ impl Saved {
         let answered: Vec<_> = self.messages[last + 1..].iter().map(|message| &message["toolCallId"]).collect();
         calls(&self.messages[last]).into_iter().filter(|call| !answered.contains(&&call["id"])).collect()
     }
+}
+
+/// Complete events from the bytes of a log. A kill can split its last line.
+pub fn complete_events(log: &[u8]) -> Vec<Value> {
+    log.split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| line.ends_with(b"\n"))
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect()
 }
 
 /// Keep the first message, which is the task, and the last `kept`. Put `inserted` between them.

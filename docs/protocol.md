@@ -14,8 +14,8 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 
 | Type | Fields | When |
 | --- | --- | --- |
-| `run_start` | `format`, `run_id`, `version`, `engine`, `run_dir`, `cwd`, `start_commit`, `model`, `review_model`, `stacks`, `task` | Once, as the first event of a run. |
-| `resume` | `run_id`, `version`, `engine`, `restored` | A new process continues the run. `restored` is true in a new checkout. |
+| `run_start` | `format`, `run_id`, `version`, `engine`, `run_dir`, `cwd`, `start_commit`, `model`, `review_model`, `stacks`, `task`, `max_subagents` | Once, as the first event of a run. `max_subagents` is how many subagents the agent may use at once. |
+| `resume` | `run_id`, `version`, `engine`, `restored`, `max_subagents` | A new process continues the run. `restored` is true in a new checkout. |
 | `message` | `message` | A message joined the conversation. It uses Pi's message format. For your messages, `command_id` is the `id` of your command. |
 | `tool_start` | `call_id`, `tool` | A tool begins. Its result is a `message` with the role `toolResult`. |
 | `rules` | `event`, `actions`, `outcomes` | Modulator acted. |
@@ -82,7 +82,8 @@ The request itself follows [Decision Requests](https://github.com/PathGuided/dec
 | `subagents` | How many subagents the run started. |
 | `reviews`, `review_model` | How many reviews the run started, and with which model. |
 | `findings`, `rejected_findings` | The findings of the last review in this process, and the ones that the agent rejected. A finding has `severity`, `summary`, `path`, `line` and `evidence`. A rejection has the `number` of the finding and the `requirement` that its fix would break. |
-| `turns`, `cost_usd`, `usage` | For this process only. The cost and usage include reviews and subagents, and `turns` does not. The cost is what OpenRouter reported. An interrupted request can cost more than is shown. |
+| `turns`, `cost_usd`, `usage` | For this process only. The cost and usage include reviews and subagents, and `turns` does not. `--budget` applies to this process alone. The cost is what OpenRouter reported. An interrupted request can cost more than is shown. |
+| `total_cost_usd` | The cost of all processes of this run so far, including reviews, notes for long runs and subagents. The cost of a killed process counts as far as the log knows it. On a run that was never resumed it equals `cost_usd`. |
 | `run_id`, `run_dir`, `model`, `start_commit` | Identify the run. |
 | `snapshot` | The commit that holds the saved files, on top of the checkout's `HEAD`. |
 | `resumable` | `false` when the files could not be saved. The checkout is then the only copy. |
@@ -96,7 +97,7 @@ If the process was killed, there is no `run_end`. The run can still be resumed.
 
 | File | Content |
 | --- | --- |
-| `events.jsonl` | The complete record. Resume reads nothing else except the bundle it names. |
+| `events.jsonl` | The complete record. Resume reads nothing else except the bundle it names, and the logs of subagents that were running when the process died, for their cost. |
 | `files-<commit>.bundle` | A Git bundle with the changed files. Only the newest is kept. |
 | `review-<number>/` | The reviewer's copy of the checkout while a review runs. With `--shell-user`, the copy and its scratch files live under a temporary directory in `/tmp` so the run folder can stay private. |
 | `subagents/<number>/` | The run folder of a subagent, with the same files as this one. `<number>.md` beside it has its instructions. |

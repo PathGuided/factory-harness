@@ -1017,3 +1017,116 @@ fn a_bwrap_that_the_agent_could_have_written_is_not_used() {
     assert_eq!(code, 0, "{result}");
     assert!(!project.root.join("home/used").exists());
 }
+
+fn offers_delegate(provider: &Provider) -> bool {
+    provider.requests().last().unwrap()["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "delegate")
+}
+
+#[test]
+fn resume_keeps_the_number_of_subagents_until_it_is_changed() {
+    let stop = || Reply::Error(400, "No such model", None);
+    let (_root, project, provider) = setup(vec![edit(), stop(), stop(), stop(), Reply::Text("Done.")]);
+    assert_eq!(project.run(&provider, &["--subagents", "2"]).end().0, 7);
+    for (args, number) in [(&[][..], 2), (&["--subagents", "0"], 0), (&[], 0)] {
+        let mut run = project.resume(&provider, &project.checkout(), args);
+        assert_eq!(run.event("resume")["max_subagents"], number);
+        run.end();
+        assert_eq!(offers_delegate(&provider), number > 0);
+    }
+}
+
+#[test]
+fn a_run_of_an_earlier_version_resumes_without_subagents() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Error(400, "No such model", None), Reply::Text("Done.")]);
+    assert_eq!(project.run(&provider, &["--subagents", "2"]).end().0, 7);
+    let log = project.read("run/events.jsonl");
+    assert!(log.contains(",\"max_subagents\":2"), "{log}");
+    std::fs::write(project.run_dir().join("events.jsonl"), log.replace(",\"max_subagents\":2", "")).unwrap();
+    assert_eq!(project.resume(&provider, &project.checkout(), &[]).end().0, 0);
+    assert!(!offers_delegate(&provider));
+}
+
+#[test]
+fn total_cost_usd_includes_earlier_reviews_notes_and_subagents() {
+    let (_root, mut project, _) = setup(vec![]);
+    project.review = true;
+    let provider = Provider::with_window(
+        vec![
+            delegate(&["first"]),
+            part("first", Reply::Text("Changed one.")),
+            edit(),
+            print("FIRST"),
+            print("SECOND"),
+            print("THIRD"),
+            print("FOURTH"),
+            Reply::Text("Note: keep the file name."),
+            Reply::Text("Changed the greeting."),
+            verdict(&[]),
+            Reply::Error(400, "No such model", None),
+        ],
+        12_000,
+    );
+    let (code, first) = project.run(&provider, &["--subagents", "1"]).end();
+    assert_eq!((code, &first["reviewed"], &first["subagents"]), (0, &json!(true), &json!(1)), "{first}");
+    assert_eq!(first["total_cost_usd"], first["cost_usd"]);
+    assert!(project.read("run/events.jsonl").contains("\"type\":\"compaction\""));
+
+    let (_, second) = project.resume(&provider, &project.checkout(), &["--message", "More."]).end();
+    let cost = |result: &Value, name: &str| format!("{:.4}", result[name].as_f64().unwrap());
+    assert_eq!((cost(&second, "cost_usd"), cost(&second, "total_cost_usd")), ("0.0000".into(), cost(&first, "cost_usd")));
+}
+
+#[test]
+fn total_cost_usd_accumulates_over_resumes_with_a_per_process_budget() {
+    let note = || bash("echo x >> notes.txt");
+    let (_root, project, provider) = setup(vec![note(), note(), note(), Reply::Hang, note(), note()]);
+    let (code, result) = project.run(&provider, &["--budget", "0.02"]).end();
+    assert_eq!((code, &result["outcome"]), (4, &json!("out-of-budget")), "{result}");
+    assert_eq!(
+        (format!("{:.2}", result["cost_usd"].as_f64().unwrap()), format!("{:.2}", result["total_cost_usd"].as_f64().unwrap())),
+        ("0.02".into(), "0.02".into()),
+        "{result}",
+    );
+
+    let mut run = project.resume(&provider, &project.checkout(), &["--budget", "0.02"]);
+    run.until(|event| event["type"] == "delta" && event["text"] == "Thinking about it");
+    run.child.kill().unwrap();
+    run.child.wait().unwrap();
+
+    let (code, result) = project.resume(&provider, &project.checkout(), &["--budget", "0.02"]).end();
+    assert_eq!((code, &result["outcome"]), (4, &json!("out-of-budget")), "{result}");
+    assert_eq!(
+        (format!("{:.2}", result["cost_usd"].as_f64().unwrap()), format!("{:.2}", result["total_cost_usd"].as_f64().unwrap())),
+        ("0.02".into(), "0.05".into()),
+        "{result}",
+    );
+}
+
+#[test]
+fn total_cost_usd_counts_a_killed_review_and_a_killed_subagent() {
+    let hang = |pid: &str| bash(&format!("echo $$ > $HOME/{pid}.new; mv $HOME/{pid}.new $HOME/{pid}; sleep 60"));
+    let (_root, project, provider) = setup_review(vec![
+        delegate(&["first"]),
+        part("first", hang("subagent")),
+        edit(),
+        Reply::Text("Changed the greeting."),
+        hang("review"),
+        Reply::Error(400, "No such model", None),
+    ]);
+    for (place, args) in [("subagent", &["--subagents", "1"][..]), ("review", &[])] {
+        let mut run = match place {
+            "subagent" => project.run(&provider, args),
+            _ => project.resume(&provider, &project.checkout(), args),
+        };
+        wait_for(&project.root.join("home").join(place));
+        run.child.kill().unwrap();
+        run.child.wait().unwrap();
+        let _ = std::process::Command::new("kill").args(["-9", project.read(&format!("home/{place}")).trim()]).status();
+    }
+    let log = project.read("run/events.jsonl");
+    assert!(!log.contains("\"type\":\"subagent_end\"") && !log.contains("\"type\":\"review_end\""), "{log}");
+
+    // The agent's three replies, and one each of the subagent and the reviewer.
+    let (_, result) = project.resume(&provider, &project.checkout(), &[]).end();
+    assert_eq!(format!("{:.2}", result["total_cost_usd"].as_f64().unwrap()), "0.05", "{result}");
+}

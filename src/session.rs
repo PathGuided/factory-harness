@@ -136,6 +136,8 @@ pub struct Session {
     /// What the last finish attempt says about reviews: `reviewed`, `findings` and `rejectedFindings`.
     pub review: Value,
 
+    /// What earlier processes of this run spent.
+    pub earlier_cost: f64,
     pub cost: f64,
     pub usage: [u64; 4],
     pub started: Instant,
@@ -1030,7 +1032,7 @@ impl Session {
             "reviewed": outcome == "finished" && self.review["reviewed"] == true,
             "subagents": self.subagents, "reviews": self.reviews, "review_model": self.review_model.id,
             "findings": self.review["findings"], "rejected_findings": self.review["rejectedFindings"],
-            "turns": self.agent.turns, "cost_usd": self.cost,
+            "turns": self.agent.turns, "cost_usd": self.cost, "total_cost_usd": self.earlier_cost + self.cost,
             "usage": { "input": input, "output": output, "cache_read": cache_read, "cache_write": cache_write },
             "model": self.agent.model.id, "run_id": self.run_id, "run_dir": self.run_dir, "start_commit": self.start_commit,
             "snapshot": self.snapshot.as_ref().map(|snapshot| &snapshot.commit),
