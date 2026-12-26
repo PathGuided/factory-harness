@@ -132,6 +132,7 @@ fn main() {
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0)
     };
+    process::serve_as_init();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("an async runtime");
     let result = runtime.block_on(async {
         match task {

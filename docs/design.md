@@ -72,6 +72,7 @@ A mistake in a shim could make a rule stay silent. One test therefore replays th
 | The agent reads the API key | It is not in the environment of commands. With `--shell-user`, the agent runs as a user who cannot read it anywhere. |
 | The agent answers its own request | Commands arrive only on the harness's stdin. There is no socket or port. |
 | The agent leaves programs running | Each command has its own process group, which is killed on timeout, on `abort` and at the end. A program that starts its own session can escape, so the container must end too. |
+| Ended programs use up the container's process limit | As process 1, the harness collects them and passes signals to a child, which does the run. |
 | A different provider answers | The provider's name is checked on the first event of each reply. |
 | A silent provider | A request ends after 5 minutes without data, and is retried. |
 | Two processes resume the same run | The event log is locked. |
