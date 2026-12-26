@@ -614,7 +614,7 @@ fn subagents_work_at_the_same_time_and_their_changes_are_merged() {
 }
 
 #[test]
-fn work_of_a_subagent_that_conflicts_or_fails_is_kept_but_not_merged() {
+fn a_conflict_leaves_out_one_file_and_a_failure_leaves_out_everything() {
     let (_root, project, provider) = setup(vec![
         delegate(&["first", "second", "third"]),
         part("first", bash("echo first > greeting.txt")),
@@ -628,11 +628,16 @@ fn work_of_a_subagent_that_conflicts_or_fails_is_kept_but_not_merged() {
     let mut run = project.run(&provider, &SUBAGENTS);
     let (code, result) = run.end();
     assert_eq!(code, 0, "{result}");
-    assert_eq!(project.git(&project.checkout(), &["status", "--porcelain"]), "M greeting.txt");
+    assert_eq!(project.git(&project.checkout(), &["status", "--porcelain"]), "M greeting.txt\n?? second.txt");
     assert_eq!(project.read("checkout/greeting.txt"), "first\n");
     let told = provider.last_conversation();
-    assert!(told.contains("because they conflict with another task in greeting.txt"), "{told}");
+    assert!(
+        told.contains("Its changes are in your checkout: second.txt.") && told.contains("conflict with another task: greeting.txt"),
+        "{told}"
+    );
     assert!(told.contains("Ended as provider-unavailable") && told.contains("because it did not finish"), "{told}");
+    let conflict = told.split("The conflict in greeting.txt.").nth(1).unwrap();
+    assert!(conflict.contains("\nfirst\n") && conflict.contains("\nsecond\n"), "{conflict}");
     // The commands that the agent is given show the lost work.
     let kept: Vec<_> = told.split('`').filter(|text| text.starts_with("git diff ")).collect();
     let shown = |command: &str| project.git(&project.checkout(), &command.split(' ').skip(1).collect::<Vec<_>>());
@@ -788,4 +793,48 @@ fn shell_user_subagents_with_a_private_run_parent() {
     let (code, result) = Run::spawn(command).end();
     assert_eq!(code, 0, "{result}");
     assert_eq!(project.read("checkout/greeting.txt"), "goodbye\n");
+}
+
+#[test]
+fn mergiraf_merges_what_git_cannot() {
+    use std::os::unix::fs::PermissionsExt;
+    // Like the real one: it lists its languages, then replaces the second file with the merge of the three.
+    let works = "git merge-file --union \"$6\" \"$5\" \"$7\"";
+    for (script, merged) in [(works, true), ("exit 200", false)] {
+        let (_root, project, provider) = setup(vec![
+            delegate(&["first", "second"]),
+            part("first", bash("echo first >> greeting.txt")),
+            part("first", Reply::Text("Done.")),
+            part("second", bash("echo second >> greeting.txt")),
+            part("second", Reply::Text("Done.")),
+            Reply::Text("Done."),
+        ]);
+        let tool = project.root.join("bin/mergiraf");
+        std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        std::fs::write(&tool, format!("#!/bin/sh\n[ \"$1\" = languages ] && exec echo '*.txt merge=mergiraf'\n{script}\n")).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, result) = project.run(&provider, &SUBAGENTS).end();
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(project.read("checkout/greeting.txt"), if merged { "hello\nfirst\nsecond\n" } else { "hello\nfirst\n" });
+        assert_eq!(provider.last_conversation().contains("The conflict in greeting.txt."), !merged);
+    }
+}
+
+#[test]
+fn a_conflict_over_a_deleted_file_or_a_folder_keeps_the_first_version() {
+    let (_root, project, provider) = setup(vec![
+        delegate(&["first", "second", "third"]),
+        part("first", bash("rm greeting.txt; echo file > thing")),
+        part("first", Reply::Text("Done.")),
+        part("second", bash("echo changed > greeting.txt; echo second > second.txt")),
+        part("second", Reply::Text("Done.")),
+        part("third", bash("mkdir thing; echo inside > thing/inside.txt; echo third > third.txt")),
+        part("third", Reply::Text("Done.")),
+        Reply::Text("Done."),
+    ]);
+    let (code, result) = project.run(&provider, &SUBAGENTS).end();
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(project.git(&project.checkout(), &["status", "--porcelain"]), "D greeting.txt\n?? second.txt\n?? thing");
+    assert_eq!(project.read("checkout/thing"), "file\n");
+    assert!(provider.last_conversation().contains("Its changes are NOT in your checkout"));
 }

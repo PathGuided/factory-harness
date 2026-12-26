@@ -54,7 +54,9 @@ A review is not resumed. If the process stops during one, the agent reports agai
 
 A subagent is another process of this program, on a copy of the checkout in which the work so far is the starting commit. So it has the same loop, checks, limits and log, a crash cannot reach the main run, and several can work at the same time while the main loop stays simple. It ends when its stdin closes, so it cannot outlive the run.
 
-When all have ended, Git merges their snapshots one after another without touching the checkout. The result is applied in one step, or not at all if a file has changed meanwhile. A subagent whose changes conflict is left out as a whole, because half of its work could be worse than none. Its commit is kept under `refs/factory/`.
+When all have ended, Git merges their snapshots one after another without touching the checkout. The result is applied in one step, or not at all if a file has changed meanwhile. Mergiraf takes part as a Git merge driver if it is installed. It is configured for that one command, so the repository's settings do not change.
+
+When a file still conflicts, the version that was merged first stays, and the agent gets the conflicting lines of both. The subagent's other files are merged. They may depend on the file that was left out, so the agent is told to add what is missing and to run the checks. A subagent that did not finish is left out as a whole. Every subagent's commit is kept under `refs/factory/`.
 
 The main agent waits, instead of working beside its subagents. That keeps one writer in the checkout.
 
@@ -83,7 +85,7 @@ A mistake in a shim could make a rule stay silent. One test therefore replays th
 | The agent leaves programs running | Each command has its own process group, which is killed on timeout, on `abort` and at the end. A program that starts its own session can escape, so the container must end too. |
 | Ended programs use up the container's process limit | As process 1, the harness collects them and passes signals to a child, which does the run. |
 | A different provider answers | The provider's name is checked on the first event of each reply. |
-| Subagents overwrite each other's work | Each has its own copy. Git merges the results, and leaves out what conflicts. |
+| Subagents overwrite each other's work | Each has its own copy. Git merges the results. Where they conflict, the agent sees both versions. |
 | A silent provider | A request ends after 5 minutes without data, and is retried. |
 | Two processes resume the same run | The event log is locked. |
 

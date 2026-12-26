@@ -237,7 +237,8 @@ The agent decides when to use it, for parts that change different files or for a
 
 - **Each subagent starts fresh.** It gets its instructions and the spec, but not the agent's conversation. It uses the same model.
 - **Each works in its own copy** of the checkout, with the agent's changes so far. Files that Git ignores are not in it.
-- **Their changes are merged** into the checkout when all have ended. Changes that conflict, or that come from a subagent that did not finish, are left out. The agent is told which, and how to see them.
+- **Their changes are merged** into the checkout when all have ended. If two changed the same lines of a file, the first version stays and the agent is shown both. The work of a subagent that did not finish is left out, and the agent is told how to see it.
+- **[Mergiraf](https://mergiraf.org) helps if it is installed.** It understands the syntax of many languages, so it can merge some changes that Git reports as a conflict, such as two new entries in `package.json`. Put `mergiraf` on the `PATH` of the container to use it.
 - **The whole result is checked.** Checks that passed before the merge no longer count, and the [review](#isolated-review) covers the merged work.
 
 Subagents share the run's `--budget` and `--minutes`. When they start, each gets an equal part of the money that is left, and one part is kept for the agent. `--turns` applies to each one. They cannot start subagents or ask you for a decision. A command from you with `abort` stops them; `steer` waits until they have ended.
