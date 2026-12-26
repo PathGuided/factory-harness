@@ -431,7 +431,7 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 
 ## Long Runs
 
-A run can be much longer than the model's context window. At 80% of the window, or when the provider refuses a request as too long, the harness shortens the conversation and continues:
+A run can be much longer than the model's context window. At 80% of the window, or when the provider refuses a request as too long, the harness shortens the conversation and continues. It uses at most 250,000 tokens of a larger window, so it shortens at 200,000: each turn sends the whole conversation again, which makes a very long one slow and expensive.
 
 - **Stays word for word:** the spec, your messages and your decisions.
 - **Read again from Git:** which files differ from the starting commit.

@@ -302,6 +302,17 @@ fn a_run_that_outgrows_the_window_is_shortened_and_resumes_as_the_model_saw_it()
 }
 
 #[test]
+fn a_run_uses_only_a_part_of_a_very_large_window() {
+    let root = tempfile::tempdir().unwrap();
+    let project = Project::new(root.path());
+    let provider = Provider::with_window(vec![edit(), Reply::Text("Changed the greeting.")], 1_000_000);
+    let (code, result) = project.run(&provider, &[]).end();
+    assert_eq!(code, 0, "{result}");
+    // It is shortened at 80% of the window that it knows.
+    assert!(provider.last_conversation().contains(" of 250000 tokens"));
+}
+
+#[test]
 fn a_run_that_the_provider_refuses_as_too_long_is_shortened_and_continues() {
     let refusal = "This endpoint's maximum context length is 8192 tokens.";
     let (_root, project, provider) =

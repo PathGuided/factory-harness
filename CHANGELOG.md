@@ -4,6 +4,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- A conversation uses at most 250,000 tokens of the model's context window, so it is shortened at 200,000 or earlier. Before, a model with a window of 1,000,000 tokens continued to 800,000.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added
