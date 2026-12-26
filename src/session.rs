@@ -154,14 +154,12 @@ impl Session {
 
     async fn turn(&mut self) -> Result<(), Stop> {
         self.continue_saved().await?;
-        self.drain_commands()?;
+        self.deliver_steers()?;
         self.check_limits()?;
-        while let Some(index) = self.queue.iter().position(|queued| !queued.follow_up) {
-            self.deliver(index)?;
-        }
 
         if self.context_now() >= self.shorten_at.unwrap_or(u64::MAX) {
             self.shorten(false).await?;
+            self.deliver_steers()?;
             self.check_limits()?;
         }
 
@@ -170,6 +168,7 @@ impl Session {
         let mut answer = self.ask(self.messages.clone(), true).await?;
         if let Err(reason) = &answer {
             if self.engine("tooLong", json!(reason))? == true && self.shorten(true).await? {
+                self.deliver_steers()?;
                 answer = self.ask(self.messages.clone(), true).await?;
             }
         }
@@ -256,6 +255,14 @@ impl Session {
         response.as_object_mut().expect("an object").append(data.as_object_mut().expect("an object"));
         self.log.event("response", response).map_err(broken)?;
         stop.map_or(Ok(answer), Err)
+    }
+
+    fn deliver_steers(&mut self) -> Result<(), Stop> {
+        self.drain_commands()?;
+        while let Some(index) = self.queue.iter().position(|queued| !queued.follow_up) {
+            self.deliver(index)?;
+        }
+        Ok(())
     }
 
     fn deliver(&mut self, index: usize) -> Result<(), Stop> {
@@ -375,13 +382,17 @@ impl Session {
                     self.log.delta(&kind, &text);
                 }
             }
-            let Failure { reason, retry, after } = match reply {
+            let Failure { reason, retry, after, pin_mismatch } = match reply {
                 Ok(reply) => {
                     self.count(&reply);
                     return Ok(Ok(reply));
                 }
                 Err(failure) => failure,
             };
+            // Even an optional compaction note must respect the provider pin.
+            if pin_mismatch {
+                return end("provider-unavailable", reason);
+            }
             let wait = after.unwrap_or(Duration::from_secs(1 << attempt.min(6)));
             if !retry || attempt >= MAX_ATTEMPTS || wait > MAX_RETRY_WAIT {
                 return Ok(Err(reason));

@@ -74,7 +74,8 @@
 
   globalThis.process = {
     env: host.env(), platform: host.platform, arch: host.arch, version: host.nodeVersion, pid: host.pid,
-    versions: {}, cwd: () => host.cwd(),
+    // The host already queried the shell user's node for the start facts.
+    execPath: 'node', versions: {}, cwd: () => host.cwd(),
     stderr: { write: text => host.warn(String(text)) }, stdout: { write: text => host.warn(String(text)) },
   };
   globalThis.console = { log: (...parts) => host.warn(parts.join(' ')) };

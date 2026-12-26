@@ -18,6 +18,8 @@ pub enum Reply {
     /// Tool calls, as (name, arguments).
     Calls(Vec<(&'static str, Value)>),
     Text(&'static str),
+    /// Let the operator send commands while the request is outstanding.
+    PausedText(std::sync::mpsc::Sender<()>, Receiver<()>, &'static str),
     /// Send some text, then nothing more.
     Hang,
     Error(u16, &'static str, Option<&'static str>),
@@ -126,6 +128,11 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
             (deltas, Some("tool_calls"))
         }
         Reply::Text(text) => (vec![json!({ "content": text })], Some("stop")),
+        Reply::PausedText(ready, proceed, text) => {
+            ready.send(()).unwrap();
+            proceed.recv_timeout(PATIENCE).unwrap();
+            (vec![json!({ "content": text })], Some("stop"))
+        }
         Reply::Hang => (vec![json!({ "content": "Thinking about it" })], None),
         Reply::From(name) => {
             provider = name;

@@ -132,6 +132,7 @@ var MODEL_GROUPS = deepFreeze({
   }
 });
 var CANONICAL_PHASES = deepFreeze(["chat", "build", "review", "repair"]);
+var ISOLATED_REVIEW_PHASE = "isolated-review";
 var EVENT_TYPES = deepFreeze(["start", "tool_call", "tool_result", "finish"]);
 var EVENT_TYPE_SET = new Set(EVENT_TYPES);
 var FINISH_STATUSES = deepFreeze(["attempt", "accepted", "cancelled", "timeout"]);
@@ -6544,8 +6545,25 @@ function readSmallFileInsideCheckout(root, targetPath, maxBytes = MAX_SMALL_CONF
     return null;
   }
 }
+function projectNodeVersion(cwd, { execPath = process.execPath, version = process.version } = {}) {
+  if (/^node(?:\.exe)?$/i.test(basename3(execPath)))
+    return version;
+  try {
+    const out = execFileSync("node", ["--version"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true
+    }).trim();
+    return /^v\d+\.\d+\.\d+\S{0,40}$/.test(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
 function startFacts(cwd, git) {
-  const state = [`node ${process.version}`, ...git?.branch ? [`git ${git.dirty ? "dirty" : "clean"} on ${git.branch}`] : []].join("; ");
+  const node = projectNodeVersion(cwd);
+  const state = [...node ? [`node ${node}`] : [], ...git?.branch ? [`git ${git.dirty ? "dirty" : "clean"} on ${git.branch}`] : []].join("; ");
   const checks = describeChecks(cwd, readSmallFileInsideCheckout, { maxBytes: MAX_START_FACTS_BYTES - Buffer.byteLength(state) - 1 });
   return [state, checks].filter(Boolean).join(`
 `);
@@ -13102,6 +13120,16 @@ function mapCompletionFindingsToV2(findings) {
     };
   });
 }
+function parseModelJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    const repaired = text.replace(/\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\/g, (match) => match === "\\" ? "\\\\" : match);
+    if (repaired === text)
+      throw error;
+    return JSON.parse(repaired);
+  }
+}
 function parseFinalMessage(message) {
   if (message.stopReason !== "stop" || !Array.isArray(message.content) || message.content.some((b) => b?.type === "toolCall"))
     return null;
@@ -13109,7 +13137,7 @@ function parseFinalMessage(message) {
 `).trim();
   const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text);
   try {
-    return JSON.parse(fence?.[1] ?? text);
+    return parseModelJson(fence?.[1] ?? text);
   } catch {
     return null;
   }
@@ -13654,11 +13682,11 @@ function formatModelLabel(model) {
   }
   return "unknown-model";
 }
-function defaultPhaseForRole(role) {
+function defaultPhaseForRole(role, reviewDepth = 0) {
   if (role === "build")
     return "build-1";
   if (role === "review")
-    return "review-1";
+    return reviewDepth > 0 ? ISOLATED_REVIEW_PHASE : "review-1";
   return "chat";
 }
 function detectOpenObligations(engine, sessionId) {
@@ -13735,7 +13763,7 @@ function createPiHookController({
   let sessionCwd = cwd;
   let sessionId = sanitizeSessionId("pi-session");
   let role = ROLE_SET.has(initialRole) ? initialRole : "chat";
-  let phase = defaultPhaseForRole(role);
+  let phase = defaultPhaseForRole(role, reviewDepth);
   let model = "unknown-model";
   let startedAtMs = clock();
   let turn = 0;
@@ -13989,7 +14017,7 @@ function createPiHookController({
       };
     }
     role = next;
-    phase = defaultPhaseForRole(role);
+    phase = defaultPhaseForRole(role, reviewDepth);
     verdictRefused = false;
     if (role === "build" && pausedAt) {
       const now = markHead(sessionCwd);
@@ -14023,7 +14051,7 @@ function createPiHookController({
     sessionId = sanitizeSessionId(rawSessionId);
     if (event.role && ROLE_SET.has(event.role)) {
       role = event.role;
-      phase = defaultPhaseForRole(role);
+      phase = defaultPhaseForRole(role, reviewDepth);
     }
     if (event.phase)
       phase = sanitizePhase(event.phase, phase);
@@ -19085,6 +19113,7 @@ var TEAM_EXAMPLE_DETECTORS = Object.freeze([
 
 // @modulator/src/detectors/universal-build.mjs
 import { createHash as createHash9 } from "node:crypto";
+var RE_READS_DIFF = /\bgit\b[^;&|\n]*\s(?:diff|show)\b/;
 function observedTestRevision(event) {
   if (hasMissingObservation(event, ["git"]))
     return null;
@@ -19441,7 +19470,7 @@ var UNIVERSAL_BUILD_DETECTORS = Object.freeze([
   }),
   Object.freeze({
     name: "long_shell_output",
-    description: "Matches verbose shell tool outputs exceeding `min_lines` or `min_bytes`.",
+    description: "Matches verbose shell tool outputs exceeding `min_lines` or `min_bytes`, except the diff that a reviewer reads.",
     events: ["tool_result"],
     supportsExpect: false,
     params: {
@@ -19450,6 +19479,8 @@ var UNIVERSAL_BUILD_DETECTORS = Object.freeze([
     },
     run: (event, _state, paramsOrOrigin) => {
       if (!SHELL_TOOLS.has(event?.tool))
+        return detectorResult(false);
+      if (event.role === "review" && RE_READS_DIFF.test(event.command ?? ""))
         return detectorResult(false);
       const params = extractParams(paramsOrOrigin);
       const hasLines = typeof params.min_lines === "number";
@@ -22319,7 +22350,7 @@ function resolvePacks(packInputs, options = {}) {
     if (existing) {
       existing.disabled = true;
       existing.disabledBy = disabledSource;
-      existing.disabledReason = `explicitly disabled via ${disabledSource}`;
+      existing.disabledReason = disabledSource === "adapter" && options.builtInRules?.[targetId] || `explicitly disabled via ${disabledSource}`;
     } else {
       explain.push({
         rule_id: targetId,
@@ -22706,7 +22737,7 @@ var noteRequest = (role) => `[harness] This conversation is nearly as long as th
 Do not call a tool now. ${TEXT[role].note}
 Write "not checked" where you have not seen it in a file or in command output.`;
 var blocksOf = ({ content }) => typeof content === "string" ? [{ type: "text", text: content }] : content;
-var isRecord = (message) => message.role === "user" && Boolean(blocksOf(message)[0]?.text?.startsWith(MARK));
+var isRecord = (message) => message?.role === "user" && Array.isArray(message.content) && message.content.length >= 2 && message.content[0].text?.startsWith(MARK) && message.content.at(-1).text?.startsWith("[harness] The latest steps follow");
 function sizeOf(message) {
   return blocksOf(message).reduce((sum, { type, text, thinking, arguments: input }) => sum + (type === "image" ? 4000 : (text ?? thinking ?? JSON.stringify(input ?? "")).length), 0);
 }
@@ -22735,7 +22766,8 @@ function changedFiles(cwd, base = "HEAD") {
     return null;
   }
 }
-var cutMiddle = (text, max) => text.length <= max ? text : `${text.slice(0, max / 2)} [${text.length - max} characters removed] ${text.slice(-max / 2)}`;
+var tail = (text, length) => text.slice(-length).toWellFormed();
+var cutMiddle = (text, max) => text.length <= max ? text : `${text.slice(0, max / 2).toWellFormed()} [${text.length - max} characters removed] ${tail(text, max / 2)}`;
 function describeCall({ name, arguments: input }) {
   if (name === "bash")
     return cutMiddle(String(input.command ?? ""), COMMAND);
@@ -22765,22 +22797,25 @@ function stepsOf(messages) {
     return blocksOf(message).flatMap((block) => {
       if (block.type === "thinking") {
         const thought = block.thinking.trim();
-        return thought ? [`[you thought] ${thought.length > THOUGHT_END ? "... " : ""}${thought.slice(-THOUGHT_END)}`] : [];
+        return thought ? [`[you thought] ${thought.length > THOUGHT_END ? "... " : ""}${tail(thought, THOUGHT_END)}`] : [];
       }
       if (block.type === "toolCall") {
         const result = results.get(block.id);
         const answer = result && blocksOf(result)[0]?.text;
-        return [answer?.startsWith("[operator] ") ? answer : `[${block.name}] ${describeCall(block)} -> ${describeResult(result)}`];
+        if (block.name === "ask" && answer?.startsWith("[operator] "))
+          return [answer];
+        return [`[${block.name}] ${describeCall(block)} -> ${describeResult(result)}`];
       }
       if (!block.text?.trim())
         return [];
       if (message.role === "assistant")
         return [`[you] ${block.text.trim()}`];
-      return [block.text.startsWith("[") ? block.text : `[message] ${block.text}`];
+      return [protectedMessage(block.text) ? block.text : `[message] ${block.text}`];
     });
   });
 }
-var keepRank = (step) => /^\[(operator|message)\] /.test(step) ? 2 : /^\[(you|modulator[^\]]*)\] /.test(step) ? 1 : 0;
+var protectedMessage = (step) => /^\[(operator|message|modulator second-look)\]/.test(step);
+var keepRank = (step) => protectedMessage(step) ? 2 : /^\[(you|modulator[^\]]*)\] /.test(step) ? 1 : 0;
 function leaveOutOldest(steps, max) {
   let excess = steps.reduce((sum, step) => sum + step.length, 0) - max;
   const gone = new Set;
@@ -22962,7 +22997,7 @@ function readMessages(saved, tools2) {
     throw new Error("The conversation ends with an assistant message, so there is nothing to answer. Add a user message or remove the reply.");
   return messages;
 }
-function readEvents(saved, messages) {
+function readEvents(saved, messages, compactedTurns) {
   if (!Array.isArray(saved))
     throw new Error('"events" must be an array.');
   const turnOf = new Map;
@@ -22985,7 +23020,7 @@ function readEvents(saved, messages) {
   const failed = new Set(messages.filter((message) => message.isError).map((message) => message.toolCallId));
   const retained = new Set;
   const retainedTurns = new Set;
-  let turns = 0;
+  let turns = compactedTurns;
   for (const message of messages) {
     const calls = callsOf(message);
     if (message.role === "assistant")
@@ -23067,12 +23102,17 @@ function parseSession(session, tools2) {
   if (!task.trim())
     throw new Error("The first message has no task.");
   const observed = session.events !== undefined;
+  const compactedTurns = observed && isRecord(messages[1]) ? session.compactedTurns ?? 0 : 0;
+  if (!Number.isSafeInteger(compactedTurns) || compactedTurns < 0 || compactedTurns > Number.MAX_SAFE_INTEGER - messages.length) {
+    throw new Error('"compactedTurns" must be a nonnegative safe turn count.');
+  }
   return {
     startCommit: session.startCommit,
     task,
     messages,
     observed,
-    ...observed ? readEvents(session.events, messages) : eventsFromMessages(messages)
+    ...compactedTurns && { compactedTurns },
+    ...observed ? readEvents(session.events, messages, compactedTurns) : eventsFromMessages(messages)
   };
 }
 
@@ -23251,9 +23291,20 @@ async function tooLong(reason) {
   return isTooLong(reason);
 }
 async function shorten({ messages, window, note, cwd, startCommit }) {
+  const decisions = messages.flatMap((message) => message.role === "assistant" ? message.content.filter((block) => block.type === "toolCall" && block.name === "request_decision") : []);
+  for (const call of decisions)
+    call.name = "ask";
   const result = compact(messages, { window, note, changed: changedFiles(cwd, startCommit) });
+  for (const call of decisions)
+    call.name = "request_decision";
   if (!result)
     return null;
+  const answers = new Map(messages.filter((message) => message.role === "toolResult" && message.toolName === "request_decision").map((message) => [message.toolCallId, message.content]));
+  for (const message of result.inserted) {
+    if (message.role === "toolResult" && answers.has(message.toolCallId)) {
+      message.content = answers.get(message.toolCallId);
+    }
+  }
   const entries2 = (list) => () => list.map((message) => ({ type: "message", message }));
   session.controller.onSessionCompact({}, {
     sessionManager: { getEntries: entries2(messages), buildContextEntries: entries2(result.messages) }

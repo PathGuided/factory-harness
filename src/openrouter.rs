@@ -31,10 +31,11 @@ pub struct Failure {
     pub reason: String,
     pub retry: bool,
     pub after: Option<Duration>,
+    pub pin_mismatch: bool,
 }
 
 fn failure(reason: impl Into<String>, retry: bool) -> Failure {
-    Failure { reason: reason.into(), retry, after: None }
+    Failure { reason: reason.into(), retry, after: None, pin_mismatch: false }
 }
 
 #[derive(Clone)]
@@ -129,10 +130,10 @@ impl Client {
                 reply.add(&event, &on_delta);
                 if let (Some(provider), false) = (&reply.provider, offer.providers.is_empty()) {
                     if !offer.providers.contains(provider) {
-                        return Err(failure(
-                            format!("{provider} answered, but the run is pinned to {}.", offer.providers.join(", ")),
-                            false,
-                        ));
+                        return Err(Failure {
+                            pin_mismatch: true,
+                            ..failure(format!("{provider} answered, but the run is pinned to {}.", offer.providers.join(", ")), false)
+                        });
                     }
                 }
             }
@@ -187,7 +188,7 @@ fn from_error(error: &Value, after: Option<Duration>) -> Failure {
     let message = error["message"].as_str().unwrap_or("no message");
     // Any answer that says when to come back is worth waiting for.
     let retry = after.is_some() || matches!(code, 408 | 409 | 425 | 429 | 500..=599);
-    Failure { reason: format!("OpenRouter error {code}: {message}"), retry, after }
+    Failure { reason: format!("OpenRouter error {code}: {message}"), retry, after, pin_mismatch: false }
 }
 
 /// Convert stored messages to the request format.
