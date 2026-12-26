@@ -764,6 +764,21 @@ fn a_killed_subagent_keeps_its_files_and_cost_with_a_partial_log_entry() {
     assert!(told.contains("Recover the files in") && !told.contains("It changed no files"), "{told}");
 }
 
+#[test]
+fn work_that_an_unfinished_subagent_committed_is_kept() {
+    let (_root, project, provider) = setup(vec![
+        delegate(&["first"]),
+        part("first", bash("echo new > new.txt; git add . && git -c user.name=a -c user.email=a@example.com commit -qm part")),
+        part("first", Reply::Error(400, "No such model", None)),
+        edit(),
+        Reply::Text("Done."),
+    ]);
+    let (code, result) = project.run(&provider, &SUBAGENTS).end();
+    assert_eq!(code, 0, "{result}");
+    let told = provider.last_conversation();
+    assert!(told.contains("because it did not finish. See them with `git diff "), "{told}");
+}
+
 // cargo test --test runs shell_user_subagents_with_a_private_run_parent -- --ignored
 #[test]
 #[ignore = "requires root on Linux"]

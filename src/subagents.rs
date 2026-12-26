@@ -127,7 +127,7 @@ impl Session {
                 // The reported snapshot may be an earlier checkpoint.
                 Err("The final files could not be saved.".into())
             } else {
-                self.workspace.collect(&part.copy, &result, part.number)
+                self.workspace.collect(&base, &part.copy, &result, part.number)
             };
             let work = match collected {
                 Ok(None) => Work::Nothing,
