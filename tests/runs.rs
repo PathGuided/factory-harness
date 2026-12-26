@@ -1333,7 +1333,9 @@ fn nothing_found_is_not_reported_for_an_instruction_that_was_not_searched() {
     let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), save, reply]);
     let mut run = project.run(&provider, &WITNESS);
     run.event("subagent_end");
+    let started = Instant::now();
     while !project.root.join("home/slow").exists() {
+        assert!(started.elapsed() < Duration::from_secs(30), "The second probe did not start: {}", project.read("run/events.jsonl"));
         std::thread::sleep(Duration::from_millis(10));
     }
     std::process::Command::new("kill").arg(run.child.id().to_string()).status().unwrap();
