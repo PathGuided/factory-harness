@@ -12,12 +12,16 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::future::Future;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Receiver;
 
 const MAX_REFUSED_FINISHES: u32 = 8;
 const MAX_ATTEMPTS: u32 = 8;
+/// Modulator starts a new session on resume. Keep its three-review limit across processes.
+const MAX_REVIEWS: u64 = 3;
 /// Longer waits end the process, which can be resumed later.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(300);
 const CHECK_HINT: &str =
@@ -64,12 +68,41 @@ pub fn exit_code(outcome: &str) -> i32 {
     }
 }
 
-pub struct Session {
-    pub log: Log,
+/// One conversation with a model: the builder's, or a reviewer's while it checks the work.
+pub struct Agent {
+    /// The number of the review. The builder has none.
+    pub review: Option<u64>,
     pub engine: Engine,
-    pub client: Client,
     pub model: Model,
     pub offer: Offer,
+    /// Where its commands run.
+    pub root: PathBuf,
+    /// Long outputs that it can read.
+    pub scratch: PathBuf,
+    pub system: String,
+    pub tools: Vec<Value>,
+    pub messages: Vec<Value>,
+    /// Every call of the run, also those that the conversation no longer shows.
+    pub call_ids: HashSet<String>,
+    pub note_request: Value,
+    pub shorten_at: Option<u64>,
+    /// The size of the conversation up to the last reply, in tokens.
+    pub context: u64,
+    pub earlier_turns: u64,
+    pub turns: u64,
+    pub refused: u32,
+    /// How a reviewer judged the work.
+    pub verdict: Option<Value>,
+}
+
+pub struct Session {
+    pub log: Log,
+    pub client: Client,
+    /// The one at work.
+    pub agent: Agent,
+    pub review_model: Model,
+    pub review_offer: Offer,
+    pub stacks: Vec<String>,
     pub workspace: Workspace,
     pub identity: Identity,
     pub limits: Limits,
@@ -77,38 +110,31 @@ pub struct Session {
     pub run_id: String,
     pub task: String,
     pub start_commit: String,
-    pub system: String,
-    pub tools: Vec<Value>,
     pub commands: Receiver<Command>,
     /// False once stdin has closed, because nobody can send commands any more.
     pub listening: bool,
     pub signals: crate::Signals,
 
-    pub messages: Vec<Value>,
-    /// Every call of the run, also those that the conversation no longer shows.
-    pub call_ids: HashSet<String>,
-    pub note_request: Value,
-    pub shorten_at: Option<u64>,
     pub instructions: Vec<String>,
     pub queue: Vec<Queued>,
     pub pending: Option<Pending>,
     pub decisions: usize,
     pub snapshot: Option<Snapshot>,
     pub bundle: Option<String>,
-    pub earlier_turns: u64,
     pub unrestored_checks: Value,
     pub resume_note: Option<String>,
+    pub reviews: u64,
+    /// The files in the last review copy, including when a finding was rejected.
+    pub review_snapshot: Option<Snapshot>,
+    /// What the last finish attempt says about reviews: `reviewed`, `findings` and `rejectedFindings`.
+    pub review: Value,
 
-    pub turns: u64,
     pub cost: f64,
     pub usage: [u64; 4],
-    /// The size of the conversation up to the last reply, in tokens.
-    pub context: u64,
     pub started: Instant,
     /// Time spent waiting for decisions, which the time limit leaves out.
     pub waited: Duration,
     pub background: Vec<Group>,
-    pub refused: u32,
     pub report: String,
 }
 
@@ -122,6 +148,17 @@ pub fn system_prompt(cwd: &str, start_text: &str) -> String {
     ].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
+fn review_prompt(cwd: &str, instructions: &str, start_text: &str) -> String {
+    [
+        &format!("You are working alone in {cwd}. Nobody will answer questions, so decide and continue."),
+        &format!("Your tools are bash and read. Use read for files in that directory and bash for anything else. Each command starts in a fresh shell in that directory. Set timeout_s for slow commands, and redirect the output of anything you leave running in the background. Exit codes are reported for you. {CHECK_HINT}"),
+        "Files that Git ignores, such as installed dependencies and build output, are not in this copy. Install what you need to run checks, and change nothing outside the copy.",
+        "A reply without a tool call ends the review.",
+        instructions,
+        start_text,
+    ].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
 impl Session {
     /// Put the task in a new conversation.
     pub fn open(&mut self, task: &str) -> Result<(), String> {
@@ -130,13 +167,8 @@ impl Session {
 
     /// Run until something ends the run, and return the result.
     pub async fn run(mut self) -> Value {
-        self.context = estimate(&self.messages[..self.last_reply_end()]);
+        self.agent.context = estimate(&self.agent.messages[..self.last_reply_end()]);
         let stop = loop {
-            if self.shorten_at.is_none() {
-                if let Err(stop) = self.plan_shortening(0) {
-                    break stop;
-                }
-            }
             match self.turn().await {
                 Ok(()) => {}
                 Err(Stop::Redirect(id, text)) => {
@@ -156,33 +188,42 @@ impl Session {
         self.continue_saved().await?;
         self.deliver_steers()?;
         self.check_limits()?;
+        if self.agent.shorten_at.is_none() {
+            self.plan_shortening(0)?;
+        }
 
-        if self.context_now() >= self.shorten_at.unwrap_or(u64::MAX) {
+        if self.context_now() >= self.agent.shorten_at.unwrap_or(u64::MAX) {
             self.shorten(false).await?;
             self.deliver_steers()?;
             self.check_limits()?;
         }
 
-        self.turns += 1;
+        self.agent.turns += 1;
         self.engine("turnStart", json!(null))?;
-        let mut answer = self.ask(self.messages.clone(), true).await?;
+        // The text of a reviewer would look like the builder's.
+        let show = self.agent.review.is_none();
+        let mut answer = self.ask(self.agent.messages.clone(), show).await?;
         if let Err(reason) = &answer {
             if self.engine("tooLong", json!(reason))? == true && self.shorten(true).await? {
                 self.deliver_steers()?;
-                answer = self.ask(self.messages.clone(), true).await?;
+                answer = self.ask(self.agent.messages.clone(), show).await?;
             }
         }
         let mut reply = answer.or_else(|reason| end("provider-unavailable", reason))?;
         self.rename_repeated_calls(&mut reply);
         self.message(reply.clone(), json!({}))?;
         self.engine("messageEnd", reply.clone())?;
-        if calls(&reply).is_empty() {
-            self.try_finish(&reply)?;
-        } else {
+        if !calls(&reply).is_empty() {
             self.run_calls(&reply).await?;
+        } else if self.agent.review.is_some() {
+            self.try_verdict(&reply)?;
+        } else {
+            self.try_finish(&reply).await?;
         }
         self.engine("turnEnd", json!(null))?;
-        self.save_files();
+        if self.agent.review.is_none() {
+            self.save_files();
+        }
         Ok(())
     }
 
@@ -242,9 +283,9 @@ impl Session {
                 }
                 Action::GetState => {
                     data = json!({ "state": {
-                    "status": if open.is_some() { "waiting-for-decision" } else { "working" },
+                    "status": if open.is_some() { "waiting-for-decision" } else if self.agent.review.is_some() { "reviewing" } else { "working" },
                     "request_id": open.map(|pending| &pending.request_id),
-                    "turns": self.turns, "cost_usd": self.cost, "context_tokens": self.context,
+                    "turns": self.agent.turns, "cost_usd": self.cost, "context_tokens": self.agent.context,
                     "queued": self.queue.iter().map(|queued| &queued.id).collect::<Vec<_>>(),
                 } })
                 }
@@ -259,10 +300,15 @@ impl Session {
 
     fn deliver_steers(&mut self) -> Result<(), Stop> {
         self.drain_commands()?;
-        while let Some(index) = self.queue.iter().position(|queued| !queued.follow_up) {
+        // Instructions are for the builder, which gets them after a review.
+        while let Some(index) = self.next_steer() {
             self.deliver(index)?;
         }
         Ok(())
+    }
+
+    fn next_steer(&self) -> Option<usize> {
+        self.queue.iter().position(|queued| !queued.follow_up).filter(|_| self.agent.review.is_none())
     }
 
     fn deliver(&mut self, index: usize) -> Result<(), Stop> {
@@ -278,20 +324,34 @@ impl Session {
 
     // The conversation -----------------------------------------------------------
 
+    /// Write an event of the agent at work. Those of a reviewer are wrapped, so that
+    /// nobody takes them for the builder's.
+    fn record(&mut self, kind: &str, fields: Value) -> Result<(), Stop> {
+        let written = match self.agent.review {
+            None => self.log.event(kind, fields),
+            Some(number) => {
+                let mut event = json!({ "type": kind });
+                event.as_object_mut().expect("an object").extend(fields.as_object().cloned().unwrap_or_default());
+                self.log.event("review", json!({ "number": number, "event": event }))
+            }
+        };
+        written.map_err(broken)
+    }
+
     fn message(&mut self, message: Value, mut fields: Value) -> Result<(), Stop> {
         fields["message"] = message.clone();
-        self.log.event("message", fields).map_err(broken)?;
-        self.messages.push(message);
+        self.record("message", fields)?;
+        self.agent.messages.push(message);
         Ok(())
     }
 
     /// Some providers number calls per reply. Results are matched to calls by ID.
     fn rename_repeated_calls(&mut self, reply: &mut Value) {
         for block in reply["content"].as_array_mut().into_iter().flatten().filter(|block| block["type"] == "toolCall") {
-            if !self.call_ids.insert(block["id"].as_str().unwrap_or_default().into()) {
+            if !self.agent.call_ids.insert(block["id"].as_str().unwrap_or_default().into()) {
                 let id = format!("call_{}", crate::engine::uuid());
                 block["id"] = json!(id);
-                self.call_ids.insert(id);
+                self.agent.call_ids.insert(id);
             }
         }
     }
@@ -311,13 +371,13 @@ impl Session {
     }
 
     fn engine(&mut self, name: &str, input: Value) -> Result<Value, Stop> {
-        let result = self.engine.call(name, &input);
-        let seen = self.engine.call("drain", &Value::Null).map_err(broken)?;
+        let result = self.agent.engine.call(name, &input);
+        let seen = self.agent.engine.call("drain", &Value::Null).map_err(broken)?;
         for delivery in seen["deliveries"].as_array().into_iter().flatten() {
-            self.log.event("rules", delivery.clone()).map_err(broken)?;
+            self.record("rules", delivery.clone())?;
         }
         for warning in seen["warnings"].as_array().into_iter().flatten() {
-            self.log.event("warning", json!({ "message": warning })).map_err(broken)?;
+            self.record("warning", json!({ "message": warning }))?;
         }
         result.map_err(broken)
     }
@@ -339,7 +399,7 @@ impl Session {
         if self.cost >= self.limits.budget_usd {
             return end("out-of-budget", format!("Spending limit of ${:.2} reached.", self.limits.budget_usd));
         }
-        if self.turns >= self.limits.turns {
+        if self.agent.turns >= self.limits.turns {
             return end("turn-limit", format!("Turn limit of {} reached.", self.limits.turns));
         }
         Ok(())
@@ -352,8 +412,8 @@ impl Session {
         let mut attempt = 1;
         loop {
             // The request must not borrow the session, which handles commands meanwhile.
-            let (client, model, offer) = (self.client.clone(), self.model.clone(), self.offer.clone());
-            let (system, messages, tools) = (self.system.clone(), messages.clone(), self.tools.clone());
+            let (client, model, offer) = (self.client.clone(), self.agent.model.clone(), self.agent.offer.clone());
+            let (system, messages, tools) = (self.agent.system.clone(), messages.clone(), self.agent.tools.clone());
             let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
             let work = async move {
                 client
@@ -397,7 +457,7 @@ impl Session {
             if !retry || attempt >= MAX_ATTEMPTS || wait > MAX_RETRY_WAIT {
                 return Ok(Err(reason));
             }
-            self.log.event("retry", json!({ "attempt": attempt, "reason": reason, "wait_ms": wait.as_millis() as u64 })).map_err(broken)?;
+            self.record("retry", json!({ "attempt": attempt, "reason": reason, "wait_ms": wait.as_millis() as u64 }))?;
             self.attend(tokio::time::sleep(wait)).await?;
             attempt += 1;
         }
@@ -409,23 +469,23 @@ impl Session {
             *total += usage[key].as_u64().unwrap_or(0);
         }
         self.cost += usage["cost"]["total"].as_f64().unwrap_or(0.);
-        self.context = usage["totalTokens"].as_u64().unwrap_or(0);
+        self.agent.context = usage["totalTokens"].as_u64().unwrap_or(0);
     }
 
     // Long conversations -----------------------------------------------------------
 
     fn last_reply_end(&self) -> usize {
-        self.messages.iter().rposition(|message| message["role"] == "assistant").map_or(0, |last| last + 1)
+        self.agent.messages.iter().rposition(|message| message["role"] == "assistant").map_or(0, |last| last + 1)
     }
 
     /// The provider reports the size with each reply. What came after it is estimated.
     fn context_now(&self) -> u64 {
-        self.context + estimate(&self.messages[self.last_reply_end()..])
+        self.agent.context + estimate(&self.agent.messages[self.last_reply_end()..])
     }
 
     fn plan_shortening(&mut self, tokens: u64) -> Result<(), Stop> {
-        let at = self.engine("shortenAt", json!({ "window": self.offer.context, "tokens": tokens }))?;
-        self.shorten_at = Some(at.as_u64().unwrap_or(u64::MAX));
+        let at = self.engine("shortenAt", json!({ "window": self.agent.offer.context, "tokens": tokens }))?;
+        self.agent.shorten_at = Some(at.as_u64().unwrap_or(u64::MAX));
         Ok(())
     }
 
@@ -435,17 +495,17 @@ impl Session {
         let mut note = String::new();
         // Without a reply there is nothing to note. After a refusal there is no room to ask.
         if !refused && self.last_reply_end() > 0 {
-            let mut messages = self.messages.clone();
-            messages.push(json!({ "role": "user", "content": self.note_request, "timestamp": now_ms() }));
-            let context = self.context;
+            let mut messages = self.agent.messages.clone();
+            messages.push(json!({ "role": "user", "content": self.agent.note_request, "timestamp": now_ms() }));
+            let context = self.agent.context;
             // The record is useful without the note.
             if let Ok(reply) = self.ask(messages, false).await? {
                 note = text_of(&reply);
             }
-            self.context = context;
+            self.agent.context = context;
         }
         // A refusal shows that the real limit is lower than this conversation.
-        let window = match self.offer.context {
+        let window = match self.agent.offer.context {
             known if refused => {
                 if known == 0 {
                     before
@@ -458,26 +518,24 @@ impl Session {
         let result = self.engine(
             "shorten",
             json!({
-                "messages": self.messages, "window": window, "note": note, "cwd": self.workspace.root, "startCommit": self.start_commit,
+                "messages": self.agent.messages, "window": window, "note": note, "cwd": self.agent.root, "startCommit": self.start_commit,
             }),
         )?;
         let shortened = !result.is_null();
         if shortened {
             let inserted = result["inserted"].as_array().cloned().unwrap_or_default();
-            shorten(&mut self.messages, inserted, result["kept"].as_u64().unwrap_or(0) as usize);
-            self.context = result["tokens"].as_u64().unwrap_or(0);
+            shorten(&mut self.agent.messages, inserted, result["kept"].as_u64().unwrap_or(0) as usize);
+            self.agent.context = result["tokens"].as_u64().unwrap_or(0);
         }
         let after = self.context_now();
-        self.log
-            .event(
-                "compaction",
-                json!({
-                    "reason": if refused { "refused" } else { "threshold" }, "shortened": shortened,
-                    "tokens_before": before, "tokens_after": after, "steps": result["steps"], "left_out": result["leftOut"],
-                    "note": note, "cost_usd": self.cost - cost, "inserted": result["inserted"], "kept": result["kept"],
-                }),
-            )
-            .map_err(broken)?;
+        self.record(
+            "compaction",
+            json!({
+                "reason": if refused { "refused" } else { "threshold" }, "shortened": shortened,
+                "tokens_before": before, "tokens_after": after, "steps": result["steps"], "left_out": result["leftOut"],
+                "note": note, "cost_usd": self.cost - cost, "inserted": result["inserted"], "kept": result["kept"],
+            }),
+        )?;
         self.plan_shortening(after)?;
         Ok(shortened)
     }
@@ -502,11 +560,11 @@ impl Session {
 
     fn status(&self) -> String {
         let minutes = (self.started.elapsed() - self.waited).as_secs() / 60;
-        let window = if self.offer.context > 0 { format!(" of {}", self.offer.context) } else { String::new() };
+        let window = if self.agent.offer.context > 0 { format!(" of {}", self.agent.offer.context) } else { String::new() };
         format!(
             "[harness] turn {} | context {}{window} tokens | ${:.2} of ${:.2} | {minutes} of {} min",
-            self.earlier_turns + self.turns,
-            self.context,
+            self.agent.earlier_turns + self.agent.turns,
+            self.agent.context,
             self.cost,
             self.limits.budget_usd,
             self.limits.time.as_secs() / 60
@@ -524,12 +582,12 @@ impl Session {
         }
         let name = call["name"].as_str().unwrap_or("").to_string();
         let mut input = call["arguments"].clone();
+        if !self.agent.tools.iter().any(|tool| tool["function"]["name"] == name.as_str()) {
+            return reject(&format!("There is no tool named {name}."));
+        }
         if name == "request_decision" {
             let Outcome { text, is_error } = self.decide(call, input).await?;
             return Ok((blocks(&text), is_error, None));
-        }
-        if name != "bash" && !tools::FILE_TOOLS.contains(&name.as_str()) {
-            return reject(&format!("There is no tool named {name}."));
         }
         if name == "bash" && input["command"].as_str().is_none_or(|command| command.trim().is_empty()) {
             return reject("Not run. Call bash with a non-empty \"command\" string.");
@@ -540,14 +598,14 @@ impl Session {
             return reject(reason);
         }
         input = checked["input"].clone();
-        self.log.event("tool_start", json!({ "call_id": call["id"], "tool": name })).map_err(broken)?;
+        self.record("tool_start", json!({ "call_id": call["id"], "tool": name }))?;
 
         let mut event = json!({ "toolCallId": call["id"], "toolName": name, "input": input });
         let mut exit_code = None;
         let (text, is_error) = if name == "bash" {
             let script = input["command"].as_str().unwrap_or("").to_string();
             let timeout = input["timeout_s"].as_f64().map_or(120, |seconds| seconds.clamp(1., 86400.) as u64);
-            let run = self.attend(tools::bash(self.identity, self.workspace.root.clone(), script, timeout)).await?;
+            let run = self.attend(tools::bash(self.identity, self.agent.root.clone(), script, timeout)).await?;
             self.background.extend(run.background);
             self.background.retain(Group::alive);
             exit_code = run.exit_code;
@@ -557,7 +615,7 @@ impl Session {
             event["details"] = json!({ "truncation": { "truncated": run.truncated } });
             (run.text, run.exit_code != Some(0))
         } else {
-            let run = tools::file_tool(self.identity, &self.workspace.root, &self.run_dir.join("scratch"), &name, &input);
+            let run = tools::file_tool(self.identity, &self.agent.root, &self.agent.scratch, &name, &input);
             (run.text, run.is_error)
         };
         event["content"] = blocks(&text);
@@ -572,9 +630,9 @@ impl Session {
 
     /// Give every call of an interrupted reply a result, as the API requires.
     fn close_calls(&mut self, why: &str) -> Result<(), Stop> {
-        let Some(last) = self.messages.iter().rposition(|message| message["role"] == "assistant") else { return Ok(()) };
-        for call in calls(&self.messages[last]) {
-            if self.messages[last + 1..].iter().any(|message| message["toolCallId"] == call["id"]) {
+        let Some(last) = self.agent.messages.iter().rposition(|message| message["role"] == "assistant") else { return Ok(()) };
+        for call in calls(&self.agent.messages[last]) {
+            if self.agent.messages[last + 1..].iter().any(|message| message["toolCallId"] == call["id"]) {
                 continue;
             }
             let asked = self.pending.take_if(|pending| call["id"] == pending.call_id.as_str()).is_some();
@@ -698,12 +756,12 @@ impl Session {
 
     // Finishing ------------------------------------------------------------------
 
-    /// End the run if the work passes Modulator's finish checks. Otherwise say why not.
-    fn try_finish(&mut self, reply: &Value) -> Result<(), Stop> {
+    /// End the run if the work passes Modulator's finish checks and a review. Otherwise say why not.
+    async fn try_finish(&mut self, reply: &Value) -> Result<(), Stop> {
         self.report = text_of(reply);
         self.drain_commands()?;
         // A new instruction arrived while the agent wrote its report.
-        if self.queue.iter().any(|queued| !queued.follow_up) {
+        if self.next_steer().is_some() {
             return Ok(());
         }
         if reply["stopReason"] == "length" {
@@ -727,34 +785,163 @@ impl Session {
             .chain(self.instructions.iter().map(|text| format!("Later instruction: {text}")))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let attempt =
-            self.engine("finish", json!({ "brief": self.report.chars().take(4000).collect::<String>(), "requirements": requirements }))?;
-        let reason = attempt["reason"].as_str().unwrap_or("A finish check failed.").to_string();
-        if attempt["stopped"] == true {
+        let mut attempt = self.engine("finish", json!({ "report": self.report, "requirements": requirements }))?;
+        if let Some(brief) = attempt["review"]["brief"].as_str() {
+            attempt = self.review(&format!("{requirements}\n\nThe builder's own report, not verified:\n\n{brief}")).await?;
+        }
+        self.review = attempt.clone();
+        if let Some(reason) = attempt["refused"].as_str() {
+            let hint = if attempt["checks"] == true { format!("\n{CHECK_HINT}") } else { String::new() };
+            return self.refuse(&format!("{reason}{hint}"));
+        }
+        // A new instruction arrived during the review.
+        if self.next_steer().is_some() {
+            self.agent.refused = 0;
+            return Ok(());
+        }
+        if let Some(reason) = attempt["blocked"].as_str() {
             return end("blocked", reason);
         }
-        if attempt["refused"] == true {
-            return self.refuse(&format!("{reason}\n{CHECK_HINT}"));
-        }
-        // Modulator refuses once per problem and then accepts. An unattended run must
-        // not report an ignored check as success.
-        let open: Vec<_> = attempt["openGates"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        if !open.is_empty() {
-            return end("blocked", format!("Finish checks still open: {}.", open.join(", ")));
-        }
         if !self.queue.is_empty() {
-            self.refused = 0;
+            self.agent.refused = 0;
             return self.deliver(0);
         }
         Err(Stop::End(End { outcome: "finished", reason: None }))
     }
 
     fn refuse(&mut self, text: &str) -> Result<(), Stop> {
-        self.refused += 1;
-        if self.refused >= MAX_REFUSED_FINISHES {
+        self.agent.refused += 1;
+        if self.agent.refused >= MAX_REFUSED_FINISHES {
             return end("blocked", text);
         }
         self.say(text)
+    }
+
+    // Review ---------------------------------------------------------------------
+
+    /// Let a reviewer check a copy of the work in a conversation of its own. Returns
+    /// what Modulator makes of the finish attempt with that verdict.
+    async fn review(&mut self, task: &str) -> Result<Value, Stop> {
+        if self.reviews >= MAX_REVIEWS {
+            return end("blocked", "The run has already started three reviews.");
+        }
+        self.reviews += 1;
+        let number = self.reviews;
+        let (cost, usage) = (self.cost, self.usage);
+        self.log.event("review_start", json!({ "number": number, "model": self.review_model.id })).map_err(broken)?;
+        // A private run folder (e.g. under root's home) need not be reachable by the shell user.
+        // Keep the parent owned by the harness so only it can replace the copy or the scratch folder.
+        let temporary = if self.identity.0.is_some() {
+            let dir = tempfile::tempdir_in("/tmp").map_err(|error| broken(error.to_string()))?;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).map_err(|error| broken(error.to_string()))?;
+            Some(dir)
+        } else {
+            None
+        };
+        let parent = temporary.as_ref().map_or(self.run_dir.as_path(), |dir| dir.path());
+        let copy = parent.join(format!("review-{number}"));
+        let scratch = if temporary.is_some() { parent.join("scratch") } else { parent.join(format!("scratch/review-{number}")) };
+        let verdict = match self.reviewer(number, &copy, scratch) {
+            Ok(reviewer) => self.with_reviewer(reviewer, task).await,
+            Err(problem) => Ok(json!({ "verdict": "failed", "error": problem })),
+        };
+        if let Err(problem) = self.workspace.remove_copy(&copy) {
+            self.log.event("warning", json!({ "message": problem })).map_err(broken)?;
+        }
+        // Modulator still waits for an answer. It never takes this one for a pass.
+        let mut result =
+            verdict.as_ref().map_or_else(|_| json!({ "verdict": "cancelled", "error": "The review was interrupted." }), Value::clone);
+        if matches!(result["verdict"].as_str(), Some("pass" | "needs-fix")) {
+            // Only the builder saves files. This is still the snapshot used to create the copy.
+            self.review_snapshot = self.snapshot.clone();
+        }
+        result["cost_usd"] = json!(self.cost - cost);
+        let mut event = result.clone();
+        event["number"] = json!(number);
+        self.log.event("review_end", event).map_err(broken)?;
+        let used = |index: usize| self.usage[index] - usage[index];
+        result["usage"] = json!({
+            "input": used(0), "output": used(1), "cacheRead": used(2), "cacheWrite": used(3), "cost": { "total": self.cost - cost },
+        });
+        let attempt = self.engine("reviewed", result)?;
+        verdict.map(|_| attempt)
+    }
+
+    fn reviewer(&mut self, number: u64, copy: &Path, scratch: PathBuf) -> Result<Agent, String> {
+        if let Some(problem) = self.save_files() {
+            return Err(format!("The files could not be saved. {problem}"));
+        }
+        let snapshot = self.snapshot.as_ref().expect("the snapshot that was just saved");
+        self.workspace.copy(snapshot, copy)?;
+        std::fs::create_dir_all(&scratch)
+            .and_then(|()| std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)))
+            .map_err(|error| format!("Cannot create {}: {error}", scratch.display()))?;
+        let mut tools = tools::declarations();
+        tools.retain(|tool| ["bash", "read"].iter().any(|name| tool["function"]["name"] == *name));
+        let engine = Engine::load(self.identity, copy)?;
+        let started = engine.call(
+            "start",
+            // Rules come from the builder's checkout, where the operator approved them.
+            &json!({
+                "role": "review", "reviewDepth": 1, "cwd": copy, "repoPath": self.workspace.root, "stacks": self.stacks, "scratchDir": scratch,
+                "model": format!("openrouter/{}", self.review_model.id), "sessionId": format!("{}-review-{number}", self.run_id),
+            }),
+        )?;
+        let text = |name: &str| started[name].as_str().unwrap_or("");
+        Ok(Agent {
+            review: Some(number),
+            engine,
+            model: self.review_model.clone(),
+            offer: self.review_offer.clone(),
+            root: copy.into(),
+            scratch,
+            system: review_prompt(&copy.to_string_lossy(), text("reviewPrompt"), text("startText")),
+            tools,
+            messages: vec![],
+            call_ids: HashSet::new(),
+            note_request: started["noteRequest"].clone(),
+            shorten_at: None,
+            context: 0,
+            earlier_turns: 0,
+            turns: 0,
+            refused: 0,
+            verdict: None,
+        })
+    }
+
+    async fn with_reviewer(&mut self, reviewer: Agent, task: &str) -> Result<Value, Stop> {
+        let builder = std::mem::replace(&mut self.agent, reviewer);
+        let background = std::mem::take(&mut self.background);
+        let mut result = self.say(task).map(|()| Value::Null);
+        while matches!(result, Ok(Value::Null)) {
+            // The loop of the builder contains this one, so its size must be hidden.
+            let turn: Pin<Box<dyn Future<Output = _> + '_>> = Box::pin(self.turn());
+            result = turn.await.map(|()| self.agent.verdict.take().unwrap_or(Value::Null));
+        }
+        // This ends what the reviewer left running.
+        self.background = background;
+        self.agent = builder;
+        result.map_err(|stop| match stop {
+            Stop::End(End { outcome, reason }) => {
+                Stop::End(End { outcome, reason: reason.map(|reason| format!("During the review: {reason}")) })
+            }
+            redirect => redirect,
+        })
+    }
+
+    /// Accept a reviewer's verdict, or say what is wrong with it.
+    fn try_verdict(&mut self, reply: &Value) -> Result<(), Stop> {
+        let verdict = self.engine("verdict", reply.clone())?;
+        let Some(problem) = verdict["refused"].as_str() else {
+            self.agent.verdict = Some(verdict);
+            return Ok(());
+        };
+        self.agent.refused += 1;
+        if self.agent.refused >= MAX_REFUSED_FINISHES {
+            self.agent.verdict = Some(json!({ "verdict": "failed", "error": format!("The reviewer gave no valid verdict. {problem}") }));
+            return Ok(());
+        }
+        self.say(problem)
     }
 
     // Checkpoints ----------------------------------------------------------------
@@ -790,7 +977,7 @@ impl Session {
     }
 
     async fn finish_run(mut self, end: End) -> Value {
-        let End { outcome, reason } = end;
+        let End { mut outcome, mut reason } = end;
         self.background.clear();
         if let Some(kind) = match outcome {
             "cancelled" => Some("cancelled"),
@@ -800,14 +987,25 @@ impl Session {
             let _ = self.engine("cancel", json!({ "kind": kind, "reason": reason }));
         }
         let unsaved = self.save_files();
+        // Modulator remembers all prior revisions, including those with findings. Only the
+        // last verdict can cover this finish, and a background job may have changed the files.
+        if outcome == "finished"
+            && self.review_snapshot.as_ref().is_some_and(|reviewed| {
+                unsaved.is_some() || self.snapshot.as_ref().is_none_or(|saved| saved.head != reviewed.head || saved.tree != reviewed.tree)
+            })
+        {
+            outcome = "blocked";
+            reason = Some("The final files could not be matched to the last review.".into());
+        }
         let [input, output, cache_read, cache_write] = self.usage;
         let mut result = json!({
             "outcome": outcome, "reason": reason, "report": self.report,
-            // Until the harness has an isolated review.
-            "reviewed": false,
-            "turns": self.turns, "cost_usd": self.cost,
+            "reviewed": outcome == "finished" && self.review["reviewed"] == true,
+            "reviews": self.reviews, "review_model": self.review_model.id,
+            "findings": self.review["findings"], "rejected_findings": self.review["rejectedFindings"],
+            "turns": self.agent.turns, "cost_usd": self.cost,
             "usage": { "input": input, "output": output, "cache_read": cache_read, "cache_write": cache_write },
-            "model": self.model.id, "run_id": self.run_id, "run_dir": self.run_dir, "start_commit": self.start_commit,
+            "model": self.agent.model.id, "run_id": self.run_id, "run_dir": self.run_dir, "start_commit": self.start_commit,
             "snapshot": self.snapshot.as_ref().map(|snapshot| &snapshot.commit),
             "resumable": unsaved.is_none(),
             "undelivered": self.queue.iter().map(|queued| json!({ "id": queued.id, "message": queued.text })).collect::<Vec<_>>(),

@@ -9491,7 +9491,8 @@ async function runIsolatedReview({
   signal = null,
   preferWorktree = true,
   clock = () => Date.now(),
-  reviewRunner = null
+  reviewRunner = null,
+  createWorkspace = createIsolatedWorkspace
 }) {
   if (!allowReviewCalls) {
     return {
@@ -9593,7 +9594,7 @@ async function runIsolatedReview({
   const elapsed = () => Math.max(0, Math.floor(clock() - startedAt));
   let workspace;
   try {
-    workspace = createIsolatedWorkspace({
+    workspace = createWorkspace({
       cwd,
       scratchDir,
       sessionId: reviewerSessionId,
@@ -10951,7 +10952,8 @@ ${reason}`;
             signal: reviewController.signal,
             preferWorktree,
             clock,
-            reviewRunner
+            reviewRunner,
+            createWorkspace: options.createReviewWorkspace
           });
         } finally {
           sessionState.activeReviewControllers.delete(reviewController);
@@ -12165,7 +12167,7 @@ function fixes(text, pyproject) {
       return false;
     options.set(match[1], match[2] === "true");
   }
-  return options.get("fix") === true || options.get("fix-only") === true && !options.has("fix");
+  return options.get("fix") === true || options.get("fix-only") === true;
 }
 function ruffProject(root, path) {
   if (skip.test(path) || !regular(root, path))
@@ -22599,7 +22601,8 @@ async function startModulator({
   onWarning,
   fileTools = false,
   saved = null,
-  selfReview = true
+  selfReview = true,
+  createReviewWorkspace
 }) {
   const registry2 = createDefaultRegistry();
   const discovered = discoverPacks({ repoPath, stacks: stacks2, registry: registry2, includeFailedTeamPacks: true });
@@ -22629,7 +22632,7 @@ async function startModulator({
   for (const warning of resolution.warnings ?? [])
     onWarning(warning);
   const budgets = resolution.effectiveBudgets.effective;
-  const adapter = createPiAdapter({ cwd, scratchDir, registry: registry2, mode, reviewRunner, budgets, allowReviewCalls: selfReview });
+  const adapter = createPiAdapter({ cwd, scratchDir, registry: registry2, mode, reviewRunner, budgets, allowReviewCalls: selfReview, createReviewWorkspace });
   const engine = createEngine({
     modelProfiles: loadModelProfiles("harness", repoPath, registry2, process.env, onWarning),
     ...enginePackOptions(discovered, resolution),
@@ -22877,6 +22880,29 @@ ${changed}` : "Git shows no change since the starting commit.")
     leftOut,
     tokens: estimateTokens2(result.slice(0, result.findLastIndex(({ role: from }) => from === "assistant") + 1))
   };
+}
+
+// @modulator/src/harness/review.mjs
+var REVIEW_AUDIT_GUIDE = [
+  "Inspect every changed and newly added file in full before deciding; keep checking remaining files and requirements after finding the first defect.",
+  "Check each requirement in the request against the actual code: report concrete deviations from exact literal values, names, error or refusal paths, and null/empty/missing semantics, even when an existing helper or the builder's own tests accept a substitute.",
+  "Trace changed values across callers and producers, verify assertion operands resolve to real values, and check how rules behave in combination when limits, ordering, retries, cancellation, or filtering interact.",
+  "Report only concrete defects or unmet explicit requirements as blocking, with exact file, line, and evidence; leave code that already follows the request as it is."
+].join(`
+`);
+var REVIEW_PROMPT = `Review the uncommitted change in this disposable copy: \`git status --short\` and \`git diff HEAD\`. Judge whether it does what was asked and what it breaks. Read the surrounding code and run what you need to confirm a finding. Do not fix anything.
+${REVIEW_AUDIT_GUIDE}
+Reply at the end with only this JSON:
+{"verdict": "pass" | "needs-fix", "summary": "...", "findings": [{"severity": "blocking" | "minor" | "advisory", "summary": "...", "file": "...", "line": 1, "evidence": "...", "harm": "...", "correction": "..."}]}
+Give the code or command output that shows the problem as "evidence", what goes wrong for a user or caller as "harm", and the smallest fix as "correction". Leave out what you do not know.
+Use "needs-fix" when there is at least one blocking finding.`;
+function splitReport(report) {
+  const rejections = [];
+  const brief = report.replace(/^[ \t*-]*Rejected (\d+)( evidence)?[ \t*-]*:(.*)$/gim, (_, finding, factual, text) => {
+    rejections.push({ finding: Number(finding), [factual ? "evidence" : "requirement"]: text.trim() });
+    return "";
+  });
+  return { brief: brief.trim().slice(0, 4000), rejections };
 }
 
 // @modulator/src/harness/saved-session.mjs
@@ -23226,18 +23252,36 @@ function checkRequest(request) {
 
 // entry.mjs
 var session = null;
+var role = null;
+var sessionId = null;
+var finishing = null;
+var askForReview = null;
+var answerReview = null;
+var lastReview = null;
 var deliveries = [];
 var warnings = [];
 var signal = () => new AbortController().signal;
 async function start({ saved, tools: tools2, ...options }) {
+  ({ role, sessionId } = options);
   session = await startModulator({
-    role: "build",
     mode: "active",
-    reviewDepth: 0,
     fileTools: true,
-    selfReview: false,
-    reviewRunner: () => {
-      throw new Error("This harness has no isolated review yet");
+    reviewRunner: ({ reviewBrief }) => new Promise((resolve12) => {
+      answerReview = resolve12;
+      askForReview({ review: { brief: reviewBrief ?? "" } });
+    }),
+    createReviewWorkspace: ({ cwd }) => {
+      const { git } = captureGitObservation(cwd);
+      if (!git)
+        throw new Error("Git cannot show the changes");
+      return {
+        kind: "git_worktree",
+        omittedLinks: [],
+        gitDirty: git.dirty,
+        headSha: git.head_sha ?? null,
+        diffSha256: git.diff_sha256 ?? null,
+        cleanup() {}
+      };
     },
     stateDir: process.env.MODULATOR_STATE_DIR,
     ...options,
@@ -23249,7 +23293,8 @@ async function start({ saved, tools: tools2, ...options }) {
     startText: session.startText,
     unrestoredChecks: session.unrestoredChecks,
     limits: session.parentLimits,
-    noteRequest: noteRequest("build")
+    noteRequest: noteRequest(role),
+    reviewPrompt: REVIEW_PROMPT
   };
 }
 async function turnStart() {
@@ -23268,20 +23313,63 @@ async function toolCall(event) {
 async function toolResult(event) {
   return { content: (await session.controller.onToolResult(event))?.content ?? event.content };
 }
-async function finish({ brief, requirements }) {
-  const attempt = await session.controller.onFinishAttempt({
+async function finish({ report, requirements }) {
+  const { brief, rejections } = splitReport(report);
+  const review = new Promise((resolve12) => {
+    askForReview = resolve12;
+  });
+  finishing = session.controller.onFinishAttempt({
     finish_kind: "stop",
     signal: signal(),
     review_brief: brief,
-    rejected_findings: [],
+    rejected_findings: rejections,
     requirements
-  });
-  return {
-    refused: Boolean(attempt.refused),
-    stopped: Boolean(attempt.stopped),
-    reason: attempt.reason ?? null,
-    openGates: attempt.refused ? [] : session.openGates()
-  };
+  }).then((attempt) => settle(attempt, requirements));
+  return Promise.race([review, finishing]);
+}
+async function reviewed(result) {
+  answerReview(result);
+  return finishing;
+}
+function settle(attempt, requirements) {
+  const { reviewResult: review } = attempt;
+  const decided = ["pass", "needs-fix"].includes(review?.verdict);
+  if (decided) {
+    lastReview = { verdict: review.verdict, findings: review.verdict === "pass" ? review.findings : listFindings(review), requirements };
+  }
+  if (!attempt.refused && attempt.rejectedFindings?.length && !attempt.changedSinceReview) {
+    lastReview = { ...lastReview, verdict: "rejected", rejected: attempt.rejectedFindings };
+  }
+  const result = { reviewed: false, findings: lastReview?.findings ?? [], rejectedFindings: lastReview?.rejected ?? [] };
+  if (attempt.refused) {
+    if (attempt.reviewBlocked || review && !decided) {
+      return { ...result, blocked: `The review did not complete: ${review?.error ?? attempt.reason}` };
+    }
+    if (attempt.stopped)
+      return { ...result, blocked: attempt.reason };
+    return { ...result, refused: attempt.reason, checks: Boolean(attempt.ruleIds?.length) };
+  }
+  const skipped = attempt.reviewSkipReason ? ` Review skipped: ${attempt.reviewSkipReason}.` : "";
+  const gates = session.openGates();
+  if (gates.length)
+    return { ...result, blocked: `Finish checks still open: ${gates.join(", ")}.${skipped}` };
+  if (lastReview?.verdict === "needs-fix") {
+    return { ...result, blocked: `The last review asked for fixes and no later review passed.${skipped}` };
+  }
+  const covered = decided || Boolean(attempt.alreadyReviewed);
+  if (session.reviewRequired && !covered) {
+    return { ...result, blocked: `The current changes did not get the required review.${skipped}` };
+  }
+  return { ...result, reviewed: covered && lastReview?.verdict === "pass" && lastReview.requirements === requirements };
+}
+async function verdict(message) {
+  const review = reviewFinishFields(message, sessionId);
+  if (!review)
+    return { refused: "Reply with only the JSON verdict described in your instructions." };
+  const attempt = await session.controller.onFinishAttempt({ finish_kind: "review_verdict", signal: signal(), ...review });
+  if (attempt.refused)
+    return { refused: attempt.reason };
+  return { verdict: review.verdict, summary: review.review_result.summary, findings: review.review_result.findings };
 }
 async function shortenAt({ window, tokens }) {
   const at = compactAt(window, tokens);
@@ -23294,7 +23382,7 @@ async function shorten({ messages, window, note, cwd, startCommit }) {
   const decisions = messages.flatMap((message) => message.role === "assistant" ? message.content.filter((block) => block.type === "toolCall" && block.name === "request_decision") : []);
   for (const call of decisions)
     call.name = "ask";
-  const result = compact(messages, { window, note, changed: changedFiles(cwd, startCommit) });
+  const result = compact(messages, { window, role, note, changed: changedFiles(cwd, startCommit) });
   for (const call of decisions)
     call.name = "request_decision";
   if (!result)
@@ -23325,6 +23413,7 @@ function drain() {
   return seen;
 }
 export {
+  verdict,
   turnStart,
   turnEnd,
   toolResult,
@@ -23333,6 +23422,7 @@ export {
   start,
   shortenAt,
   shorten,
+  reviewed,
   messageEnd,
   finish,
   drain,

@@ -15,12 +15,12 @@ stdout <- events  <─┘        │                └─> Modulator's rule eng
 | File | Responsibility |
 | --- | --- |
 | `src/main.rs` | Options, and what `run` and `resume` check before they start |
-| `src/session.rs` | The agent loop, limits, decisions and finishing |
+| `src/session.rs` | The agent loop, limits, decisions, reviews and finishing |
 | `src/saved.rs` | Rebuilds the state of a run from its events |
 | `src/log.rs`, `src/control.rs` | Events out, commands in |
 | `src/openrouter.rs` | Requests, provider pins, retries, Pi's settings |
 | `src/tools.rs`, `src/process.rs` | Tools, and every program that the harness starts |
-| `src/workspace.rs` | Saves and restores the files in the checkout |
+| `src/workspace.rs` | Saves, restores and copies the files in the checkout |
 | `src/engine.rs`, `engine/` | Modulator and the decision-request checker |
 
 ## The event log is the checkpoint
@@ -38,6 +38,16 @@ Modulator decides what stays, so its own harness and this one behave the same. T
 The full conversation is still in the log. On `resume`, Modulator rebuilds its state from all of it, and the model gets the shortened one.
 
 A provider may number tool calls from zero in each reply. The harness remembers every ID of the run, because an ID that is no longer visible can still be in the log.
+
+## Reviewing the work
+
+Modulator decides when a review is needed, what the reviewer is told, how many there can be and what a verdict means. The harness runs it. When the agent wants to finish, the engine answers either with a decision or with a request for a review. The harness then puts a second `Agent` in place of the first: its own conversation, engine, model and folder. The loop, tools, limits and shortening are the same code. When it has a verdict, the builder's `Agent` comes back.
+
+The copy is a new repository made from the saved files. It borrows the Git objects of the checkout, so it is quick and has the full history, but no remote. A `git worktree` would share branches and settings with the checkout, and a reviewer could change them.
+
+Modulator compares the agent's checkout before and after a review. The harness also checks the final saved HEAD and tree against the last review copy. A run cannot finish with different files.
+
+A review is not resumed. If the process stops during one, the agent reports again. The harness counts every review start across resumes and blocks a fourth attempt.
 
 ## Waiting for a decision
 
@@ -58,6 +68,7 @@ A mistake in a shim could make a rule stay silent. One test therefore replays th
 | Risk | Protection |
 | --- | --- |
 | The agent reports unchecked work as done | Modulator's finish checks. A check that stays open ends the run as `blocked`. |
+| The agent reports wrong work as done | A fresh session reviews a copy. Open findings end the run as `blocked`. |
 | The agent reads the API key | It is not in the environment of commands. With `--shell-user`, the agent runs as a user who cannot read it anywhere. |
 | The agent answers its own request | Commands arrive only on the harness's stdin. There is no socket or port. |
 | The agent leaves programs running | Each command has its own process group, which is killed on timeout, on `abort` and at the end. A program that starts its own session can escape, so the container must end too. |
@@ -69,4 +80,4 @@ The harness does not restrict the network or the file system. That is the contai
 
 ## File systems
 
-The harness needs nothing from the file system except what Git needs. Isolated reviews and parallel agents will need several copies of a checkout. The first version will use Git for that. OverlayFS can make copies faster, but it needs privileges that many containers do not have, so it will be an option and not a requirement.
+The harness needs nothing from the file system except what Git needs. A review uses a copy that Git makes, and parallel agents will need several. OverlayFS can make copies faster, but it needs privileges that many containers do not have, so it will be an option and not a requirement.

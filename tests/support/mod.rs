@@ -168,11 +168,13 @@ fn respond(stream: &mut TcpStream, status: &str, headers: &str, body: &str) -> s
 /// A folder with a small Git project and a place for run folders.
 pub struct Project {
     pub root: PathBuf,
+    /// Whether finished work is reviewed. Without it, a script needs no replies for a reviewer.
+    pub review: bool,
 }
 
 impl Project {
     pub fn new(root: &Path) -> Self {
-        let project = Self { root: root.canonicalize().unwrap() };
+        let project = Self { root: root.canonicalize().unwrap(), review: false };
         std::fs::create_dir(project.checkout()).unwrap();
         std::fs::create_dir(project.root.join("home")).unwrap();
         std::fs::write(project.checkout().join("greeting.txt"), "hello\n").unwrap();
@@ -226,6 +228,9 @@ impl Project {
     pub fn command(&self, provider: &Provider, cwd: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(binary());
         command.env("PATH", format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap()));
+        if !self.review {
+            command.env("MODULATOR_DISABLE_RULES", "fresh-self-review");
+        }
         command
             .current_dir(cwd)
             .args(args)
@@ -332,6 +337,16 @@ impl Run {
         let result = self.event("run_end")["result"].clone();
         (self.child.wait().unwrap().code().unwrap(), result)
     }
+}
+
+/// A reviewer's last reply. Each problem is a blocking finding.
+pub fn verdict(problems: &[&str]) -> Reply {
+    let findings: Vec<_> = problems
+        .iter()
+        .map(|summary| json!({ "severity": "blocking", "summary": summary, "file": "greeting.txt", "line": 1, "evidence": "see the file" }))
+        .collect();
+    let verdict = if problems.is_empty() { "pass" } else { "needs-fix" };
+    Reply::Text(Box::leak(json!({ "verdict": verdict, "summary": "Checked.", "findings": findings }).to_string().into_boxed_str()))
 }
 
 pub fn decision() -> Value {

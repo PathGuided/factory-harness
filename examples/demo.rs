@@ -10,7 +10,8 @@ use support::*;
 fn main() {
     let root = std::env::temp_dir().join(format!("factory-harness-demo-{}", std::process::id()));
     std::fs::create_dir(&root).expect("a new folder");
-    let project = Project::new(&root);
+    let mut project = Project::new(&root);
+    project.review = true;
     project.use_go();
 
     let provider = Provider::new(vec![
@@ -20,6 +21,8 @@ fn main() {
         call("request_decision", decision()),
         bash("go test ./..."),
         Reply::Text("The greeting says goodbye and the tests pass. The 40 stored greetings are kept, as you decided."),
+        bash("go test ./... && git diff --stat"),
+        verdict(&[]),
     ]);
 
     println!("Part 1. The agent works, then needs a decision that nobody answers.\n");
@@ -42,6 +45,9 @@ fn follow(run: &mut Run) -> Value {
         let event = run.until(|event| event["type"] != "delta");
         let line = match event["type"].as_str().unwrap() {
             "message" => message(&event["message"]),
+            "review_start" => Some("harness   A fresh session reviews a copy of the work.".into()),
+            "review" => message(&event["event"]["message"]).map(|line| line.replace("agent ", "review")),
+            "review_end" => Some(format!("harness   Verdict: {}", event["verdict"].as_str().unwrap())),
             "decision_wait" => Some("harness   Saved everything. Waiting for an answer.".into()),
             "run_end" => {
                 let result = event["result"].clone();
@@ -58,6 +64,9 @@ fn follow(run: &mut Run) -> Value {
 }
 
 fn message(message: &Value) -> Option<String> {
+    if message.is_null() {
+        return None;
+    }
     let first = |text: &str| text.lines().next().unwrap_or("").chars().take(150).collect::<String>();
     match message["role"].as_str().unwrap() {
         "user" => {

@@ -26,6 +26,7 @@ pub struct Saved {
     pub run_id: String,
     pub task: String,
     pub model: Model,
+    pub review_model: Model,
     pub stacks: Vec<String>,
     pub start_commit: String,
     /// Every message of the run. Modulator rebuilds its state from them.
@@ -37,6 +38,7 @@ pub struct Saved {
     pub queue: Vec<Queued>,
     pub pending: Option<Pending>,
     pub decisions: usize,
+    pub reviews: u64,
     pub snapshot: Option<(Snapshot, String, String)>,
     pub started_calls: Vec<String>,
     pub turns: u64,
@@ -54,23 +56,26 @@ impl Saved {
         if start["format"] != FORMAT {
             return Err(format!("The run was saved in format {}. This harness reads format {FORMAT}.", start["format"]));
         }
-        let model = &start["model"];
+        let model = |value: &Value| Model {
+            id: text(&value["id"]),
+            pins: texts(&value["providers"]),
+            reasoning: value["reasoning"].as_str().map(String::from),
+        };
         let mut saved = Self {
             run_id: text(&start["run_id"]),
             task: text(&start["task"]),
             stacks: texts(&start["stacks"]),
             start_commit: text(&start["start_commit"]),
-            model: Model {
-                id: text(&model["id"]),
-                pins: texts(&model["providers"]),
-                reasoning: model["reasoning"].as_str().map(String::from),
-            },
+            model: model(&start["model"]),
+            // Runs from before there were reviews name no reviewer.
+            review_model: model(if start["review_model"].is_object() { &start["review_model"] } else { &start["model"] }),
             messages: vec![],
             conversation: vec![],
             instructions: vec![],
             queue: vec![],
             pending: None,
             decisions: 0,
+            reviews: 0,
             snapshot: None,
             started_calls: vec![],
             turns: 0,
@@ -94,6 +99,8 @@ impl Saved {
                         shorten(&mut saved.conversation, inserted.clone(), event["kept"].as_u64().unwrap_or(0) as usize);
                     }
                 }
+                "review_start" => saved.reviews += 1,
+                "review_end" => saved.cost += event["cost_usd"].as_f64().unwrap_or(0.),
                 "tool_start" => saved.started_calls.push(text(&event["call_id"])),
                 "snapshot" => {
                     let snapshot = Snapshot { head: text(&event["head"]), tree: text(&event["tree"]), commit: text(&event["commit"]) };

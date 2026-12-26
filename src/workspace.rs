@@ -1,5 +1,6 @@
 //! The Git checkout: what changed, and copies of it that survive the container.
 use crate::process::{self, Identity};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -125,6 +126,45 @@ impl Workspace {
         // Last, because `is_original` trusts the files of a checkout that has it.
         self.git(&["update-ref", &reference, &snapshot.commit])?;
         Ok(())
+    }
+
+    /// A repository of its own at `path`, with the changes of `snapshot` uncommitted. It
+    /// borrows the objects of the checkout, so nothing is fetched and the history is there.
+    pub fn copy(&self, snapshot: &Snapshot, path: &Path) -> Result<(), String> {
+        const COPY: &str = r#"set -e
+            objects=$(git rev-parse --path-format=absolute --git-path objects)
+            shallow=$(git rev-parse --path-format=absolute --git-path shallow)
+            git init -q --template= --object-format="$(git rev-parse --show-object-format)" "$1"
+            cd "$1"
+            printf '%s\n' "$objects" > .git/objects/info/alternates
+            if [ -s "$shallow" ]; then cp "$shallow" .git/shallow; fi
+            git update-ref --no-deref HEAD "$2"
+            git read-tree --reset -u "$3"
+            git reset -q --mixed "$2"
+            git add --intent-to-add --all --force"#;
+        let failed = |problem: String| format!("Cannot copy the work for the review: {problem}");
+        std::fs::DirBuilder::new().mode(0o700).create(path).map_err(|error| failed(error.to_string()))?;
+        if let Some((uid, gid)) = self.identity.0 {
+            std::os::unix::fs::chown(path, Some(uid), Some(gid)).map_err(|error| failed(error.to_string()))?;
+        }
+        let mut command = self.identity.command("sh");
+        command.current_dir(&self.root).args(["-c", COPY, "sh"]).arg(path).args([&snapshot.head, &snapshot.commit]);
+        match process::run(command, None, GIT_TIMEOUT) {
+            Ok(run) if run.code == 0 => Ok(()),
+            Ok(run) => Err(failed(run.stderr.trim().into())),
+            Err(error) => Err(failed(error.to_string())),
+        }
+    }
+
+    pub fn remove_copy(&self, path: &Path) -> Result<(), String> {
+        if !path.exists() || std::fs::remove_dir_all(path).is_ok() {
+            return Ok(());
+        }
+        // Some package managers write folders that even their owner cannot change.
+        let mut unlock = self.identity.command("chmod");
+        unlock.args(["-R", "u+rwX"]).arg(path);
+        let _ = process::run(unlock, None, GIT_TIMEOUT);
+        std::fs::remove_dir_all(path).map_err(|error| format!("Cannot delete {}: {error}", path.display()))
     }
 
     /// Commits on the remote's default branch that the run does not have.

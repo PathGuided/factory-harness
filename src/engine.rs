@@ -413,7 +413,7 @@ mod tests {
         let trace = match std::env::var("ENGINE_TRACE") {
             Ok(path) => fs::read_to_string(path).unwrap().replace("$ROOT", &root.to_string_lossy()),
             Err(_) => {
-                let start = json!({ "cwd": checkout, "repoPath": checkout, "stacks": ["go", "typescript-node"], "scratchDir": root.join("scratch"),
+                let start = json!({ "role": "build", "reviewDepth": 0, "cwd": checkout, "repoPath": checkout, "stacks": ["go", "typescript-node"], "scratchDir": root.join("scratch"),
                     "model": "openrouter/example/model", "sessionId": "s", "tools": ["bash", "read", "edit", "write"], "saved": null });
                 let mut trace = vec![json!(["start", start]), json!(["checkDecision", { "version": 1, "headline": "\u{1f600}" }])];
                 let edit = |i: usize| json!({ "path": "a.go", "edits": [{ "oldText": "x", "newText": i.to_string() }] });
@@ -450,11 +450,19 @@ mod tests {
                     step(&mut trace, i, "edit", edit(0), "", "Could not find the exact text in a.go.", 1);
                 }
                 step(&mut trace, 30, "bash", json!({ "command": "sed -i s/a/b/ a.go" }), "", "", 0);
-                let finish = json!(["finish", { "brief": "Done.", "requirements": "Change a.go" }]);
-                trace.extend([finish.clone(), finish.clone()]);
+                let finish = |report: &str| json!(["finish", { "report": report, "requirements": "Change a.go" }]);
+                trace.push(finish("Done."));
                 step(&mut trace, 31, "bash", json!({ "command": "go test ./..." }), "", "ok", 0);
-                step(&mut trace, 32, "bash", json!({ "command": "git diff" }), "", "diff --git a/a.go b/a.go", 0);
-                trace.extend([finish.clone(), finish, json!(["cancel", { "kind": "cancelled", "reason": "Stop" }])]);
+                step(&mut trace, 32, "bash", json!({ "command": "npm test" }), "", passing, 0);
+                step(&mut trace, 33, "bash", json!({ "command": "npx tsc --noEmit" }), "", "", 0);
+                let findings = json!([{ "severity": "blocking", "summary": "Wrong \u{1f600}", "path": "a.go", "line": 1 }]);
+                trace.extend([
+                    finish("Done."),
+                    json!(["reviewed", { "verdict": "needs-fix", "summary": "One problem", "findings": findings }]),
+                    finish("Done."),
+                    finish("Rejected 1: Change a.go"),
+                    json!(["cancel", { "kind": "cancelled", "reason": "Stop" }]),
+                ]);
                 json!(trace).to_string()
             }
         };
