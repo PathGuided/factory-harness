@@ -39,6 +39,7 @@ pub struct Saved {
     pub pending: Option<Pending>,
     pub decisions: usize,
     pub reviews: u64,
+    pub subagents: u64,
     pub snapshot: Option<(Snapshot, String, String)>,
     pub started_calls: Vec<String>,
     pub turns: u64,
@@ -76,6 +77,7 @@ impl Saved {
             pending: None,
             decisions: 0,
             reviews: 0,
+            subagents: 0,
             snapshot: None,
             started_calls: vec![],
             turns: 0,
@@ -100,7 +102,8 @@ impl Saved {
                     }
                 }
                 "review_start" => saved.reviews += 1,
-                "review_end" => saved.cost += event["cost_usd"].as_f64().unwrap_or(0.),
+                "subagent_start" => saved.subagents += 1,
+                "review_end" | "subagent_end" => saved.cost += event["cost_usd"].as_f64().unwrap_or(0.),
                 "tool_start" => saved.started_calls.push(text(&event["call_id"])),
                 "snapshot" => {
                     let snapshot = Snapshot { head: text(&event["head"]), tree: text(&event["tree"]), commit: text(&event["commit"]) };

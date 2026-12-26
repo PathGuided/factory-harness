@@ -32,6 +32,10 @@ pub struct Limits {
     pub time: Duration,
     pub turns: u64,
     pub decision_wait: Duration,
+    /// How many parts of the work the agent may give away at once.
+    pub subagents: usize,
+    /// The checkout of the run that started this one for a part of its work.
+    pub part_of: Option<PathBuf>,
 }
 
 /// Why the current work stopped.
@@ -51,7 +55,7 @@ fn end<T>(outcome: &'static str, reason: impl Into<String>) -> Result<T, Stop> {
 }
 
 /// A broken engine or log ends the run. It can be resumed.
-fn broken(reason: String) -> Stop {
+pub fn broken(reason: String) -> Stop {
     Stop::End(End { outcome: "error", reason: Some(reason) })
 }
 
@@ -124,6 +128,9 @@ pub struct Session {
     pub unrestored_checks: Value,
     pub resume_note: Option<String>,
     pub reviews: u64,
+    pub subagents: u64,
+    /// Whether another run started this one for a part of its work.
+    pub is_part: bool,
     /// The files in the last review copy, including when a finding was rejected.
     pub review_snapshot: Option<Snapshot>,
     /// What the last finish attempt says about reviews: `reviewed`, `findings` and `rejectedFindings`.
@@ -138,12 +145,27 @@ pub struct Session {
     pub report: String,
 }
 
-pub fn system_prompt(cwd: &str, start_text: &str) -> String {
+pub fn system_prompt(cwd: &str, start_text: &str, subagents: bool, is_part: bool) -> String {
+    let (who, tools, end, report) = if is_part {
+        (
+            "You are one of several agents that work on parts of a task. Nobody will answer questions, so decide and continue.",
+            "bash, read, edit and write",
+            "ends your part",
+            "Do the part you are given. If it needs an authority that you lack, such as deploying or deleting data that someone may need, leave that out and say so. Files that Git ignores, such as installed dependencies, are not in this copy. Change nothing outside it. Leave your changes uncommitted in the working tree; they are merged with the other parts. When your part is done and checked, reply with a short report for the main agent: what you found or changed, which checks you ran and their results, and anything incomplete.",
+        )
+    } else {
+        (
+            "Nobody approves your steps, so decide and continue. Messages that start with [operator] come from the person in charge: they change or add to the task.",
+            if subagents { "bash, read, edit, write, delegate and request_decision" } else { "bash, read, edit, write and request_decision" },
+            "ends the task",
+            "Implement the spec you are given. Leave your changes uncommitted in the working tree; they are compared with the starting commit. When the work is done and checked, reply with a short report: what changed, which checks you ran and their results, any decision you made that the spec left open, and anything incomplete.",
+        )
+    };
     [
-        &format!("You are working alone in {cwd}. Nobody approves your steps, so decide and continue. Messages that start with [operator] come from the person in charge: they change or add to the task."),
-        &format!("Your tools are bash, read, edit, write and request_decision. Use read, edit and write for files in that directory and bash for anything else. Each command starts in a fresh shell in that directory. Set timeout_s for slow commands, and redirect the output of anything you leave running in the background. Exit codes are reported for you. {CHECK_HINT}"),
-        "A reply without a tool call ends the task.",
-        "Implement the spec you are given. Leave your changes uncommitted in the working tree; they are compared with the starting commit. When the work is done and checked, reply with a short report: what changed, which checks you ran and their results, any decision you made that the spec left open, and anything incomplete.",
+        &format!("You are working alone in {cwd}. {who}"),
+        &format!("Your tools are {tools}. Use read, edit and write for files in that directory and bash for anything else. Each command starts in a fresh shell in that directory. Set timeout_s for slow commands, and redirect the output of anything you leave running in the background. Exit codes are reported for you. {CHECK_HINT}"),
+        &format!("A reply without a tool call {end}."),
+        report,
         start_text,
     ].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
@@ -231,7 +253,7 @@ impl Session {
 
     /// Wait for `work` while accepting commands. An interruption drops `work`,
     /// which closes its connection or kills its processes.
-    async fn attend<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Stop> {
+    pub async fn attend<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Stop> {
         tokio::pin!(work);
         loop {
             let left = self.time_left();
@@ -240,6 +262,7 @@ impl Session {
                 signal = self.signals.next() => return end("cancelled", format!("The run received {signal}.")),
                 command = self.commands.recv(), if self.listening => match command {
                     Some(command) => self.handle(command, None).map(|_| ())?,
+                    None if self.is_part => return end("cancelled", "The run that started this part ended."),
                     None => self.listening = false,
                 },
                 result = &mut work => return Ok(result),
@@ -384,7 +407,7 @@ impl Session {
 
     // Limits ---------------------------------------------------------------------
 
-    fn time_left(&self) -> Duration {
+    pub fn time_left(&self) -> Duration {
         (self.limits.time + self.waited).saturating_sub(self.started.elapsed())
     }
 
@@ -592,6 +615,11 @@ impl Session {
             let Outcome { text, is_error } = self.decide(call, input).await?;
             return Ok((blocks(&text), is_error, None));
         }
+        if name == "delegate" {
+            self.record("tool_start", json!({ "call_id": call["id"], "tool": name }))?;
+            let Outcome { text, is_error } = self.delegate(&input).await?;
+            return Ok((blocks(&text), is_error, None));
+        }
         if name == "bash" && input["command"].as_str().is_none_or(|command| command.trim().is_empty()) {
             return reject("Not run. Call bash with a non-empty \"command\" string.");
         }
@@ -759,6 +787,12 @@ impl Session {
 
     // Finishing ------------------------------------------------------------------
 
+    /// The task and everything the operator added to it.
+    pub fn requirements(&self) -> String {
+        let later = self.instructions.iter().map(|text| format!("Later instruction: {text}"));
+        std::iter::once(self.task.clone()).chain(later).collect::<Vec<_>>().join("\n\n")
+    }
+
     /// End the run if the work passes Modulator's finish checks and a review. Otherwise say why not.
     async fn try_finish(&mut self, reply: &Value) -> Result<(), Stop> {
         self.report = text_of(reply);
@@ -780,14 +814,12 @@ impl Session {
             );
             return self.refuse(&text);
         }
-        if self.workspace.clean().map_err(broken)? {
+        // Part of the work can be to find something out.
+        if !self.is_part && self.workspace.clean().map_err(broken)? {
             return end("blocked", "The model finished without changing anything.");
         }
 
-        let requirements = std::iter::once(self.task.clone())
-            .chain(self.instructions.iter().map(|text| format!("Later instruction: {text}")))
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let requirements = self.requirements();
         let mut attempt = self.engine("finish", json!({ "report": self.report, "requirements": requirements }))?;
         if let Some(brief) = attempt["review"]["brief"].as_str() {
             attempt = self.review(&format!("{requirements}\n\nThe builder's own report, not verified:\n\n{brief}")).await?;
@@ -832,15 +864,7 @@ impl Session {
         let number = self.reviews;
         let (cost, usage) = (self.cost, self.usage);
         self.log.event("review_start", json!({ "number": number, "model": self.review_model.id })).map_err(broken)?;
-        // A private run folder (e.g. under root's home) need not be reachable by the shell user.
-        // Keep the parent owned by the harness so only it can replace the copy or the scratch folder.
-        let temporary = if self.identity.0.is_some() {
-            let dir = tempfile::tempdir_in("/tmp").map_err(|error| broken(error.to_string()))?;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).map_err(|error| broken(error.to_string()))?;
-            Some(dir)
-        } else {
-            None
-        };
+        let temporary = self.place_for_copies()?;
         let parent = temporary.as_ref().map_or(self.run_dir.as_path(), |dir| dir.path());
         let copy = parent.join(format!("review-{number}"));
         let scratch = if temporary.is_some() { parent.join("scratch") } else { parent.join(format!("scratch/review-{number}")) };
@@ -879,7 +903,7 @@ impl Session {
         std::fs::create_dir_all(&scratch)
             .and_then(|()| std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)))
             .map_err(|error| format!("Cannot create {}: {error}", scratch.display()))?;
-        let mut tools = tools::declarations();
+        let mut tools = tools::declarations(0);
         tools.retain(|tool| ["bash", "read"].iter().any(|name| tool["function"]["name"] == *name));
         let engine = Engine::load(self.identity, copy)?;
         let started = engine.call(
@@ -950,7 +974,7 @@ impl Session {
     // Checkpoints ----------------------------------------------------------------
 
     /// Copy the changed files to the run folder. Returns why it could not.
-    fn save_files(&mut self) -> Option<String> {
+    pub fn save_files(&mut self) -> Option<String> {
         let mut save = || -> Result<(), String> {
             let snapshot = self.workspace.snapshot(self.snapshot.as_ref())?;
             if self.snapshot.as_ref() != Some(&snapshot) {
@@ -1004,7 +1028,7 @@ impl Session {
         let mut result = json!({
             "outcome": outcome, "reason": reason, "report": self.report,
             "reviewed": outcome == "finished" && self.review["reviewed"] == true,
-            "reviews": self.reviews, "review_model": self.review_model.id,
+            "subagents": self.subagents, "reviews": self.reviews, "review_model": self.review_model.id,
             "findings": self.review["findings"], "rejected_findings": self.review["rejectedFindings"],
             "turns": self.agent.turns, "cost_usd": self.cost,
             "usage": { "input": input, "output": output, "cache_read": cache_read, "cache_write": cache_write },

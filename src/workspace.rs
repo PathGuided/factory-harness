@@ -1,5 +1,6 @@
 //! The Git checkout: what changed, and copies of it that survive the container.
 use crate::process::{self, Identity};
+use serde_json::Value;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -72,7 +73,7 @@ impl Workspace {
     }
 
     /// Save all files that Git does not ignore. The checkout and its index stay as they are.
-    pub fn snapshot(&self, last: Option<&Snapshot>) -> Result<Snapshot, String> {
+    fn working_tree(&self) -> Result<String, String> {
         // A separate index, kept between snapshots so Git reads only changed files again.
         let index = self.git_dir.join(format!("factory-{}.index", self.run_id));
         if !index.exists() {
@@ -87,7 +88,11 @@ impl Workspace {
             self.output(command).map(|out| String::from_utf8_lossy(&out).trim().to_string())
         };
         with_index(&["add", "--all", "--", "."])?;
-        let tree = with_index(&["write-tree"])?;
+        with_index(&["write-tree"])
+    }
+
+    pub fn snapshot(&self, last: Option<&Snapshot>) -> Result<Snapshot, String> {
+        let tree = self.working_tree()?;
         let head = self.head()?;
         if let Some(last) = last.filter(|last| last.tree == tree && last.head == head) {
             return Ok(last.clone());
@@ -142,7 +147,7 @@ impl Workspace {
             git read-tree --reset -u "$3"
             git reset -q --mixed "$2"
             git add --intent-to-add --all --force"#;
-        let failed = |problem: String| format!("Cannot copy the work for the review: {problem}");
+        let failed = |problem: String| format!("Cannot copy the work: {problem}");
         std::fs::DirBuilder::new().mode(0o700).create(path).map_err(|error| failed(error.to_string()))?;
         if let Some((uid, gid)) = self.identity.0 {
             std::os::unix::fs::chown(path, Some(uid), Some(gid)).map_err(|error| failed(error.to_string()))?;
@@ -165,6 +170,70 @@ impl Workspace {
         unlock.args(["-R", "u+rwX"]).arg(path);
         let _ = process::run(unlock, None, GIT_TIMEOUT);
         std::fs::remove_dir_all(path).map_err(|error| format!("Cannot delete {}: {error}", path.display()))
+    }
+
+    /// Whether Git can merge without a checkout, which merging subagents needs.
+    pub fn can_merge(&self) -> bool {
+        self.git(&["merge-tree", "--write-tree", "HEAD", "HEAD"]).is_ok()
+    }
+
+    /// Fetch what a subagent saved in its copy, and keep it. `None` if it changed nothing.
+    pub fn collect(&self, copy: &Path, result: &Value, number: u64) -> Result<Option<String>, String> {
+        let (Some(run), Some(commit)) = (result["run_id"].as_str(), result["snapshot"].as_str()) else { return Ok(None) };
+        let kept = format!("{}-subagent-{number}", self.reference());
+        self.git(&["fetch", "-q", "--no-tags", &copy.to_string_lossy(), &format!("refs/factory/{run}:{kept}")])?;
+        Ok((!self.changed(&format!("{commit}^"), commit).is_empty()).then(|| commit.into()))
+    }
+
+    pub fn changed(&self, from: &str, to: &str) -> Vec<String> {
+        let names = self.git(&["-c", "core.quotePath=false", "diff-tree", "-r", "--name-only", from, to]).unwrap_or_default();
+        names.lines().map(String::from).collect()
+    }
+
+    /// Add `commit`, which was made on `base`, to `merged`. The inner error names the files in conflict.
+    pub fn merge(&self, base: &Snapshot, merged: &Snapshot, commit: &str) -> Result<Result<Snapshot, Vec<String>>, String> {
+        let command = self.command(&["merge-tree", "--write-tree", "--name-only", "--no-messages", &merged.commit, commit]);
+        let run = process::run(command, None, GIT_TIMEOUT).map_err(|error| error.to_string())?;
+        let out = String::from_utf8_lossy(&run.stdout).into_owned();
+        let mut lines = out.lines().map(String::from);
+        let tree = lines.next().unwrap_or_default();
+        match run.code {
+            0 => {
+                // On `base`, so the next merge compares with the same files.
+                let commit = self.git(&["commit-tree", &tree, "-p", &base.commit, "-m", "factory-harness merge"])?;
+                Ok(Ok(Snapshot { head: base.head.clone(), tree, commit }))
+            }
+            1 => Ok(Err(lines.filter(|line| !line.is_empty()).collect())),
+            _ => Err(run.stderr.trim().into()),
+        }
+    }
+
+    /// Bring the files from `base` to `merged`. Changes nothing if a file no longer fits.
+    pub fn apply(&self, base: &Snapshot, merged: &Snapshot) -> Result<(), String> {
+        let patch = self.output(self.command(&[
+            "diff-tree",
+            "-r",
+            "-p",
+            "--binary",
+            "--full-index",
+            "--no-renames",
+            &base.commit,
+            &merged.commit,
+        ]))?;
+        if patch.is_empty() {
+            return Ok(());
+        }
+        // A patch can still apply after a concurrent edit outside its context lines.
+        if self.working_tree()? != base.tree || self.head()? != base.head {
+            return Err("the files or HEAD no longer match the starting snapshot".into());
+        }
+        let run =
+            process::run(self.command(&["apply", "--whitespace=nowarn"]), Some(&patch), GIT_TIMEOUT).map_err(|error| error.to_string())?;
+        if run.code == 0 {
+            Ok(())
+        } else {
+            Err(run.stderr.trim().into())
+        }
     }
 
     /// Commits on the remote's default branch that the run does not have.

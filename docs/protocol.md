@@ -23,6 +23,8 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 | `review_start` | `number`, `model` | A reviewer starts on a copy of the work. |
 | `review` | `number`, `event` | Something happened in the review. `event` is a `message`, `tool_start`, `rules`, `retry`, `compaction` or `warning` event of the reviewer, without `seq` and `time`. |
 | `review_end` | `number`, `verdict`, `summary`, `findings`, `error`, `cost_usd` | `verdict` is `pass`, `needs-fix`, `failed` or `cancelled`. `error` says why a review failed or was interrupted. |
+| `subagent_start` | `number`, `title`, `run_dir`, `budget_usd` | A subagent starts a part of the work. Its events are in `events.jsonl` in its own `run_dir`. |
+| `subagent_end` | `number`, `outcome`, `reason`, `turns`, `cost_usd`, `changes` | A subagent ended. `changes` says in words what happened to its changes. |
 | `decision_request` | `request_id`, `call_id`, `request` | The agent needs a decision. |
 | `decision_wait` | `request_id`, `until` | Everything is saved. An answer on stdin is accepted until `until`. |
 | `decision_answer` | `request_id`, `answer` | An answer was accepted. |
@@ -77,9 +79,10 @@ The request itself follows [Decision Requests](https://github.com/PathGuided/dec
 | `outcome`, `reason` | How the process ended. See the [exit codes](../README.md#exit-codes). |
 | `report` | The agent's last report. It is the agent's own claim. |
 | `reviewed` | `true` when the run finished and a reviewer passed exactly these changes against the full task. |
+| `subagents` | How many subagents the run started. |
 | `reviews`, `review_model` | How many reviews the run started, and with which model. |
 | `findings`, `rejected_findings` | The findings of the last review in this process, and the ones that the agent rejected. A finding has `severity`, `summary`, `path`, `line` and `evidence`. A rejection has the `number` of the finding and the `requirement` that its fix would break. |
-| `turns`, `cost_usd`, `usage` | For this process only. The cost and usage include reviews, and `turns` does not. The cost is what OpenRouter reported. An interrupted request can cost more than is shown. |
+| `turns`, `cost_usd`, `usage` | For this process only. The cost and usage include reviews and subagents, and `turns` does not. The cost is what OpenRouter reported. An interrupted request can cost more than is shown. |
 | `run_id`, `run_dir`, `model`, `start_commit` | Identify the run. |
 | `snapshot` | The commit that holds the saved files, on top of the checkout's `HEAD`. |
 | `resumable` | `false` when the files could not be saved. The checkout is then the only copy. |
@@ -96,7 +99,10 @@ If the process was killed, there is no `run_end`. The run can still be resumed.
 | `events.jsonl` | The complete record. Resume reads nothing else except the bundle it names. |
 | `files-<commit>.bundle` | A Git bundle with the changed files. Only the newest is kept. |
 | `review-<number>/` | The reviewer's copy of the checkout while a review runs. With `--shell-user`, the copy and its scratch files live under a temporary directory in `/tmp` so the run folder can stay private. |
+| `subagents/<number>/` | The run folder of a subagent, with the same files as this one. `<number>.md` beside it has its instructions. |
 | `scratch/` | Long outputs that Modulator stored for the agent. After a move to another machine, the agent may refer to a path that no longer exists. |
+
+If a subagent cannot save its final files, its changes are left out. The `subagent_end` event gives the location of the working copy in `changes`. Recover the files there before removing the copy. With `--shell-user` the copy is in the container’s temporary directory and lasts only as long as the container.
 
 The folder contains your source code, the task and everything the agent read. It never contains the API key, unless the agent printed it from somewhere else.
 

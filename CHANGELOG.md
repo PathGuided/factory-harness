@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `factory-harness resume` continues a saved or killed run in the same checkout or in a fresh clone.
 - A run that nearly fills the model's context window, or that the provider refuses as too long, is shortened and continues. The spec, your messages and your decisions stay word for word.
 - A fresh session reviews a copy of the finished work against the spec before a run can finish. `--review-model` and `--review-provider` choose another model for it. The result has `reviewed`, `reviews`, `review_model`, `findings` and `rejected_findings`.
+- With `--subagents <n>`, the agent can give up to `n` parts of the work to subagents that run at the same time in copies of the checkout. Their changes are merged. Off by default.
 - `--shell-user` runs the agent's commands as a user who cannot read the API key or the event log.
 
 ### Fixed
