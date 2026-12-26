@@ -3,6 +3,7 @@
 use crate::checks::Files;
 use crate::layer::Mount;
 use crate::log::now_ms;
+use crate::saved::logged_cost;
 use crate::session::{broken, end, Session, Stop};
 use crate::subagents::{Order, Part, Running, GRACE};
 use crate::tools;
@@ -43,6 +44,8 @@ pub struct Steps {
     parallel: usize,
     /// The main agent has the work now.
     pub over: bool,
+    /// Subagents whose cost is not in the cost of the run yet.
+    pub unsettled: BTreeSet<u64>,
     written: Option<Instant>,
 }
 
@@ -153,7 +156,13 @@ impl Steps {
                 report: text(&last["report"]),
             }
         };
-        (!plan.is_empty()).then(|| Self { list: plan.iter().map(step).collect(), parallel, over, written: None })
+        (!plan.is_empty()).then(|| Self {
+            list: plan.iter().map(step).collect(),
+            parallel,
+            over,
+            unsettled: BTreeSet::new(),
+            written: None,
+        })
     }
 
     fn get(&self, number: u64) -> &Step {
@@ -380,6 +389,7 @@ impl Session {
         let names: Vec<_> = unit.steps.iter().map(|number| title(steps.get(*number))).collect();
         let task = self.step_task(&unit.steps, problem.as_deref());
         let part = self.new_part(place.folder, names.join(", "));
+        self.steps.as_mut().expect("the steps of this run").unsettled.insert(part.number);
         let files = if place.mount.is_some() { "layer" } else { "copy" };
         self.log
             .event(
@@ -677,15 +687,10 @@ impl Session {
                 "requires": step.requires, "last_activity": active.then(|| changed(log)).flatten(),
             })
         };
-        let busy: BTreeSet<_> = steps
-            .list
-            .iter()
-            .filter(|step| !steps.over && ["working", "repairing"].contains(&step.status.as_str()))
-            .filter_map(|step| step.subagent)
-            .collect();
+        let running: f64 = steps.unsettled.iter().map(|number| logged_cost(&self.run_dir, *number)).sum();
         let status = json!({
-            "run_id": self.run_id, "time": now_ms(), "outcome": outcome, "total_cost_usd": self.earlier_cost + self.cost,
-            "slots": { "total": steps.parallel, "free": steps.parallel.saturating_sub(busy.len()) },
+            "run_id": self.run_id, "time": now_ms(), "outcome": outcome, "total_cost_usd": self.earlier_cost + self.cost + running,
+            "slots": { "total": steps.parallel, "free": steps.parallel.saturating_sub(steps.unsettled.len()) },
             "steps": steps.list.iter().map(one).collect::<Vec<_>>(),
         });
         // A reader must never see half a file. Without it, the run and its log are still complete.

@@ -1890,6 +1890,7 @@ fn a_killed_run_does_not_repeat_the_steps_that_are_merged() {
         let (_root, project, provider) = setup(vec![
             part("Step 1: one", bash("echo 1 > one")),
             part("Step 1: one", Reply::Text("Report of one.")),
+            part("Step 2: two", bash("true")),
             part("Step 2: two", Reply::Hang),
             part("Step 2: two", bash("test -e one && echo 2 > two")),
             part("Step 2: two", Reply::Text("Done.")),
@@ -1901,7 +1902,18 @@ fn a_killed_run_does_not_repeat_the_steps_that_are_merged() {
         let args = [&steps.each_ref().map(String::as_str)[..], &["--parallel", "1"]].concat();
         let mut run = project.run(&provider, &args);
         run.until(|event| event["type"] == "step" && event["step"] == 1 && event["status"] == "done");
-        wait_for_request(&provider, "# Step 2: two\n");
+        let asked = || provider.requests().iter().filter(|request| request.to_string().contains("# Step 2: two\\n")).count();
+        while asked() < 2 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The file has what the subagent that still runs has spent, too. It is written every 10 seconds.
+        let cost = || serde_json::from_str::<Value>(&project.read("run/status.json")).unwrap()["total_cost_usd"].as_f64().unwrap();
+        let since = Instant::now();
+        while !clone && cost() < 0.029 {
+            assert!(since.elapsed() < Duration::from_secs(30), "{}", cost());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(cost() < 0.031, "{}", cost());
         run.child.kill().unwrap();
         run.child.wait().unwrap();
         assert!(!project.checkout().join("one").exists());

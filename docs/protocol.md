@@ -122,7 +122,7 @@ With `--steps`, the `status` of a step is one of these:
 
 | Field | Content |
 | --- | --- |
-| `run_id`, `total_cost_usd` | As in the result. The cost of a subagent is added when it ends. |
+| `run_id`, `total_cost_usd` | As in the result. It includes what running subagents have spent. |
 | `time` | When the file was written, in milliseconds. If it is old, the run has stopped. |
 | `outcome` | `null` while the run works, then the outcome of the run. |
 | `slots` | How many steps can run at once (`total`), and how many more could run now (`free`). |

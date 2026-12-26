@@ -227,12 +227,7 @@ impl Saved {
             if settled.contains(&number) {
                 continue;
             }
-            let path = run_dir.join("subagents").join(number.to_string()).join("events.jsonl");
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Ok(sub) = Self::read(&complete_events(&bytes)) {
-                    self.total_cost += sub.total_cost;
-                }
-            }
+            self.total_cost += logged_cost(run_dir, number);
         }
     }
 
@@ -270,6 +265,12 @@ impl Saved {
         let answered: Vec<_> = self.messages[last + 1..].iter().map(|message| &message["toolCallId"]).collect();
         calls(&self.messages[last]).into_iter().filter(|call| !answered.contains(&&call["id"])).collect()
     }
+}
+
+/// What a subagent has spent, as far as its log knows it.
+pub fn logged_cost(run_dir: &Path, number: u64) -> f64 {
+    let log = std::fs::read(run_dir.join(format!("subagents/{number}/events.jsonl"))).unwrap_or_default();
+    Saved::read(&complete_events(&log)).map_or(0., |saved| saved.total_cost)
 }
 
 /// Complete events from the bytes of a log. A kill can split its last line.

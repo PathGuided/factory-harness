@@ -397,6 +397,9 @@ impl Session {
             result["report"] = json!("It gave no report.");
         }
         self.cost += result["cost_usd"].as_f64().unwrap_or(0.);
+        if let Some(steps) = &mut self.steps {
+            steps.unsettled.remove(&part.number);
+        }
         for (total, name) in self.usage.iter_mut().zip(["input", "output", "cache_read", "cache_write"]) {
             *total += result["usage"][name].as_u64().unwrap_or(0);
         }
