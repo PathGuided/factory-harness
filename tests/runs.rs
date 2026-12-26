@@ -1884,6 +1884,37 @@ fn steps_wait_for_a_provider_that_is_gone() {
     assert_eq!((code, status_of(&result)), (0, vec![("done", 1), ("done", 1)]), "{result}");
 }
 
+// cargo test --test runs status_counts_a_running_delegate_without_using_a_step_slot
+#[test]
+fn status_counts_a_running_delegate_without_using_a_step_slot() {
+    let (ready, waiting) = std::sync::mpsc::channel();
+    let (proceed, resume) = std::sync::mpsc::channel();
+    let (_root, project, provider) = setup(vec![
+        delegate(&["first"]),
+        part("first", edit()),
+        part("first", Reply::PausedText(ready, resume, "Done.")),
+        Reply::Text("Checked."),
+    ]);
+    let steps = steps(&project, &[("one", &[])]);
+    let mut run = project.run(&provider, &[&steps[0], &steps[1], "--parallel", "1", "--subagents", "1"]);
+    waiting.recv_timeout(Duration::from_secs(30)).unwrap();
+    // One reply each from the main agent and its delegate. Wait for the next status update.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        let status: Value = serde_json::from_str(&project.read("run/status.json")).unwrap();
+        if status["total_cost_usd"].as_f64().unwrap() >= 0.02 {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    proceed.send(()).unwrap();
+    let (code, result) = run.end();
+    assert_eq!(status["total_cost_usd"], 0.02);
+    assert_eq!(status["slots"]["free"], 1);
+    assert_eq!((code, &result["total_cost_usd"]), (0, &json!(0.04)), "{result}");
+}
+
 #[test]
 fn a_killed_run_does_not_repeat_the_steps_that_are_merged() {
     for clone in [false, true] {

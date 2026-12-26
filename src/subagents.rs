@@ -85,6 +85,7 @@ impl Session {
         let start = Snapshot { head: base.commit.clone(), ..base.clone() };
         let mut parts = vec![];
         let mut running = vec![];
+        let model = self.agent.model.clone();
         for (title, instructions) in tasks {
             let part = self.new_part(&parent, title);
             if parts.is_empty() {
@@ -103,7 +104,7 @@ impl Session {
                     part.title,
                     self.requirements()
                 ),
-                model: &self.agent.model,
+                model: &model,
                 budget,
                 time: self.time_left(),
                 probes: None,
@@ -292,7 +293,7 @@ impl Session {
     }
 
     /// Start a part in the layer or copy that was prepared for it.
-    pub async fn start_part(&self, part: &Part, mount: Option<Mount>, order: Order<'_>) -> Result<Running, String> {
+    pub async fn start_part(&mut self, part: &Part, mount: Option<Mount>, order: Order<'_>) -> Result<Running, String> {
         let root = &self.workspace.root;
         // An agent that knows its own path uses it in instructions. Followed literally, they
         // would send every part to work in the main checkout instead of its copy.
@@ -329,6 +330,9 @@ impl Session {
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
         let mut child = tokio::process::Command::from(command).kill_on_drop(true).spawn().map_err(|error| error.to_string())?;
+        if let Some(steps) = &mut self.steps {
+            steps.unsettled.insert(part.number);
+        }
         let mut input = child.stdin.take().expect("piped stdin");
         // If it has already ended, that shows when it is waited for.
         let _ = input.write_all(format!("{}\n", self.client.key).as_bytes()).await;

@@ -389,7 +389,6 @@ impl Session {
         let names: Vec<_> = unit.steps.iter().map(|number| title(steps.get(*number))).collect();
         let task = self.step_task(&unit.steps, problem.as_deref());
         let part = self.new_part(place.folder, names.join(", "));
-        self.steps.as_mut().expect("the steps of this run").unsettled.insert(part.number);
         let files = if place.mount.is_some() { "layer" } else { "copy" };
         self.log
             .event(
@@ -687,10 +686,17 @@ impl Session {
                 "requires": step.requires, "last_activity": active.then(|| changed(log)).flatten(),
             })
         };
+        // Delegates and witnesses contribute to cost without occupying step slots.
+        let busy: BTreeSet<_> = steps
+            .list
+            .iter()
+            .filter(|step| !steps.over && ["working", "repairing"].contains(&step.status.as_str()))
+            .filter_map(|step| step.subagent)
+            .collect();
         let running: f64 = steps.unsettled.iter().map(|number| logged_cost(&self.run_dir, *number)).sum();
         let status = json!({
             "run_id": self.run_id, "time": now_ms(), "outcome": outcome, "total_cost_usd": self.earlier_cost + self.cost + running,
-            "slots": { "total": steps.parallel, "free": steps.parallel.saturating_sub(steps.unsettled.len()) },
+            "slots": { "total": steps.parallel, "free": steps.parallel.saturating_sub(busy.len()) },
             "steps": steps.list.iter().map(one).collect::<Vec<_>>(),
         });
         // A reader must never see half a file. Without it, the run and its log are still complete.
