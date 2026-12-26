@@ -189,12 +189,12 @@ impl Workspace {
         self.git(&["merge-tree", "--write-tree", "HEAD", "HEAD"]).is_ok()
     }
 
-    /// Fetch what a subagent saved in its copy, and keep it. `None` if it changed nothing.
-    pub fn collect(&self, copy: &Path, result: &Value, number: u64) -> Result<Option<String>, String> {
+    /// Fetch what a subagent saved in its copy, and keep it. `None` if it changed nothing since `base`.
+    pub fn collect(&self, base: &Snapshot, copy: &Path, result: &Value, number: u64) -> Result<Option<String>, String> {
         let (Some(run), Some(commit)) = (result["run_id"].as_str(), result["snapshot"].as_str()) else { return Ok(None) };
         let kept = format!("{}-subagent-{number}", self.reference());
         self.git(&["fetch", "-q", "--no-tags", &copy.to_string_lossy(), &format!("refs/factory/{run}:{kept}")])?;
-        Ok((!self.changed(&format!("{commit}^"), commit).is_empty()).then(|| commit.into()))
+        Ok((!self.changed(&base.commit, commit).is_empty()).then(|| commit.into()))
     }
 
     pub fn changed(&self, from: &str, to: &str) -> Vec<String> {
