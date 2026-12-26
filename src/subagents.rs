@@ -34,6 +34,8 @@ pub struct Order<'a> {
     pub time: Duration,
     /// For a witness: the folder where it saves its probes.
     pub probes: Option<&'a Path>,
+    /// The run folder of a finished part. This one continues its conversation.
+    pub after: Option<PathBuf>,
 }
 
 pub struct Running {
@@ -108,6 +110,7 @@ impl Session {
                 budget,
                 time: self.time_left(),
                 probes: None,
+                after: None,
             };
             running.push(match self.prepare(&part.copy, &start, mount) {
                 Ok(()) => self.start_part(&part, mount, order).await,
@@ -312,6 +315,9 @@ impl Session {
         command.arg(format!("--turns={}", self.limits.turns)).args(self.shell_user_arg());
         if let Some(probes) = order.probes {
             command.arg("--probes").arg(probes);
+        }
+        if let Some(after) = &order.after {
+            command.arg("--after").arg(after);
         }
         let args: Vec<_> = command.get_args().map(Into::into).collect();
         let mut command = match mount {
