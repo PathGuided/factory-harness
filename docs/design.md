@@ -113,7 +113,7 @@ Each subagent starts from the last merged commit. Its layer is mounted over the 
 
 A merge that conflicts keeps the version that was merged first. The next attempt starts from this result, with the step's other changes in it. It is not merged itself until the repair is done. A conflict does not count as a failure, because it needs another merge each time, so it cannot repeat for ever.
 
-The merged work is saved to the run folder after each step, before the step is `done`. A resumed run applies it to the checkout first.
+The merged work is saved to the run folder after each step, before the step is `done`. A resumed run applies it to the checkout first. If it cannot be saved, the run ends as `blocked`, and the step is not done.
 
 If the provider stops answering, the run ends as `provider-unavailable`, because another attempt or the main agent would end the same way.
 

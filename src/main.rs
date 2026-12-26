@@ -471,9 +471,11 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
     let original = workspace.is_original();
     match &saved.snapshot {
         Some((merged, ..)) if original => {
-            if let Some(before) = saved.unmerged.as_ref().filter(|_| workspace.working_tree().is_ok_and(|tree| tree != merged.tree)) {
-                let apply = workspace.apply(before, merged);
-                apply.map_err(|problem| format!("The merged steps do not fit the checkout: {problem}. Resume in a fresh clone."))?;
+            if let Some(before) = &saved.unmerged {
+                if workspace.working_tree()? != merged.tree {
+                    let apply = workspace.apply(before, merged);
+                    apply.map_err(|problem| format!("The merged steps do not fit the checkout: {problem}. Resume in a fresh clone."))?;
+                }
             }
         }
         _ if original => {}

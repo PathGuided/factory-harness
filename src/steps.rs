@@ -18,6 +18,8 @@ use tokio::task::JoinSet;
 const MAX_FAILURES: u64 = 3;
 /// The end of the name of a folder with files that could not be saved.
 const UNSAVED: &str = "-unsaved";
+/// Why no subagent works on a step.
+const OWN: &str = "The main agent does it.";
 /// How long the merged work may take to appear in a layer.
 const SWITCH_SECONDS: u64 = 300;
 /// How often `status.json` is written when nothing changes.
@@ -212,6 +214,11 @@ fn next(units: &[Unit]) -> Option<usize> {
     ready.max_by_key(|(at, unit)| (unit.repair.is_some(), unit.weight, std::cmp::Reverse(*at))).map(|(at, _)| at)
 }
 
+/// For a subagent, the work so far is the starting commit.
+fn committed(files: &Snapshot) -> Snapshot {
+    Snapshot { head: files.commit.clone(), ..files.clone() }
+}
+
 fn title(step: &Step) -> String {
     format!("Step {}: {}", step.number, step.name)
 }
@@ -244,7 +251,12 @@ async fn finish(Running { mut child, input, errors }: Running, mut stop: watch::
 impl Session {
     /// Do the steps of the plan, before the main agent's first turn.
     pub async fn run_steps(&mut self) -> Result<(), Stop> {
-        let Some(steps) = self.steps.as_ref().filter(|steps| !steps.over) else { return Ok(()) };
+        let Some(steps) = &self.steps else { return Ok(()) };
+        if steps.over {
+            // After a resume, the main agent goes on with its steps.
+            let own: Vec<u64> = steps.list.iter().filter(|step| step.status == "ready").map(|step| step.number).collect();
+            return self.set_steps(&own, "working", Some(OWN.into()), json!({}));
+        }
         let mut units = steps.units();
         if units.len() < 2 {
             // Nothing can run at the same time, so another agent would only have to read everything again.
@@ -277,6 +289,7 @@ impl Session {
             self.workspace.git(&["update-ref", &kept, &merged.commit]).map_err(broken)?;
             return end("blocked", format!("The checkout changed while the steps ran ({problem}). Their merged work is in {kept}."));
         }
+        self.log.event("steps_applied", json!({})).map_err(broken)?;
         done?;
         self.hand_over(left)
     }
@@ -376,7 +389,7 @@ impl Session {
             .map_err(broken)?;
         let status = if problem.is_some() { "repairing" } else { "working" };
         self.set_steps(&unit.steps, status, problem, json!({ "attempt": unit.attempts, "subagent": part.number }))?;
-        let process = match self.prepare_at(&part.copy, &place.files.saved, &start, place.mount).await? {
+        let process = match self.prepare_at(&part.copy, &place.files.saved, &committed(&start), place.mount).await? {
             Ok(()) => {
                 let model = self.agent.model.clone();
                 let order = Order { task, model: &model, budget: unit.budget, time: self.time_left(), probes: None };
@@ -387,7 +400,8 @@ impl Session {
         Ok((Attempt { part, start, from }, process))
     }
 
-    /// Make a layer or copy with the files of `target`. The checkout has the files of `base`.
+    /// Make a layer or copy with the files of `target`. The checkout has the files of `base`. What
+    /// `target` has beyond its `head` is an uncommitted change there.
     pub async fn prepare_at(
         &mut self,
         path: &Path,
@@ -395,15 +409,15 @@ impl Session {
         target: &Snapshot,
         mount: Option<Mount>,
     ) -> Result<Result<(), String>, Stop> {
-        let committed = |files: &Snapshot| Snapshot { head: files.commit.clone(), ..files.clone() };
         if mount.is_none() {
-            return self.prepare_to_run(path, &committed(target), None).await;
+            return self.prepare_to_run(path, target, None).await;
         }
         if let Err(problem) = self.prepare_to_run(path, &committed(base), mount).await? {
             return Ok(Err(problem));
         }
         // Inside the layer, Git changes only the files that differ.
-        let switch = ["-c", "git -c core.hooksPath=/dev/null checkout -q --detach \"$1\"", "bash", &target.commit];
+        let switch = "git -c core.hooksPath=/dev/null checkout -q --detach \"$1\" && git reset -q --mixed \"$2\"";
+        let switch = ["-c", switch, "bash", &target.commit, &target.head];
         let command = match self.command_at(path, mount, switch.map(Into::into).into()) {
             Ok(command) => command,
             Err(problem) => return Ok(Err(problem)),
@@ -465,10 +479,9 @@ impl Session {
             // The next attempt and the main agent would end the same way. A resumed run tries again.
             return end("provider-unavailable", settled["reason"].as_str().unwrap_or("The provider did not answer."));
         }
-        let commit = match &saved {
-            Ok(Some(commit)) => commit.clone(),
-            _ => start.commit.clone(),
-        };
+        // A repair can also take everything back, and then its last files are the ones it was merged with.
+        let last = settled["snapshot"].as_str().filter(|_| saved.is_ok());
+        let commit = last.unwrap_or(&start.commit).to_string();
         self.set_steps(&numbers, "merging", None, json!({}))?;
         let (both, conflicts) = match self.workspace.merge(&from, merged, &commit) {
             Ok(both) => both,
@@ -504,12 +517,13 @@ impl Session {
             units[at].failures += !conflict as u64;
             return self.again(units, at, problem, (both, merged.clone()), left);
         }
-        *merged = both;
         let reference = self.workspace.reference();
-        let kept = self.workspace.git(&["update-ref", &reference, &merged.commit]).and_then(|_| self.store(merged.clone(), false));
+        let kept = self.workspace.git(&["update-ref", &reference, &both.commit]).and_then(|_| self.store(both.clone(), false));
         if let Err(problem) = kept {
-            self.log.event("warning", json!({ "message": format!("The merged steps were not saved. {problem}") })).map_err(broken)?;
+            // A resumed run would believe that it has this work.
+            return end("blocked", format!("The merged work of {} could not be saved. {problem}", list(&numbers)));
         }
+        *merged = both;
         units[at].state = State::Done;
         self.set_steps(&numbers, "done", None, json!({ "report": report, "commit": merged.commit }))
     }
@@ -594,7 +608,7 @@ impl Session {
         for problem in left {
             text += &format!("\n\n{problem}");
         }
-        self.set_steps(&order, "working", Some("The main agent does it.".into()), json!({}))?;
+        self.set_steps(&order, "working", Some(OWN.into()), json!({}))?;
         self.say(&text)?;
         self.log.event("steps_end", json!({})).map_err(broken)?;
         self.steps.as_mut().expect("the steps of this run").over = true;
@@ -613,6 +627,9 @@ impl Session {
     }
 
     fn set_steps(&mut self, numbers: &[u64], status: &str, reason: Option<String>, more: Value) -> Result<(), Stop> {
+        if numbers.is_empty() {
+            return Ok(());
+        }
         let steps = self.steps.as_mut().expect("the steps of this run");
         for step in steps.list.iter_mut().filter(|step| numbers.contains(&step.number)) {
             step.status = status.into();

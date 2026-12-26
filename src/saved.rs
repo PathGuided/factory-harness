@@ -182,6 +182,7 @@ impl Saved {
                 "step" => {
                     saved.step_events.insert(event["step"].as_u64().unwrap_or(0), event.clone());
                 }
+                "steps_applied" => saved.unmerged = None,
                 "steps_end" => saved.steps_over = true,
                 "tool_start" => saved.started_calls.push(text(&event["call_id"])),
                 "snapshot" => {

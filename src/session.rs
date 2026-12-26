@@ -800,6 +800,7 @@ impl Session {
             .map_err(broken)?;
         self.log.sync();
         let result = loop {
+            self.beat();
             tokio::select! {
                 biased;
                 signal = self.signals.next() => break end("cancelled", format!("The run received {signal}.")),
@@ -812,6 +813,7 @@ impl Session {
                     None => { self.listening = false; break unload(); }
                 },
                 _ = tokio::time::sleep_until(deadline) => break unload(),
+                _ = tokio::time::sleep(crate::steps::BEAT), if self.steps.is_some() => {}
             }
         };
         self.waited += began.elapsed();

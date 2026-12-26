@@ -1934,6 +1934,90 @@ fn an_abort_with_a_message_starts_the_unfinished_steps_again() {
 }
 
 #[test]
+fn a_check_of_a_step_sees_uncommitted_changes_and_a_repair_can_take_them_back() {
+    let (_root, project, provider) = setup(vec![
+        part("Step 1: one", bash(&change(1, "line 1 "))),
+        part("Step 1: one", Reply::Text("Done.")),
+        part("Step 1: one", bash("sed -i.bak 's/ $//' lines.txt && rm lines.txt.bak")),
+        part("Step 1: one", Reply::Text("Taken back.")),
+        part("Step 2: two", bash("echo 2 > two")),
+        part("Step 2: two", Reply::Text("Done.")),
+        Reply::Text("Checked."),
+    ]);
+    use_lines(&project);
+    let plan = plan(&project, json!([{ "id": "EV-1", "command": "git diff --check HEAD", "ownerStep": 1 }]));
+    let steps = steps(&project, &[("one", &[]), ("two", &[])]);
+    let args: Vec<_> = steps.iter().chain(&plan).map(String::as_str).collect();
+    let (code, result) = project.run(&provider, &args).end();
+    assert_eq!((code, status_of(&result)), (0, vec![("done", 2), ("done", 1)]), "{result}");
+    assert_eq!(project.git(&project.checkout(), &["diff", "--name-only"]), "");
+}
+
+#[test]
+fn a_run_killed_after_the_steps_keeps_what_the_main_agent_did_since() {
+    let (_root, project, provider) = setup(vec![
+        part("Step 1: one", bash("echo 1 > one")),
+        part("Step 1: one", Reply::Text("Done.")),
+        part("Step 2: two", bash("echo 2 > two")),
+        part("Step 2: two", Reply::Text("Done.")),
+        bash("echo own > own && rm two && touch $HOME/edited && sleep 60"),
+        Reply::Text("Checked."),
+    ]);
+    let steps = steps(&project, &[("one", &[]), ("two", &[])]);
+    let mut run = project.run(&provider, &steps.each_ref().map(String::as_str));
+    while !project.root.join("home/edited").exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    run.child.kill().unwrap();
+    run.child.wait().unwrap();
+    let (code, result) = project.resume(&provider, &project.checkout(), &[]).end();
+    assert_eq!((code, &result["report"]), (0, &json!("Checked.")), "{result}");
+    let there = |name: &str| project.checkout().join(name).exists();
+    assert!(there("one") && there("own") && !there("two"));
+}
+
+#[test]
+fn a_step_whose_merged_work_cannot_be_saved_is_not_done() {
+    let mut script = vec![];
+    for _ in 0..2 {
+        script.extend([part("Step 1: one", bash("echo 1 > one")), part("Step 1: one", Reply::Text("Done."))]);
+    }
+    script.extend([part("Step 2: two", bash("echo 2 > two")), part("Step 2: two", Reply::Text("Done.")), Reply::Text("Checked.")]);
+    let (_root, project, provider) = setup(script);
+    let steps = steps(&project, &[("one", &[]), ("two", &[1]), ("three", &[1])]);
+    // The check takes away the right to write new files in the run folder.
+    let folder = project.root.join("run");
+    let plan = plan(
+        &project,
+        json!([{ "id": "EV-1", "command": format!("[ -e $HOME/again ] || chmod 500 '{}'", folder.display()), "ownerStep": 1 }]),
+    );
+    let args: Vec<_> = steps.iter().chain(&plan).map(String::as_str).collect();
+    // Before the run starts its steps, the check must change nothing.
+    std::fs::write(project.root.join("home/again"), "").unwrap();
+    let mut run = project.run(&provider, &args);
+    run.event("subagent_start");
+    std::fs::remove_file(project.root.join("home/again")).unwrap();
+    let (code, result) = run.end();
+    std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    if std::fs::metadata("/proc/self").is_ok_and(|own| std::os::unix::fs::MetadataExt::uid(&own) == 0) {
+        // Nothing stops root from writing.
+        return;
+    }
+    assert_eq!((code, status_of(&result)[0].0), (3, "ready"), "{result}");
+    assert!(result["reason"].as_str().unwrap().contains("step 1 could not be saved"), "{result}");
+}
+
+#[test]
+fn a_step_of_the_main_agent_is_done_when_a_resumed_run_finishes() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Error(400, "Gone", None), Reply::Text("Done.")]);
+    let steps = steps(&project, &[("one", &[]), ("two", &[1])]);
+    let (code, result) = project.run(&provider, &steps.each_ref().map(String::as_str)).end();
+    assert_eq!((code, status_of(&result)), (7, vec![("ready", 0); 2]), "{result}");
+    let (code, result) = project.resume(&provider, &project.checkout(), &[]).end();
+    assert_eq!((code, status_of(&result)), (0, vec![("done", 0); 2]), "{result}");
+}
+
+#[test]
 fn steps_that_need_each_other_in_a_row_get_no_subagents() {
     let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done.")]);
     let steps = steps(&project, &[("one", &[]), ("two", &[1]), ("three", &[1, 2])]);

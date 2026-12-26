@@ -22,6 +22,7 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 | `snapshot` | `head`, `tree`, `commit`, `bundle`, `sha256`, `in_checkout` | The changed files were saved to `bundle`. `in_checkout` is `false` for merged steps that the checkout does not have yet. |
 | `check` | `id`, `when`, `command`, `status`, `exit_code`, `seconds`, `tree`, `output` | The harness ran a [required check](../README.md#required-checks). `when` is `before` for the starting commit, `step` for the merged work of a step, or `finish`. `status` is `passed`, `failed`, `timeout`, or `files-changed` if the checkout changed while it ran. `tree` is the Git tree of the files that it ran on. |
 | `step` | `step`, `name`, `status`, `reason`, `attempt`, `subagent` | A [step](../README.md#steps) of the plan changed. See [status of the steps](#status-of-the-steps). With `waiting` it also has `waits_for`, and with `done` the `report` of the subagent and the `commit` with the merged work. |
+| `steps_applied` | | The checkout has the merged steps now. |
 | `steps_end` | | The main agent has the work now. |
 | `review_start` | `number`, `model` | A reviewer starts on a copy of the work. |
 | `review` | `number`, `event` | Something happened in the review. `event` is a `message`, `tool_start`, `rules`, `retry`, `compaction` or `warning` event of the reviewer, without `seq` and `time`. |

@@ -224,7 +224,7 @@ factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --steps
 
 If the file `step-001-subspec.md` is beside the plan, it takes the place of the description of step 1.
 
-- **A step starts when the steps in its `requires` are merged.** It does not wait for others. Up to four run at once; change this with `--parallel`. The step that the most others wait for goes first.
+- **A step starts when the steps in its `requires` are merged.** It does not wait for others. Up to four run at once; change this with `--parallel`. The step with the longest row of steps behind it goes first.
 - **Steps can change the same files.** Each one is done by a [subagent](#subagents) on a private view of the checkout that has all merged work so far. Git merges its changes as soon as it ends. Your checkout gets the result once, at the end.
 - **Each step is checked when it is merged.** A gate in [`--checks`](#required-checks) belongs to a step if it has its number as `ownerStep`. It runs on the merged work, before any other step can build on it.
 - **Problems are repaired at once.** After a conflict or a failed check, another subagent continues with the merged files and is told what is wrong. After three failures, the main agent gets the step at the end, with the ones that need it.
