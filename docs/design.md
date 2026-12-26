@@ -121,6 +121,8 @@ If the provider stops answering, the run ends as `provider-unavailable`, because
 
 A waiting process costs a container but answers fast. A stopped one costs nothing but must be started again. So the harness does both: it saves the run first, waits for a limited time, and then exits. The supervisor that started it decides where the run folder lives and when to resume.
 
+An agent that lacks a document which the spec makes binding could guess, and its own tests would then agree with the guess. So it is told to ask for the document, as it does for a missing authority. A subagent cannot ask: it leaves out what depends on the document and names it in its report, and the main agent asks.
+
 An old answer can meet a changed world. The agent is told how long the answer took, and to check that what it described is still true. The answer covers one request only.
 
 ## Modulator runs in an embedded engine

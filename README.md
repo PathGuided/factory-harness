@@ -9,6 +9,7 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 | The agent says it is done, but the changed code has no passing check | Refuses the finish and says which check to run. A run that keeps ignoring the check ends as `blocked`, not `finished`. |
 | The agent says it is done and its checks pass | Starts a fresh session that checks a copy of the work against the spec. The agent fixes what it finds, or rejects a finding and names the requirement that it would break. |
 | The agent needs a decision that it has no authority to make | Sends you a [decision request](https://github.com/PathGuided/decision-requests) and waits 30 minutes. Answer in time and the run continues at once. |
+| The spec makes a document binding, and it is not there | Tells the agent to ask you for it instead of guessing what it says. |
 | Nobody answers in time | Saves the run and exits. Answer days later, and it continues in a fresh clone. |
 | The container is killed | Continues from the last completed step, if the run folder survived. |
 | You want to correct the agent | Takes your message before the next model request, stops the current work for it, or keeps it until the agent finishes. |
@@ -118,7 +119,7 @@ A message is saved before the harness confirms it, so a confirmed message surviv
 
 ## Decisions: Answer Now or Next Week
 
-The agent decides technical questions itself. It can ask only when the next step needs an authority that it lacks, such as deploying, spending money or deleting data that someone may need. The harness checks each request before you see it. A request that is incomplete goes back to the agent, and so does one that names no missing authority.
+The agent decides technical questions itself. It can ask only when the next step needs an authority that it lacks, such as deploying, spending money or deleting data that someone may need, or when a document that the spec makes binding is missing. The harness checks each request before you see it. A request that is incomplete goes back to the agent, and so does one that names no missing authority.
 
 **1. The request arrives** as an event. It has a plain description, the options and a recommendation:
 

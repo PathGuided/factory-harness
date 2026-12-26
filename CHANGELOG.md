@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - `factory-harness run` gives a spec to an OpenRouter model in a clean Git checkout, with Modulator's build rules and finish checks.
 - Events on stdout, and commands on stdin to steer, queue work, interrupt and answer.
-- Decision requests that wait for an answer, then save the run and exit.
+- Decision requests that wait for an answer, then save the run and exit. The agent also asks when a document that the spec makes binding is missing.
 - `factory-harness resume` continues a saved or killed run in the same checkout or in a fresh clone.
 - A run that nearly fills the model's context window, or that the provider refuses as too long, is shortened and continues. The spec, your messages and your decisions stay word for word.
 - A fresh session reviews a copy of the finished work against the spec before a run can finish. `--review-model` and `--review-provider` choose another model for it. The result has `reviewed`, `reviews`, `review_model`, `findings` and `rejected_findings`.
