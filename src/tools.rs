@@ -50,7 +50,7 @@ pub fn declarations(subagents: usize) -> Vec<Value> {
             "path": text("Path to the file to write (relative or absolute)"),
             "content": text("Content to write to the file"),
         }), json!(["path", "content"])),
-        tool("request_decision", "Ask the operator to decide. Use this only when every acceptable next step needs an authority you lack, such as deploying, spending money, using a credential or destroying data that someone may need. Decide everything else yourself. The operator has not seen your work: explain it in plain words, recommend one option, and put paths, links, commands and identifiers only in references. The session pauses until they answer.",
+        tool("request_decision", "Ask the operator to decide. Use this only when every acceptable next step needs an authority you lack, such as deploying, spending money, using a credential or destroying data that someone may need. Also use it when the task says that a document decides what you must build, such as a schema or a contract, and you have searched and cannot find it. Ask for the document before you build what depends on it, with operator-instruction as the authority. Do not ask for a document that only gives background, or when the task itself states what you need: continue, and name the document in your report. Decide everything else yourself. The operator has not seen your work: explain it in plain words, recommend one option, and put paths, links, commands and identifiers only in references. The session pauses until they answer.",
             Value::Object(properties), json!(required)),
     ];
     if subagents > 0 {

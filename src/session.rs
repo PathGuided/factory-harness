@@ -175,7 +175,7 @@ pub fn system_prompt(cwd: &str, start_text: &str, subagents: bool, is_part: bool
             "You are one of several agents that work on parts of a task. Nobody will answer questions, so decide and continue.",
             "bash, read, edit and write",
             "ends your part",
-            "Do the part you are given. If it needs an authority that you lack, such as deploying or deleting data that someone may need, leave that out and say so. Files that Git ignores, such as installed dependencies, are not in this copy. Change nothing outside it. Leave your changes uncommitted in the working tree; they are merged with the other parts. When your part is done and checked, reply with a short report for the main agent: what you found or changed, which checks you ran and their results, and anything incomplete.",
+            "Do the part you are given. If it needs an authority that you lack, such as deploying or deleting data that someone may need, leave that out and say so. If the task says that a document decides what you must build, and you have searched and cannot find it, do not guess what it says: leave out what depends on it, and name the document in your report. Files that Git ignores, such as installed dependencies, are not in this copy. Change nothing outside it. Leave your changes uncommitted in the working tree; they are merged with the other parts. When your part is done and checked, reply with a short report for the main agent: what you found or changed, which checks you ran and their results, and anything incomplete.",
         )
     } else {
         (
