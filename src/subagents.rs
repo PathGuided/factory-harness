@@ -1,6 +1,7 @@
 //! Subagents: parts of the work that run at the same time. Each one is another process
 //! of this program, with its own copy of the checkout, run folder and limits.
 use crate::layer::{self, Mount};
+use crate::openrouter::Model;
 use crate::process;
 use crate::saved::{self, Saved};
 use crate::session::{broken, Session, Stop};
@@ -8,7 +9,7 @@ use crate::tools::{failed, Outcome};
 use crate::workspace::{Conflict, Snapshot};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,11 +19,28 @@ const GRACE: Duration = Duration::from_secs(10);
 /// How long a check of the machine may take. The first program of a new container can be slow to load.
 const CHECK: Duration = Duration::from_secs(60);
 
-struct Part {
-    number: u64,
-    title: String,
-    copy: PathBuf,
-    run_dir: PathBuf,
+pub struct Part {
+    pub number: u64,
+    pub title: String,
+    pub copy: PathBuf,
+    pub run_dir: PathBuf,
+}
+
+/// What a part has to do, and with what.
+pub struct Order<'a> {
+    pub task: String,
+    pub model: &'a Model,
+    pub budget: f64,
+    pub time: Duration,
+    /// For a witness: the folder where it saves its probes.
+    pub probes: Option<&'a Path>,
+}
+
+pub struct Running {
+    child: tokio::process::Child,
+    /// It ends when this closes.
+    input: Option<tokio::process::ChildStdin>,
+    errors: tokio::task::JoinHandle<std::io::Result<String>>,
 }
 
 /// What became of the files that a part changed.
@@ -58,103 +76,50 @@ impl Session {
             return Ok(failed(format!("Not run. The files could not be saved. {problem}")));
         }
         let base = self.snapshot.clone().expect("the snapshot that was just saved");
-        let parent = self.run_dir.join("subagents");
-        std::fs::create_dir_all(&parent)
-            .and_then(|()| std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o711)))
-            .map_err(|error| broken(error.to_string()))?;
-        // The shell user must be able to reach the files.
-        let mut reach = self.identity.command("test");
-        reach.arg("-x").arg(&parent);
-        let reachable = process::run(reach, None, CHECK).is_ok_and(|run| run.code == 0);
-        let mut copies = if reachable { None } else { self.place_for_copies()? };
+        let (parent, mut copies) = self.places().map_err(broken)?;
+        let mut mount = None;
 
         // An equal share each, and one for the agent to finish with.
         let budget = (self.limits.budget_usd - self.cost) / (tasks.len() + 1) as f64;
+        // For a part, the work so far is the starting commit. What differs from it is its own.
+        let start = Snapshot { head: base.commit.clone(), ..base.clone() };
         let mut parts = vec![];
-        let mut inputs = vec![];
         let mut running = vec![];
-        let mut mount = None;
-        for (index, (title, instructions)) in tasks.into_iter().enumerate() {
-            self.subagents += 1;
-            let number = self.subagents;
-            let part = Part {
-                number,
-                title,
-                copy: copies.as_ref().map_or(parent.as_path(), |dir| dir.path()).join(format!("{number}-copy")),
-                run_dir: parent.join(number.to_string()),
-            };
-            if index == 0 && cfg!(target_os = "linux") {
-                match self.find_mount(&part, &base) {
-                    Ok(found) => mount = Some(found),
-                    Err(problem) => {
-                        let message = format!("Subagents get copies of the files instead of layers. {problem}");
-                        self.log.event("warning", json!({ "message": message })).map_err(broken)?;
-                        self.workspace.remove_layer(&part.copy).map_err(broken)?;
-                    }
-                }
+        for (title, instructions) in tasks {
+            let part = self.new_part(&parent, title);
+            if parts.is_empty() {
+                mount = self.find_mount(&part.copy, &start)?;
             }
             let files = if mount.is_some() { "layer" } else { "copy" };
             self.log
                 .event(
                     "subagent_start",
-                    json!({ "number": number, "title": part.title, "run_dir": part.run_dir, "files": files, "budget_usd": budget }),
+                    json!({ "number": part.number, "title": part.title, "run_dir": part.run_dir, "files": files, "budget_usd": budget }),
                 )
                 .map_err(broken)?;
-            let mut child = self.start_part(&part, &instructions, &base, budget, mount);
-            parts.push(part);
-            if let Ok(child) = &mut child {
-                let mut input = child.stdin.take().expect("piped stdin");
-                // If it has already ended, that shows below.
-                let _ = input.write_all(format!("{}\n", self.client.key).as_bytes()).await;
-                inputs.push(input);
-            }
-            running.push(child.map(|mut child| {
-                // Drain stderr concurrently, but keep ownership of the child until it is reaped.
-                let mut stderr = child.stderr.take().expect("piped stderr");
-                let errors = tokio::spawn(async move {
-                    let mut bytes = Vec::new();
-                    stderr.read_to_end(&mut bytes).await?;
-                    Ok::<_, std::io::Error>(String::from_utf8_lossy(&bytes).into_owned())
-                });
-                (child, errors)
-            }));
-        }
-
-        let mut ended: Vec<Option<String>> = running.iter().map(|part| part.as_ref().err().cloned()).collect();
-        let stopped;
-        {
-            let wait = async {
-                for (part, ended) in running.iter_mut().zip(&mut ended) {
-                    if let Ok((child, errors)) = part {
-                        *ended = Some(match child.wait().await {
-                            Ok(_) => match errors.await {
-                                Ok(Ok(text)) => text,
-                                Ok(Err(error)) => error.to_string(),
-                                Err(error) => error.to_string(),
-                            },
-                            Err(error) => error.to_string(),
-                        });
-                    }
-                }
+            let order = Order {
+                task: format!(
+                    "Do this part of a larger task.\n\n# {}\n\n{instructions}\n\n# The complete task\n\nThis is here so that your part fits. Others do the rest, so change only what your part needs.\n\n{}",
+                    part.title,
+                    self.requirements()
+                ),
+                model: &self.agent.model,
+                budget,
+                time: self.time_left(),
+                probes: None,
             };
-            tokio::pin!(wait);
-            stopped = self.attend(&mut wait).await.err();
-            if stopped.is_some() {
-                inputs.clear();
-                let _ = tokio::time::timeout(GRACE, wait).await;
-            }
+            running.push(match self.prepare(&part.copy, &start, mount) {
+                Ok(()) => self.start_part(&part, mount, order).await,
+                Err(problem) => Err(problem),
+            });
+            parts.push(part);
         }
-        for (part, result) in running.into_iter().zip(&ended) {
-            if let (Ok((mut child, errors)), None) = (part, result) {
-                let _ = child.kill().await;
-                errors.abort();
-            }
-        }
+        let (ended, stopped) = self.wait_for_parts(running).await;
 
         let mut merged = base.clone();
         let mut results = vec![];
         for (part, errors) in parts.iter().zip(ended) {
-            let mut result = self.settle_part(part, errors.unwrap_or_default());
+            let mut result = self.settle_part(part, errors);
             let collected = if result["resumable"] == false {
                 // The reported snapshot may be an earlier checkpoint.
                 Err("The final files could not be saved.".into())
@@ -261,14 +226,50 @@ impl Session {
         Ok(Outcome { text: reports.join("\n\n"), is_error: !finished })
     }
 
-    /// How a layer can be mounted here, tried with the one for this part.
-    fn find_mount(&self, part: &Part, base: &Snapshot) -> Result<Mount, String> {
-        self.workspace.layer(base, &part.copy)?;
-        let mut args = vec!["check-layer".into(), base.commit.clone().into()];
-        args.extend(self.identity.0.map(|(uid, gid)| format!("--shell-user={uid}:{gid}").into()));
+    /// Where parts work, and the folder that holds it if that is not the run folder.
+    pub fn places(&self) -> Result<(PathBuf, Option<tempfile::TempDir>), String> {
+        let parent = self.run_dir.join("subagents");
+        std::fs::create_dir_all(&parent)
+            .and_then(|()| std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o711)))
+            .map_err(|error| error.to_string())?;
+        // The shell user must be able to reach the files.
+        let mut reach = self.identity.command("test");
+        reach.arg("-x").arg(&parent);
+        let reachable = process::run(reach, None, CHECK).is_ok_and(|run| run.code == 0);
+        let copies = if reachable { None } else { self.place_for_copies()? };
+        Ok((copies.as_ref().map_or(parent, |dir| dir.path().into()), copies))
+    }
+
+    pub fn new_part(&mut self, parent: &Path, title: String) -> Part {
+        self.subagents += 1;
+        self.part_at(parent, self.subagents, title)
+    }
+
+    pub fn part_at(&self, parent: &Path, number: u64, title: String) -> Part {
+        let run_dir = self.run_dir.join(format!("subagents/{number}"));
+        Part { number, title, copy: parent.join(format!("{number}-copy")), run_dir }
+    }
+
+    /// How a layer can be mounted here, tried with one at `path`. `None` means copies.
+    pub fn find_mount(&mut self, path: &Path, start: &Snapshot) -> Result<Option<Mount>, Stop> {
+        if !cfg!(target_os = "linux") {
+            return Ok(None);
+        }
+        let found = self.try_mounts(path, start).and_then(|mount| self.workspace.remove_layer(path).map(|()| mount));
+        let Err(problem) = found else { return Ok(found.ok()) };
+        let message = format!("Subagents get copies of the files instead of layers. {problem}");
+        self.log.event("warning", json!({ "message": message })).map_err(broken)?;
+        self.workspace.remove_layer(path).map_err(broken)?;
+        Ok(None)
+    }
+
+    fn try_mounts(&self, path: &Path, start: &Snapshot) -> Result<Mount, String> {
+        self.workspace.layer(&Snapshot { head: start.commit.clone(), ..start.clone() }, path)?;
+        let mut args = vec!["check-layer".into(), start.commit.clone().into()];
+        args.extend(self.shell_user_arg().map(Into::into));
         let mut problems = vec![];
         for mount in [Mount::Own, Mount::Bubblewrap] {
-            let check = layer::command(mount, &self.workspace.root, &self.workspace.objects()?, &part.copy, &args)?;
+            let check = layer::command(mount, &self.workspace.root, &self.workspace.objects()?, path, &args)?;
             match process::run(check, None, CHECK) {
                 Ok(run) if run.code == 0 => return Ok(mount),
                 Ok(run) => problems.push(run.stderr.trim().lines().last().unwrap_or("It failed.").to_string()),
@@ -278,44 +279,38 @@ impl Session {
         Err(problems.join(" "))
     }
 
-    fn start_part(
-        &self,
-        part: &Part,
-        instructions: &str,
-        base: &Snapshot,
-        budget: f64,
-        mount: Option<Mount>,
-    ) -> Result<tokio::process::Child, String> {
-        let root = &self.workspace.root;
-        // In the copy, the work so far is the starting commit. What differs from it is the part's own.
+    pub fn shell_user_arg(&self) -> Option<String> {
+        self.identity.0.map(|(uid, gid)| format!("--shell-user={uid}:{gid}"))
+    }
+
+    /// Make a layer or a copy at `path`.
+    pub fn prepare(&self, path: &Path, start: &Snapshot, mount: Option<Mount>) -> Result<(), String> {
         match mount {
-            // The first one was already used to find out how to mount.
-            Some(_) if part.copy.exists() => {}
-            Some(_) => self.workspace.layer(base, &part.copy)?,
-            None => self.workspace.copy(&Snapshot { head: base.commit.clone(), ..base.clone() }, &part.copy)?,
+            Some(_) => self.workspace.layer(start, path),
+            None => self.workspace.copy(start, path),
         }
-        let task = format!(
-            "Do this part of a larger task.\n\n# {}\n\n{instructions}\n\n# The complete task\n\nThis is here so that your part fits. Others do the rest, so change only what your part needs.\n\n{}",
-            part.title,
-            self.requirements()
-        );
+    }
+
+    /// Start a part in the layer or copy that was prepared for it.
+    pub async fn start_part(&self, part: &Part, mount: Option<Mount>, order: Order<'_>) -> Result<Running, String> {
+        let root = &self.workspace.root;
         // An agent that knows its own path uses it in instructions. Followed literally, they
         // would send every part to work in the main checkout instead of its copy.
         // A layer is at the same path.
-        let task = if mount.is_some() { task } else { task.replace(&*root.to_string_lossy(), &part.copy.to_string_lossy()) };
+        let task = if mount.is_some() { order.task } else { move_path(&order.task, root, &part.copy) };
         let spec = part.run_dir.with_extension("md");
         std::fs::write(&spec, task).map_err(|error| format!("Cannot write {}: {error}", spec.display()))?;
 
-        let model = &self.agent.model;
+        let model = order.model;
         let mut command = std::process::Command::new("");
         command.arg("run").arg(&spec).arg("--run-dir").arg(&part.run_dir).arg("--part-of").arg(root);
         command.args(["--model", &model.id]).args(model.pins.iter().flat_map(|pin| ["--provider", pin]));
         command.args(model.reasoning.iter().flat_map(|effort| ["--reasoning", effort]));
         command.args(self.stacks.iter().flat_map(|stack| ["--stack", stack]));
-        command.arg(format!("--budget={budget}")).arg(format!("--minutes={}", self.time_left().as_secs_f64() / 60.));
-        command.arg(format!("--turns={}", self.limits.turns));
-        if let Some((uid, gid)) = self.identity.0 {
-            command.arg(format!("--shell-user={uid}:{gid}"));
+        command.arg(format!("--budget={}", order.budget)).arg(format!("--minutes={}", order.time.as_secs_f64() / 60.));
+        command.arg(format!("--turns={}", self.limits.turns)).args(self.shell_user_arg());
+        if let Some(probes) = order.probes {
+            command.arg("--probes").arg(probes);
         }
         let args: Vec<_> = command.get_args().map(Into::into).collect();
         let mut command = match mount {
@@ -326,14 +321,65 @@ impl Session {
                 command
             }
         };
+        if order.probes.is_some() {
+            // An installed Python package can lead from a copy to the checkout.
+            command.env("PYTHONDONTWRITEBYTECODE", "1");
+        }
         // Its events are in its own run folder. A signal from the terminal reaches only this process.
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-        tokio::process::Command::from(command).kill_on_drop(true).spawn().map_err(|error| error.to_string())
+        let mut child = tokio::process::Command::from(command).kill_on_drop(true).spawn().map_err(|error| error.to_string())?;
+        let mut input = child.stdin.take().expect("piped stdin");
+        // If it has already ended, that shows when it is waited for.
+        let _ = input.write_all(format!("{}\n", self.client.key).as_bytes()).await;
+        // Drain stderr concurrently, but keep ownership of the child until it is reaped.
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let errors = tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).await?;
+            Ok::<_, std::io::Error>(String::from_utf8_lossy(&bytes).into_owned())
+        });
+        Ok(Running { child, input: Some(input), errors })
+    }
+
+    /// Wait until all have ended. Returns what each wrote to stderr, and what stopped them early.
+    pub async fn wait_for_parts(&mut self, mut parts: Vec<Result<Running, String>>) -> (Vec<String>, Option<Stop>) {
+        let mut inputs: Vec<_> = parts.iter_mut().flatten().map(|part| part.input.take()).collect();
+        let mut ended: Vec<Option<String>> = parts.iter().map(|part| part.as_ref().err().cloned()).collect();
+        let stopped;
+        {
+            let wait = async {
+                for (part, ended) in parts.iter_mut().zip(&mut ended) {
+                    if let Ok(Running { child, errors, .. }) = part {
+                        *ended = Some(match child.wait().await {
+                            Ok(_) => match errors.await {
+                                Ok(Ok(text)) => text,
+                                Ok(Err(error)) => error.to_string(),
+                                Err(error) => error.to_string(),
+                            },
+                            Err(error) => error.to_string(),
+                        });
+                    }
+                }
+            };
+            tokio::pin!(wait);
+            stopped = self.attend(&mut wait).await.err();
+            if stopped.is_some() {
+                inputs.clear();
+                let _ = tokio::time::timeout(GRACE, wait).await;
+            }
+        }
+        for (part, result) in parts.into_iter().zip(&ended) {
+            if let (Ok(Running { mut child, errors, .. }), None) = (part, result) {
+                let _ = child.kill().await;
+                errors.abort();
+            }
+        }
+        (ended.into_iter().map(Option::unwrap_or_default).collect(), stopped)
     }
 
     /// The result of an ended part. What it spent counts for this run.
-    fn settle_part(&mut self, part: &Part, errors: String) -> Value {
+    pub fn settle_part(&mut self, part: &Part, errors: String) -> Value {
         let (events, may_have_worked) = match std::fs::read(part.run_dir.join("events.jsonl")) {
             Ok(log) => (saved::complete_events(&log), !log.is_empty()),
             // Only a missing or empty log tells us the part never started work.
@@ -359,12 +405,67 @@ impl Session {
 
     /// Where copies of the checkout go. The run folder can be out of reach for the shell user,
     /// so for them it is a folder that only the harness can change.
-    pub fn place_for_copies(&self) -> Result<Option<tempfile::TempDir>, Stop> {
+    pub fn place_for_copies(&self) -> Result<Option<tempfile::TempDir>, String> {
         if self.identity.0.is_none() {
             return Ok(None);
         }
-        let dir = tempfile::tempdir_in("/tmp").map_err(|error| broken(error.to_string()))?;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).map_err(|error| broken(error.to_string()))?;
+        let dir = tempfile::tempdir_in("/tmp").map_err(|error| error.to_string())?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).map_err(|error| error.to_string())?;
         Ok(Some(dir))
+    }
+}
+
+/// Name the folder `to` wherever `text` names `from` or something in it, but not where the same
+/// characters are part of another path or a URL, such as `/work` in `/workers` or `http://work`.
+pub fn move_path(text: &str, from: &Path, to: &Path) -> String {
+    let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+    let in_name = |char: char| char.is_alphanumeric() || matches!(char, '_' | '-');
+    let mut moved = String::new();
+    let mut done = 0;
+    for (at, _) in text.match_indices(&*from) {
+        let before = &text[..at];
+        let word = before.trim_end_matches(|char: char| char.is_ascii_alphabetic());
+        let starts = match before.chars().next_back() {
+            None => true,
+            Some('/') => before.ends_with("://"),
+            Some('_') => !before.trim_end_matches('_').ends_with(char::is_alphanumeric),
+            // An option can touch its path, as in `-I/work`, and so can the `\n` in a string.
+            Some(char) if char.is_ascii_alphabetic() => match word.strip_suffix('-') {
+                Some(rest) => !rest.ends_with(|char| in_name(char) || matches!(char, '.' | '/')),
+                None => word.ends_with('\\') && before.len() == word.len() + 1 && matches!(char, 'n' | 'r' | 't'),
+            },
+            Some(char) => !char.is_alphanumeric() && !".-~$})".contains(char),
+        };
+        let mut after = text[at + from.len()..].chars();
+        let ends = match after.next() {
+            Some('.') => !after.next().is_some_and(in_name),
+            next => !next.is_some_and(in_name),
+        };
+        if starts && ends {
+            moved += &text[done..at];
+            moved += &to;
+            done = at + from.len();
+        }
+    }
+    moved + &text[done..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_moved_only_as_a_whole() {
+        let moved = |text: &str| move_path(text, Path::new("/work"), Path::new("/copy"));
+        for text in [
+            "cd /work && ls '/work/src'. In /work.",
+            "file:///work/a -I/work/b -isystem/work/c PATH=/work/bin:/work",
+            r#"**/work/a.txt** “/work/b” _/work/c_ • /work "x\n/work/d""#,
+        ] {
+            assert_eq!(moved(text), text.replace("/work", "/copy"));
+        }
+        let others = "/workers /work-old /work.bak /srv/work src/work ./work ~/work $HOME/work ${X}/work my-old/work é/work \
+                      http://host/work http://work:8080/a postgres://work:pw@db";
+        assert_eq!(moved(others), others);
     }
 }

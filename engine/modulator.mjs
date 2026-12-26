@@ -189,6 +189,7 @@ var SUPPRESSION_REASONS = deepFreeze([
   "conflict_combined_finish_refusal",
   "conflict_recursive_review",
   "facts_unavailable",
+  "study_withheld",
   "rule_disabled",
   "adapter_off",
   "unapproved_pack"
@@ -2339,6 +2340,7 @@ var RESPONSE_ALLOWED = new Set([
   "status",
   "expected_within_turns",
   "observed_at_turn",
+  "interrupted_at_turn",
   "turns_after_delivery",
   "deadline_turn",
   "cleared_finish_gate",
@@ -2577,6 +2579,8 @@ function validateRecord(record) {
         checkNullableNumber(r.expected_within_turns, 1, Number.MAX_SAFE_INTEGER, true, `${rp}.expected_within_turns`, issues);
       if (Object.hasOwn(r, "observed_at_turn"))
         checkNullableNumber(r.observed_at_turn, 0, Number.MAX_SAFE_INTEGER, true, `${rp}.observed_at_turn`, issues);
+      if (Object.hasOwn(r, "interrupted_at_turn"))
+        checkNullableNumber(r.interrupted_at_turn, 0, Number.MAX_SAFE_INTEGER, true, `${rp}.interrupted_at_turn`, issues);
       if (Object.hasOwn(r, "turns_after_delivery"))
         checkNullableNumber(r.turns_after_delivery, 0, Number.MAX_SAFE_INTEGER, true, `${rp}.turns_after_delivery`, issues);
       if (Object.hasOwn(r, "deadline_turn"))
@@ -9142,7 +9146,8 @@ function captureStackObservations({
 }
 
 // @modulator/src/adapters/pi/isolated-review.mjs
-var DEFAULT_GIT_TIMEOUT_MS2 = 1e4;
+var COPY_TIMEOUT_MS = 60000;
+var STATUS_TIMEOUT_MS = 1e4;
 var DEFAULT_GIT_MAX_BUFFER2 = 8 * 1024 * 1024;
 var REVIEW_OPT_OUT_REASON = "Additional review calls disabled by configuration";
 function runGit2(cwd, args, options = {}) {
@@ -9150,7 +9155,7 @@ function runGit2(cwd, args, options = {}) {
     cwd,
     env: options.env,
     encoding: options.binary ? "buffer" : "utf8",
-    timeout: options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS2,
+    timeout: options.timeoutMs,
     maxBuffer: options.maxBuffer ?? DEFAULT_GIT_MAX_BUFFER2,
     input: options.input,
     stdio: [options.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"]
@@ -9198,15 +9203,17 @@ function createIsolatedWorkspace({
   sessionId = "session",
   baseSha = null,
   preferWorktree = true,
-  timeoutMs = DEFAULT_GIT_TIMEOUT_MS2
+  timeoutMs = COPY_TIMEOUT_MS
 }) {
+  const deadline = Date.now() + timeoutMs;
+  const run = (dir, args, options) => runGit2(dir, args, { ...options, timeoutMs: Math.max(1, deadline - Date.now()) });
   const absCwd = realpathSync4.native(cwd);
-  const observation = captureGitObservation(absCwd, { timeoutMs });
+  const observation = captureGitObservation(absCwd, { timeoutMs: Math.min(timeoutMs, STATUS_TIMEOUT_MS) });
   const git = observation.git;
   if (!git && observation.missing === "git_status_failed") {
     throw new Error("Cannot enumerate builder changes");
   }
-  const root = git ? runGit2(absCwd, ["rev-parse", "--show-toplevel"], { timeoutMs }).replace(/\n$/, "") : absCwd;
+  const root = git ? run(absCwd, ["rev-parse", "--show-toplevel"]).replace(/\n$/, "") : absCwd;
   const baseDir = resolveExternalBaseDir(scratchDir, root, "reviews");
   const containerPath = mkdtempSync(join6(baseDir, sanitizeSegment(sessionId) + "-"));
   const cleanup = () => rmSync(containerPath, { recursive: true, force: true });
@@ -9218,20 +9225,20 @@ function createIsolatedWorkspace({
       const base = baseSha ?? git.head_sha;
       const repo = join6(containerPath, "repo.git");
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
-      runGit2(containerPath, ["init", "--bare", "--template=", repo], { timeoutMs, env });
-      runGit2(repo, ["config", "core.autocrlf", "false"], { timeoutMs, env });
-      runGit2(repo, ["-c", "protocol.version=2", "fetch", "--no-tags", "--depth=1", root, base], { timeoutMs, env });
-      runGit2(repo, ["worktree", "add", "--detach", workspace, base], { timeoutMs, env });
-      const patch = runGit2(root, [
+      run(containerPath, ["init", "--bare", "--template=", repo], { env });
+      run(repo, ["config", "core.autocrlf", "false"], { env });
+      run(repo, ["-c", "protocol.version=2", "fetch", "--no-tags", "--depth=1", root, base], { env });
+      run(repo, ["worktree", "add", "--detach", workspace, base], { env });
+      const patch = run(root, [
         "diff",
         "--no-ext-diff",
         "--no-textconv",
         "--binary",
         base,
         "--"
-      ], { timeoutMs, binary: true });
+      ], { binary: true });
       if (patch.length) {
-        runGit2(workspace, ["apply", "--whitespace=nowarn"], { timeoutMs, env, input: patch });
+        run(workspace, ["apply", "--whitespace=nowarn"], { env, input: patch });
       }
       const links = [];
       for (const path of git.untracked_files) {
@@ -9250,11 +9257,11 @@ function createIsolatedWorkspace({
         }
       }
       omittedLinks = removeOutsideLinks(workspace, links);
-      runGit2(workspace, ["add", "--intent-to-add", "--all", "--force"], { timeoutMs, env });
+      run(workspace, ["add", "--intent-to-add", "--all", "--force"], { env });
     } else {
       const projectPaths = new Set(["", "."]);
       if (git) {
-        const tracked = runGit2(root, ["ls-files", "-z"], { timeoutMs }).split("\x00");
+        const tracked = run(root, ["ls-files", "-z"]).split("\x00");
         for (const file of [...tracked, ...git.untracked_files]) {
           for (let path = file;!projectPaths.has(path); path = posix8.dirname(path)) {
             projectPaths.add(path);
@@ -13011,7 +13018,9 @@ function readHeadLog(cwd, limit) {
   }
 }
 function markHead(cwd) {
-  return { head: readHead(cwd), entry: readHeadLog(cwd, 1)[0] ?? null };
+  const read3 = () => ({ head: readHead(cwd), entry: readHeadLog(cwd, 1)[0] ?? null });
+  const mark = read3();
+  return mark.head && mark.entry ? mark : read3();
 }
 function commitsSince(cwd, mark, head) {
   if (!mark.head)
@@ -13132,17 +13141,19 @@ function parseModelJson(text) {
     return JSON.parse(repaired);
   }
 }
+var THINKING_PREFIX = /^[\s\S]*<\/think(?::[^>]*)?>/;
 function parseFinalMessage(message) {
   if (message.stopReason !== "stop" || !Array.isArray(message.content) || message.content.some((b) => b?.type === "toolCall"))
     return null;
   const text = message.content.filter((b) => b?.type === "text").map((b) => b.text).join(`
 `).trim();
-  const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text);
-  try {
-    return parseModelJson(fence?.[1] ?? text);
-  } catch {
-    return null;
+  for (const answer of [text, text.replace(THINKING_PREFIX, "").trim()]) {
+    const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(answer);
+    try {
+      return parseModelJson(fence?.[1] ?? answer);
+    } catch {}
   }
+  return null;
 }
 function parseReviewVerdict(message) {
   const result = message?.role === "assistant" ? parseFinalMessage(message) : message?.role === "toolResult" && message.toolName === "modulator_complete_review" && !message.isError && message.details?.ok === true ? message.details : null;
@@ -13179,6 +13190,7 @@ var WITNESS_MARK = "[modulator witness]";
 var WITNESS_REPLAY_MARK = "[modulator witness: replay]";
 var CLOSING = "Verify each observation against the specification, fix any genuine defect, and leave code that already follows the specification as it is. Do not modify the witness files.";
 var DEFAULT_SEARCH_TIMEOUT_MS = 10 * 60000;
+var MAX_WITNESSES = 3;
 var MAX_PROBE_BYTES = 256 * 1024;
 var execFileAsync = promisify(execFile);
 var POSIX = process.platform !== "win32";
@@ -13236,6 +13248,87 @@ var RE_INVALID_PROBE = new RegExp([
   "^# command-line-arguments$",
   "command not found"
 ].join("|"), "m");
+var RE_STILL_BUILDING = /^\s*(?:Compiling|Building|Checking|Downloading|Downloaded|Updating|Fetching|Blocking)\b[^\n]*$/;
+function classifyProbe({ launchError, code: code2, timedOut, output }) {
+  if (launchError !== undefined)
+    return "probe-invalid";
+  if (timedOut)
+    return RE_STILL_BUILDING.test(output.trimEnd().split(`
+`).at(-1)) ? "probe-invalid" : "timeout";
+  if (code2 === 0)
+    return "passed";
+  return code2 === 126 || code2 === 127 || RE_INVALID_PROBE.test(output) ? "probe-invalid" : "failed";
+}
+function searchPrompt({ task, witnessDir }) {
+  return [
+    "An engineer implemented the task at the end of this message. This repository is a disposable copy of their work. The implementation is everything that differs from HEAD: see `git status --short` and `git diff HEAD`.",
+    "You are an independent adversarial verification engineer. Your only goal is to find out whether the implementation concretely violates the task. Do not fix it.",
+    [
+      "1. Read the task, every changed or added file, and the code they work with.",
+      "2. Hunt for concrete violations that the author's own tests often miss:",
+      "   - Exact specified values and errors, null, empty or missing values, and cases that must be refused.",
+      "   - Boundary limits, ordering, and how several rules combine.",
+      "   - Faults, retries, cancellation, cleanup, and whether asynchronous work ends.",
+      "   - Path and input checks, immutability, and state that must stay consistent over repeated operations.",
+      `3. For each suspected violation write one small, self-contained probe, ${MAX_WITNESSES} at most, in the language and with the test runner or interpreter that this repository already uses. Save it in ${JSON.stringify(witnessDir)}. If it must be inside the repository to import code or to run, copy it to a new path there too, and give that path as rel_dest. Use no absolute paths, no network, and no other helper files.`,
+      "4. Run each probe from the root of the repository. Keep it only if it compiles and loads cleanly, ends within a minute, and fails on an assertion that an explicit requirement of the task supports. Do not assert illustrative examples or internal details that the task does not specify. Drop every probe that passes or cannot run.",
+      '5. If the implementation follows the task, keep no probe and return {"witnesses": []}. That is a normal result.'
+    ].join(`
+`),
+    `Finish with JSON only:
+{"witnesses": [{"file": "path of the saved probe", "rel_dest": "new path in the repository where it must be to run, or an empty string", "run_cmd": "shell command, run from the root of the repository", "section": "section of the specification, or an empty string", "spec_quote": "short exact quote of the requirement", "summary": "what happens instead of what is required"}]}`,
+    `<task>
+${task}
+</task>`
+  ].join(`
+
+`);
+}
+function jsonObjectAt(text, start) {
+  let depth = 0;
+  let quoted = false;
+  for (let i = start;i < text.length; i += 1) {
+    const char = text[i];
+    if (quoted) {
+      if (char === "\\")
+        i += 1;
+      else if (char === '"')
+        quoted = false;
+    } else if (char === '"')
+      quoted = true;
+    else if (char === "{")
+      depth += 1;
+    else if (char === "}" && (depth -= 1) === 0) {
+      try {
+        return JSON.parse(text.slice(start, i + 1));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+function parseWitnessReply(message) {
+  if (message?.role !== "assistant" || message.stopReason !== "stop" || !Array.isArray(message.content))
+    return null;
+  const text = message.content.filter((block) => block?.type === "text").map((block) => block.text).join(`
+`);
+  for (const { index } of text.matchAll(/\{\s*"witnesses"\s*:/g)) {
+    const listed = jsonObjectAt(text, index)?.witnesses;
+    if (!Array.isArray(listed))
+      continue;
+    const field = (witness, name) => typeof witness[name] === "string" ? witness[name].trim() : "";
+    return listed.filter((witness) => witness && typeof witness === "object").map((witness) => ({
+      file: field(witness, "file"),
+      relDest: field(witness, "rel_dest"),
+      runCmd: field(witness, "run_cmd"),
+      section: field(witness, "section"),
+      quote: field(witness, "spec_quote"),
+      summary: field(witness, "summary")
+    })).filter((witness) => witness.file && witness.runCmd).slice(0, MAX_WITNESSES);
+  }
+  return null;
+}
 function oneLine2(text, max) {
   return clipText(text.replace(/\s+/g, " ").replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim(), max);
 }
@@ -15828,6 +15921,12 @@ function parseDetectorOutcome(raw) {
   }
   return { matched: false, unknown: false, unmeasured: false, detail: null };
 }
+function markInterrupted(rec, reasons, turn) {
+  if (!hasInterruptingReason(rec.trace) && rec.response.status !== "unknown") {
+    rec.response.interrupted_at_turn = turn;
+  }
+  mergeTraceIncompleteReasons(rec.trace, reasons);
+}
 function updateLinkedRecords(obligation, recordStore, saveRecord, mutator) {
   for (const recordId of obligation.linkedRecordIds) {
     const rec = recordStore.get(recordId);
@@ -16135,7 +16234,7 @@ function evaluateObligationsForEvent({
         reasons.push("missing_observations");
       obl.sawUnknown ||= hasMissingObs;
       updateLinkedRecords(obl, recordStore, saveRecord, (rec) => {
-        mergeTraceIncompleteReasons(rec.trace, reasons);
+        markInterrupted(rec, reasons, event.turn);
         rec.response.status = obl.sawUnknown ? "unknown" : "incomplete";
         rec.response.cleared_finish_gate = false;
         rec.response.detail = hasMissingObs ? `Missing observations (${missingObs.join(", ")}).` : `Check interrupted at turn ${event.turn} (${reasons.join(", ")}).`;
@@ -16231,7 +16330,7 @@ function finalizeObligationsOnFinish({
       continue;
     updateLinkedRecords(obl, recordStore, saveRecord, (rec) => {
       if (traceReasons.length > 0) {
-        mergeTraceIncompleteReasons(rec.trace, traceReasons);
+        markInterrupted(rec, traceReasons, event.turn);
         const useUnknown = hasMissingObs || obl.sawUnknown;
         rec.response.status = useUnknown ? "unknown" : "incomplete";
         rec.response.cleared_finish_gate = false;
@@ -16820,6 +16919,39 @@ function resolveYokedMessages({ session, event, observations, queue, rules, budg
   return outcomes;
 }
 
+// @modulator/src/core/micro.mjs
+import { createHash as createHash8 } from "node:crypto";
+function checkMicroPlan(plan, resolvedRules) {
+  if (typeof plan?.seed !== "string" || !plan.seed || !plan.rules || typeof plan.rules !== "object") {
+    throw new TypeError("microRandomize needs a seed and a rules object");
+  }
+  for (const [id, { arms, limit }] of Object.entries(plan.rules)) {
+    const rule = resolvedRules.find((r) => r.rule.id === id)?.rule;
+    if (!rule)
+      throw new Error(`microRandomize: rule "${id}" is not active`);
+    if (rule.when.event !== "tool_result" || !rule.do.tell || !rule.expect || rule.if_ignored) {
+      throw new Error(`microRandomize: rule "${id}" must be a tool_result reminder with an expectation and no escalation`);
+    }
+    if (!Number.isSafeInteger(rule.expect.within_turns) || rule.expect.within_turns < 1) {
+      throw new Error(`microRandomize: rule "${id}" needs a positive expect.within_turns`);
+    }
+    const values = Object.values(arms ?? {});
+    if (values.length < 2 || values.some((v) => v !== null && v !== true && (typeof v !== "string" || !v))) {
+      throw new Error(`microRandomize: rule "${id}" needs at least two arms, each null, true or a text`);
+    }
+    const count = (value) => Number.isSafeInteger(value) && value >= 0;
+    if (limit !== undefined && !(limit && Object.entries(limit).every(([key, value]) => ["per_session", "cooldown_turns"].includes(key) && count(value)))) {
+      throw new Error(`microRandomize: rule "${id}" has an invalid limit`);
+    }
+  }
+  return plan;
+}
+function microArm(plan, sessionId, ruleId, seq) {
+  const names = Object.keys(plan.rules[ruleId].arms);
+  const draw = createHash8("sha256").update([plan.seed, sessionId, ruleId, seq].join("\x00")).digest().readUInt32BE(0);
+  return names[Math.floor(draw / 2 ** 32 * names.length)];
+}
+
 // @modulator/src/core/engine.mjs
 var ENGINE_VERSION = ENGINE_CONTRACT_VERSION;
 var VALID_ENGINE_MODES = new Set(["active", "silent", "off", "replay"]);
@@ -17070,6 +17202,7 @@ function createEngine({
   silentRuleIds = [],
   modelProfiles = [],
   timingStudy = null,
+  microRandomize = null,
   recordSink = null
 } = {}) {
   if (mode !== undefined && !VALID_ENGINE_MODES.has(mode)) {
@@ -17097,7 +17230,13 @@ function createEngine({
 - ${activation.errors.join(`
 - `)}`);
   }
-  const rules = timingStudy ? timingRules(activation.activeRules, timingStudy.arm === "t2-live-facts") : activation.activeRules;
+  if (microRandomize && timingStudy)
+    throw new Error("microRandomize cannot run inside a timing study");
+  const microRules = microRandomize && checkMicroPlan(microRandomize, activation.activeRules).rules;
+  if (microRules && silentRuleIds.some((id) => microRules[id]))
+    throw new Error("microRandomize cannot draw a silent rule");
+  const withStudyLimit = (resolved) => microRules[resolved.rule.id]?.limit ? { ...resolved, rule: { ...resolved.rule, limit: { ...resolved.rule.limit, ...microRules[resolved.rule.id].limit } } } : resolved;
+  const rules = timingStudy ? timingRules(activation.activeRules, timingStudy.arm === "t2-live-facts") : microRules ? activation.activeRules.map(withStudyLimit) : activation.activeRules;
   const observeOnly = ["t0-none", "t1-upfront", "t4-yoked-reminder"].includes(timingStudy?.arm);
   const yokedRules = timingStudy?.arm === "t4-yoked-reminder" ? new Map(rules.map((r) => [r.rule.id, r])) : null;
   const { activeRules, observerRules } = normalizeSilentObserverRules({
@@ -17132,6 +17271,8 @@ function createEngine({
     for (const rec of selected.filter(isCompacted)) {
       const { rule_id: ruleId } = rec.opportunity;
       if (kept.some((other) => other.opportunity.rule_id === ruleId && isObserver(other) === isObserver(rec)))
+        continue;
+      if (microRules?.[ruleId])
         continue;
       (isObserver(rec) ? session.observerRuleState : session.ruleState).delete(ruleId);
     }
@@ -17249,6 +17390,8 @@ function createEngine({
     };
     if (obligationArmed) {
       response.expected_within_turns = expectedWithinTurns ?? null;
+      if (interrupted)
+        response.interrupted_at_turn = event.turn;
       if (deadlineTurn !== null && deadlineTurn !== undefined) {
         response.deadline_turn = deadlineTurn;
       }
@@ -17518,15 +17661,20 @@ function createEngine({
             continue;
           }
           const info = describeActionForRule(resolvedRule.rule, budgets);
-          const rendered = renderTemplateForEvent(info.template, event, trig.detectorFacts);
+          const studyArm = microRandomize?.rules[resolvedRule.rule.id] && event.type === "tool_result" ? microArm(microRandomize, event.session_id, resolvedRule.rule.id, event.seq) : undefined;
+          const arms = studyArm && microRandomize.rules[resolvedRule.rule.id].arms;
+          const shipped = renderTemplateForEvent(info.template, event, trig.detectorFacts);
+          const rendered = typeof arms?.[studyArm] === "string" ? renderTemplateForEvent(arms[studyArm], event, trig.detectorFacts) : shipped;
+          const armBytes = !arms ? rendered.bytes : Math.max(shipped.bytes, ...Object.values(arms).filter((text) => typeof text === "string").map((text) => renderTemplateForEvent(text, event, trig.detectorFacts).bytes));
           matchedCandidates.push({
             resolvedRule,
-            facts_unavailable: info.action_type === "tell" && rendered.empty,
+            ...studyArm ? { studyArm, withhold: arms[studyArm] === null } : {},
+            facts_unavailable: info.action_type === "tell" && shipped.empty,
             action_type: info.action_type,
             target: info.target,
             prompt_position: info.prompt_position,
             message: rendered.text,
-            proposed_bytes: rendered.bytes,
+            proposed_bytes: armBytes,
             transform: info.transform,
             transform_params: info.transform_params,
             obligation: null,
@@ -17636,6 +17784,11 @@ function createEngine({
         const { resolvedRule } = cand;
         const { rule } = resolvedRule;
         const recordId = boundedId("rec", event.session_id, ++recordCounter);
+        const drawn = cand.studyArm !== undefined && item.status === "selected";
+        const withheld = drawn && cand.withhold;
+        if (drawn) {
+          microRandomize.onAssign?.({ session_id: event.session_id, rule_id: rule.id, arm: cand.studyArm, turn: event.turn, seq: event.seq });
+        }
         if (cand.action_type === "review" && item.status === "selected") {
           session.pendingReview = { recordId, diffSha256: event.observations?.git?.review_sha256 ?? session.lastDiffSha256 };
         }
@@ -17677,8 +17830,8 @@ function createEngine({
           target: cand.target,
           promptPosition: cand.prompt_position,
           proposedBytes: cand.proposed_bytes,
-          decisionStatus: item.status,
-          suppressionReason: item.suppression_reason ?? null,
+          decisionStatus: withheld ? "suppressed" : item.status,
+          suppressionReason: withheld ? "study_withheld" : item.suppression_reason ?? null,
           supersededByRuleId: item.superseded_by_rule_id,
           budgetSlotConsumerRuleId: item.budget_slot_consumer_rule_id,
           combinedWithRuleIds: item.combined_with_rule_ids,
@@ -17690,7 +17843,7 @@ function createEngine({
         });
         saveActiveRec(rec);
         emittedRecords.push(structuredClone(rec));
-        if (item.status === "selected") {
+        if (item.status === "selected" && !withheld) {
           proposedActions.push({
             record_id: recordId,
             rule_id: rule.id,
@@ -17867,10 +18020,10 @@ function createEngine({
   };
 }
 // @modulator/src/transforms/normalize-tool-input.mjs
-import { createHash as createHash8 } from "node:crypto";
+import { createHash as createHash9 } from "node:crypto";
 var PATH_FIELDS = Object.freeze(["path", "file_path", "target_path", "cwd"]);
 function sha256Canonical(obj) {
-  return `sha256:${createHash8("sha256").update(canonicalJson(obj), "utf8").digest("hex")}`;
+  return `sha256:${createHash9("sha256").update(canonicalJson(obj), "utf8").digest("hex")}`;
 }
 function hasParentTraversal(pathStr) {
   const normalized = pathStr.replace(/\\/g, "/");
@@ -19114,7 +19267,7 @@ var TEAM_EXAMPLE_DETECTORS = Object.freeze([
 ]);
 
 // @modulator/src/detectors/universal-build.mjs
-import { createHash as createHash9 } from "node:crypto";
+import { createHash as createHash10 } from "node:crypto";
 var RE_READS_DIFF = /\bgit\b[^;&|\n]*\s(?:diff|show)\b/;
 function observedTestRevision(event) {
   if (hasMissingObservation(event, ["git"]))
@@ -19122,7 +19275,7 @@ function observedTestRevision(event) {
   const git = event?.observations?.git;
   if (git?.dirty !== false || git.diff_sha256)
     return git?.diff_sha256;
-  return git.head_sha ? "sha256:" + createHash9("sha256").update(git.head_sha).digest("hex") : null;
+  return git.head_sha ? "sha256:" + createHash10("sha256").update(git.head_sha).digest("hex") : null;
 }
 function currentTestRevisions(event) {
   const { ts_input_digest: ts, elixir_input_digest: elixir } = event.observations?.facts ?? {};
@@ -20210,7 +20363,7 @@ import { basename as basename4, dirname as dirname11, join as join14, resolve as
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // @modulator/src/packs/trust-store.mjs
-import { createHash as createHash10 } from "node:crypto";
+import { createHash as createHash11 } from "node:crypto";
 import { existsSync as existsSync3, readFileSync as readFileSync5 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import { isAbsolute as isAbsolute7, join as join13, resolve as resolve10 } from "node:path";
@@ -20314,7 +20467,7 @@ function boundedId2(prefix, ...parts) {
   const raw = [prefix, ...parts].join("-").replace(/[^A-Za-z0-9._:-]/g, "_");
   if (raw.length <= 128)
     return raw;
-  const hash = createHash10("sha256").update(JSON.stringify(parts)).digest("hex");
+  const hash = createHash11("sha256").update(JSON.stringify(parts)).digest("hex");
   return `${prefix}-${hash}`;
 }
 function createTrustAuditEntry({
@@ -22390,6 +22543,11 @@ function resolvePacks(packInputs, options = {}) {
       });
       continue;
     }
+    if (entry2.automatic && Object.hasOwn(options.disabledAutomaticRules ?? {}, ruleId)) {
+      builtInRules.push(ruleId);
+      explain.push({ ...baseEntry, status: "disabled", disabled_by: "adapter", reason: options.disabledAutomaticRules[ruleId] });
+      continue;
+    }
     const modelExcluded = rawModel && !matchesModelCondition(entry2.resolved.rule.when.model, rawModel);
     if (options.capabilities && (!modelExcluded || options.checkCapabilitiesBeforeModel)) {
       const capCheck = checkRuleCapabilities(entry2.resolved.rule, options.capabilities);
@@ -23371,6 +23529,18 @@ async function verdict(message) {
     return { refused: attempt.reason };
   return { verdict: review.verdict, summary: review.review_result.summary, findings: review.review_result.findings };
 }
+async function witnessTask(input) {
+  return searchPrompt(input);
+}
+async function witnesses(text) {
+  return parseWitnessReply({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] });
+}
+async function judgeProbe(run) {
+  return classifyProbe(run);
+}
+async function witnessMessage({ total: total2, ...found }) {
+  return total2 ? formatReplayMessage(found, total2) : formatWitnessMessage(found);
+}
 async function shortenAt({ window, tokens }) {
   const at = compactAt(window, tokens);
   return Number.isFinite(at) ? Math.floor(at) : null;
@@ -23413,6 +23583,9 @@ function drain() {
   return seen;
 }
 export {
+  witnesses,
+  witnessTask,
+  witnessMessage,
   verdict,
   turnStart,
   turnEnd,
@@ -23424,6 +23597,7 @@ export {
   shorten,
   reviewed,
   messageEnd,
+  judgeProbe,
   finish,
   drain,
   checkDecision,

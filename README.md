@@ -23,6 +23,7 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 - [Decisions: Answer Now or Next Week](#decisions-answer-now-or-next-week)
 - [Run It in a Container](#run-it-in-a-container)
 - [Isolated Review](#isolated-review)
+- [Witness Check](#witness-check)
 - [Subagents](#subagents)
 - [Modulator's Rules](#modulators-rules)
 - [Options, Limits and Exit Codes](#options-limits-and-exit-codes)
@@ -225,6 +226,33 @@ The reviewer is told to stay in its copy, but it runs as the same user as the ag
 
 ---
 
+## Witness Check
+
+With `--witness`, another model tries to **prove** that the finished work breaks the spec. It must write a small program, a probe, that fails. An opinion is not enough.
+
+```sh
+factory-harness run ../spec.md --model tencent/hy4.1-flash --witness meta/muse-ember-1.1 --budget 2
+```
+
+It is off by default. This is what happens when the agent is done and its checks pass:
+
+1. **The witness searches.** It works in a private view of the checkout with the agent's changes, as a [subagent](#subagents) does. It writes at most three probes.
+2. **The harness runs each probe again** in a fresh view. A probe that passes, cannot start or would replace a file of the project is dropped.
+3. **The agent sees what still fails,** with the probe and its output. It decides: it repairs its work, or leaves it if the spec does not ask for what the probe expects.
+4. **The same probes run once more** after a repair. The agent hears one more time about those that still fail.
+
+- **It takes the place of the review.** Then `reviewed` is `false` and `review_model` is `null` in the result. To have both, also give `--review-model`. The review comes first, and repairs are reviewed again.
+- **Read `witness` in the result.** Its `outcome` is `none` (nothing found), `passed` (found and repaired), `failing` or `skipped` (not everything was checked). A run with a failing probe can still end as `finished`, because the probe can be wrong. `probes` says what each one expects.
+- **It cannot fail the run.** If it stops with an error or reaches a limit, `reason` says why. The outcome is then `skipped`, or `failing` if a probe had already failed.
+- **It costs money and time.** The search gets at most half of the money and half of the time that is left. A probe has 90 seconds, and one that does not end counts as failing.
+- **It searches once,** and again after a new message from you or a `resume`.
+
+Use a model from another family than the agent's: it is less likely to overlook the same things. Where [layers](#layers) are not possible, the harness copies `node_modules`, `.venv`, `venv`, `vendor`, `deps` and `_build`, so that probes can run. It copies no other files that Git ignores, such as `.env`.
+
+The witness and its probes run as the same user as the agent, with the same access to the network.
+
+---
+
 ## Subagents
 
 With `--subagents 3`, the agent can give up to three parts of the work away at once. It is **off by default**: we have not measured yet whether it makes runs better, faster or cheaper. A resumed run keeps this number.
@@ -278,9 +306,11 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | --- | --- | --- |
 | `--model <id>` | required | OpenRouter model ID or Pi model reference. `run` only. |
 | `--provider <slug>` | Pi's pin, or any | Provider that must serve the model. Repeat to allow several. `run` only. |
-| `--reasoning <effort>` | the model's default | Such as `low`, `medium` or `high`. Applies to both models. `run` only. |
+| `--reasoning <effort>` | the model's default | Such as `low`, `medium` or `high`. Applies to all models. `run` only. |
 | `--review-model <id>` | the same model | Model for the [review](#isolated-review). `run` only. |
 | `--review-provider <slug>` | Pi's pin, or any | Provider that must serve the review model. Repeat to allow several. `run` only. |
+| `--witness <id>` | off | Model for the [witness check](#witness-check). `run` only. |
+| `--witness-provider <slug>` | Pi's pin, or any | Provider that must serve the witness. Repeat to allow several. `run` only. |
 | `--stack <name>` | detected | Modulator stack pack. Repeat for several. `run` only. |
 | `--run-dir <folder>` | `~/.local/state/factory-harness/runs/<id>` | Where the run is saved. `run` only. |
 | `--answer <file>` | | The answer to the open request. `resume` only. |
@@ -298,7 +328,7 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 
 | Code | Outcome | What to do |
 | --- | --- | --- |
-| `0` | `finished` | Look at `reviewed` and `rejected_findings`, then at the changes. |
+| `0` | `finished` | Look at `reviewed`, `rejected_findings` and `witness`, then at the changes. |
 | `2` | `error` | Read the message on stderr. |
 | `3` | `blocked` | Read `reason`: a check still fails, a review finding is open, or nothing was changed. |
 | `4` | `out-of-budget` | Resume to give it more money or time. |

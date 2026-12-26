@@ -7,6 +7,9 @@ import { parseSession } from '@modulator/src/harness/saved-session.mjs';
 import { listFindings } from '@modulator/src/adapters/pi/isolated-review.mjs';
 import { captureGitObservation } from '@modulator/src/adapters/pi/observations.mjs';
 import { reviewFinishFields } from '@modulator/src/adapters/pi/spawn-review.mjs';
+import {
+  classifyProbe, formatReplayMessage, formatWitnessMessage, parseWitnessReply, searchPrompt,
+} from '@modulator/src/adapters/pi/witness.mjs';
 import { checkRequest } from '@decision-requests/src/request.mjs';
 
 let session = null;
@@ -124,6 +127,22 @@ export async function verdict(message) {
   const attempt = await session.controller.onFinishAttempt({ finish_kind: 'review_verdict', signal: signal(), ...review });
   if (attempt.refused) return { refused: attempt.reason };
   return { verdict: review.verdict, summary: review.review_result.summary, findings: review.review_result.findings };
+}
+
+/** What the witness is asked to do. It saves its probes in `witnessDir`. */
+export async function witnessTask(input) { return searchPrompt(input); }
+
+/** The probes that a witness names in its reply, or null if it is not such a reply. */
+export async function witnesses(text) {
+  return parseWitnessReply({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text }] });
+}
+
+/** What one run of a probe says: `passed`, `probe-invalid`, `failed` or `timeout`. */
+export async function judgeProbe(run) { return classifyProbe(run); }
+
+/** Tell the builder which probes fail. `total` is how many ran again after a repair. */
+export async function witnessMessage({ total, ...found }) {
+  return total ? formatReplayMessage(found, total) : formatWitnessMessage(found);
 }
 
 /** The context size at which to shorten the conversation, or null without a known window. */

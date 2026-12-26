@@ -22,6 +22,7 @@ stdout <- events  <─┘        │                └─> Modulator's rule eng
 | `src/tools.rs`, `src/process.rs` | Tools, and every program that the harness starts |
 | `src/layer.rs` | Mounts a private layer over the checkout for a subagent |
 | `src/subagents.rs` | Starts subagents and merges their changes |
+| `src/witness.rs` | Lets another model look for failures, and runs its probes |
 | `src/workspace.rs` | Saves, restores, copies and merges the files in the checkout |
 | `src/engine.rs`, `engine/` | Modulator and the decision-request checker |
 
@@ -50,6 +51,20 @@ The copy is a new repository made from the saved files. It borrows the Git objec
 Modulator compares the agent's checkout before and after a review. The harness also checks the final saved HEAD and tree against the last review copy. A run cannot finish with different files.
 
 A review is not resumed. If the process stops during one, the agent reports again. The harness counts every review start across resumes and blocks a fourth attempt.
+
+## Proving a mistake
+
+A review ends with an opinion. A witness must show a program that fails, so the harness can check the claim itself. It runs each probe again in a layer or copy that nothing has used, because in the witness's own files the probe could fail for another reason.
+
+The witness is started like a subagent, with its own process, log and part of the budget. Its starting commit is that of the run, so everything the agent did shows as a change. Nothing that it writes is merged. The harness takes only the text of its probes, and reads it as the shell user.
+
+Modulator writes the task of the witness, reads its reply, decides what one run of a probe means and words the message to the agent. The harness does the rest: Modulator's own version starts Pi and copies the project, and neither is here.
+
+The probes stay in memory and are written again before each run, so a changed or deleted file cannot make one pass. A failure stays in the result until that probe has passed. If it can no longer run, for example because the agent deleted a script that it calls, the outcome is `skipped` and not `passed`.
+
+In a copy, the harness replaces the path of the checkout in the task and in the probes. It cannot tell a path from a route with the same text, such as `/app/users` with a checkout at `/app`. Layers do not have this problem, because the path stays the same. A Python package that is installed in editable mode still leads to the checkout, which has the same files at that time. So Python writes no bytecode there.
+
+The probes are not kept for a resume. A resumed run lets the witness search again, because the work has probably changed.
 
 ## Subagents
 
@@ -86,7 +101,7 @@ A mistake in a shim could make a rule stay silent. One test therefore replays th
 | Risk | Protection |
 | --- | --- |
 | The agent reports unchecked work as done | Modulator's finish checks. A check that stays open ends the run as `blocked`. |
-| The agent reports wrong work as done | A fresh session reviews a copy. Open findings end the run as `blocked`. |
+| The agent reports wrong work as done | A fresh session reviews a copy. Open findings end the run as `blocked`. With `--witness`, another model must prove its findings instead. |
 | The agent reads the API key | It is not in the environment of commands. With `--shell-user`, the agent runs as a user who cannot read it anywhere. |
 | The agent answers its own request | Commands arrive only on the harness's stdin. There is no socket or port. |
 | The agent leaves programs running | Each command has its own process group, which is killed on timeout, on `abort` and at the end. A program that starts its own session can escape, so the container must end too. |

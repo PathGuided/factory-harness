@@ -156,10 +156,12 @@ impl Workspace {
         const COPY: &str = r#"set -e
             objects=$(git rev-parse --path-format=absolute --git-path objects)
             shallow=$(git rev-parse --path-format=absolute --git-path shallow)
+            exclude=$(git rev-parse --path-format=absolute --git-path info/exclude)
             git init -q --template= --object-format="$(git rev-parse --show-object-format)" "$1"
             cd "$1"
             printf '%s\n' "$objects" > .git/objects/info/alternates
             if [ -s "$shallow" ]; then cp "$shallow" .git/shallow; fi
+            if [ -s "$exclude" ]; then mkdir -p .git/info; cp "$exclude" .git/info/exclude; fi
             git update-ref --no-deref HEAD "$2"
             git read-tree --reset -u "$3"
             git reset -q --mixed "$2"
@@ -178,8 +180,8 @@ impl Workspace {
         }
     }
 
-    /// Give an empty layer over the checkout its own Git data. `snapshot` was just saved, and
-    /// is its starting commit. The files come from the checkout.
+    /// Give an empty layer over the checkout its own Git data, with the `HEAD` of `snapshot`,
+    /// which was just saved. The files come from the checkout.
     pub fn layer(&self, snapshot: &Snapshot, path: &Path) -> Result<(), String> {
         const LAYER: &str = r#"set -e
             at() { git rev-parse --path-format=absolute --git-path "$1"; }
@@ -193,7 +195,7 @@ impl Workspace {
             git update-ref --no-deref HEAD "$2"
             # With the times of the files in it, Git need not read them all again.
             cp -p "$3" .git/index
-            [ "$(git write-tree 2>/dev/null)" = "$(git rev-parse "$2^{tree}")" ] || git read-tree "$2""#;
+            [ "$(git write-tree 2>/dev/null)" = "$(git rev-parse "$2^{tree}")" ] || git read-tree -m "$2" || git read-tree "$2""#;
         let failed = |problem: String| format!("Cannot prepare the layer: {problem}");
         let checkout = std::fs::metadata(&self.root).map_err(|error| failed(error.to_string()))?;
         std::fs::create_dir(layer::work(path))
@@ -203,13 +205,7 @@ impl Workspace {
             .and_then(|()| std::os::unix::fs::chown(path, Some(checkout.uid()), Some(checkout.gid())))
             .map_err(|error| failed(error.to_string()))?;
         let mut command = self.identity.command("sh");
-        command
-            .current_dir(&self.root)
-            .args(["-c", LAYER, "sh"])
-            .arg(path)
-            .arg(&snapshot.commit)
-            .arg(self.index())
-            .arg(layer::objects(path));
+        command.current_dir(&self.root).args(["-c", LAYER, "sh"]).arg(path).arg(&snapshot.head).arg(self.index()).arg(layer::objects(path));
         match process::run(command, None, GIT_TIMEOUT) {
             Ok(run) if run.code == 0 => {}
             Ok(run) => return Err(failed(run.stderr.trim().into())),
@@ -225,6 +221,33 @@ impl Workspace {
             }
         }
         Ok(())
+    }
+
+    /// Copy installed dependencies into a copy of the checkout, for programs that must run there.
+    /// Nothing else that Git ignores goes with them, because it can hold secrets, such as `.env`.
+    /// Build output can be very large, so it is copied only if the file system can share the data.
+    pub fn copy_dependencies(&self, path: &Path) -> std::process::Command {
+        const COPY: &str = r#"
+            shares= copy="cp -RpH"
+            if [ "$(uname)" = Darwin ]; then
+                shares=yes copy="cp -RpcH"
+            elif cp --reflink=always "$(git rev-parse --git-path index)" "$1/.git/factory-shares" 2>/dev/null; then
+                shares=yes copy="cp -RpH --reflink=auto"
+            fi
+            git ls-files --others --ignored --exclude-standard --directory -z | while IFS= read -r -d '' name; do
+                name=${name%/}
+                case "${name##*/}" in
+                    node_modules | .venv | venv | vendor | deps | _build) ;;
+                    target) [ "$shares" ] || continue ;;
+                    *) continue ;;
+                esac
+                # It can also be a link to the folder of another checkout, which the copy must not change.
+                { [ -d "$name" ] && [ ! -e "$1/$name" ]; } || continue
+                mkdir -p "$(dirname "$1/$name")" && $copy "$name" "$1/$name" || exit 1
+            done"#;
+        let mut command = self.identity.command("bash");
+        command.current_dir(&self.root).args(["-o", "pipefail", "-c", COPY, "bash"]).arg(path);
+        command
     }
 
     pub fn objects(&self) -> Result<PathBuf, String> {
