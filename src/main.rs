@@ -1,4 +1,5 @@
 //! factory-harness: a coding agent for unattended work, with Modulator built in.
+mod checks;
 mod control;
 mod engine;
 mod layer;
@@ -71,6 +72,9 @@ enum Task {
         /// OpenRouter provider slug that must serve the second look. Repeat to allow several
         #[arg(long, requires = "second_look")]
         second_look_provider: Vec<String>,
+        /// A verification plan. The harness runs its checks itself, and they must pass
+        #[arg(long)]
+        checks: Option<PathBuf>,
         /// Modulator stack pack to turn on. Repeat for several
         #[arg(long)]
         stack: Vec<String>,
@@ -223,6 +227,7 @@ fn main() {
                 witness_provider,
                 second_look,
                 second_look_provider,
+                checks,
                 stack,
                 run_dir,
                 options,
@@ -235,7 +240,7 @@ fn main() {
                     witness: witness.map(|id| resolve(&id, witness_provider)).transpose()?,
                     second_look: second_look.map(|id| resolve(&id, second_look_provider)).transpose()?,
                 };
-                start(&spec, models, stack, run_dir, *options).await
+                start(&spec, models, checks.as_deref(), stack, run_dir, *options).await
             }
             Task::Resume { run_dir, answer, message, options } => resume(&run_dir, answer.as_deref(), message, options).await,
             Task::FileTool | Task::InLayer { .. } | Task::InShell { .. } | Task::CheckLayer { .. } => unreachable!("handled above"),
@@ -322,6 +327,7 @@ fn cwd() -> Result<PathBuf, String> {
 async fn start(
     spec: &Path,
     Models { model, review, witness, second_look }: Models,
+    checks: Option<&Path>,
     stacks: Vec<String>,
     run_dir: Option<PathBuf>,
     options: Options,
@@ -331,6 +337,7 @@ async fn start(
     if task.trim().is_empty() {
         return Err(format!("{} is empty.", spec.display()));
     }
+    let checks = checks.map(checks::read_plan).transpose()?.unwrap_or_default();
     let time = humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string().replace(':', "-");
     let run_id = format!("{}-{}", time.trim_end_matches('Z'), &engine::uuid()[..8]);
     let workspace = Workspace::open(&cwd()?, identity, &run_id)?;
@@ -372,12 +379,13 @@ async fn start(
         "format": saved::FORMAT, "run_id": run_id, "version": env!("CARGO_PKG_VERSION"), "engine": engine::versions(),
         "run_dir": run_dir, "cwd": workspace.root, "start_commit": start_commit,
         "model": name(&model), "review_model": self_review.then(|| name(&review_model)), "witness_model": witness.as_ref().map(name),
-        "second_look_model": second_look.as_ref().map(name), "stacks": stacks, "task": task,
+        "second_look_model": second_look.as_ref().map(name), "checks": checks, "stacks": stacks, "task": task,
         "max_subagents": limits.subagents,
     });
     let started = format!("run {run_id} saves to {}", run_dir.display());
     let saved = Saved {
         run_id,
+        cwd: workspace.root.clone(),
         task: task.clone(),
         model,
         review_model,
@@ -385,6 +393,8 @@ async fn start(
         witness_model: witness,
         second_look_model: second_look,
         second_look_used: false,
+        checks,
+        check_results: Default::default(),
         stacks,
         start_commit,
         messages: vec![],
@@ -435,6 +445,10 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         None => None,
     };
     let workspace = Workspace::open(&cwd()?, identity, &saved.run_id)?;
+    for check in &mut saved.checks {
+        // A command must not reach the first checkout from a new clone.
+        check["command"] = json!(subagents::move_path(check["command"].as_str().unwrap_or(""), &saved.cwd, &workspace.root));
+    }
     // The witness and the second look are looked up when they start. Without them the work can still finish.
     let (client, offers) = connect(&saved.model, &saved.review_model, [None, None]).await?;
 
@@ -603,6 +617,7 @@ fn assemble(
         review_offer,
         witness: saved.witness_model.map(witness::Witness::new),
         second_look: saved.second_look_model.map(|model| SecondLook { model, used: saved.second_look_used, result: Value::Null }),
+        checks: (!saved.checks.is_empty()).then(|| checks::Checks::new(saved.checks, saved.check_results)),
         stacks: saved.stacks,
         workspace,
         identity,

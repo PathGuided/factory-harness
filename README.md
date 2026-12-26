@@ -22,6 +22,7 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 - [Watch and Steer a Run](#watch-and-steer-a-run)
 - [Decisions: Answer Now or Next Week](#decisions-answer-now-or-next-week)
 - [Run It in a Container](#run-it-in-a-container)
+- [Required Checks](#required-checks)
 - [Isolated Review](#isolated-review)
 - [Witness Check](#witness-check)
 - [Second Look](#second-look)
@@ -204,6 +205,37 @@ A [review](#isolated-review) of 80 tool calls adds about 8 MB while it runs. It 
 
 ---
 
+## Required Checks
+
+An agent can say that the tests pass when they did not run, or ran before its last change. With `--checks`, the harness runs the checks that you name itself, and the run finishes only when they all pass on the final files.
+
+```sh
+factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --checks ../plan.json --budget 2
+```
+
+A plan needs a list `gates`. Each one has an `id` and a `command`, which passes with exit code `0`:
+
+```json
+{ "gates": [
+  { "id": "EV-1", "title": "Another account is refused", "command": "node --test test/export.test.mjs", "timeout": 120 },
+  { "id": "EV-2", "title": "Everything still works", "command": "npm test" }
+] }
+```
+
+This is part of the format of [Verification Planning](https://github.com/PathGuided/verification-planning), so a full plan works too. It also names what each check should prove.
+
+- **Checks run before the agent starts.** So the agent knows which ones fail already. In the result, `before` shows this. A check that failed before the change and passes after it says more than one that always passed.
+- **They run again when the agent is done,** before the review. If one fails, the agent gets its output and continues. A result counts only for exactly the files it ran on, so changed files need new results. This includes files that a background program changes while a check runs.
+- **They cost time, not money.** They count toward `--minutes` and run one after another. Without a `timeout`, a check can take all the time that is left.
+- **Each one gets fresh files.** It runs in a private layer or a copy, as [subagents](#subagents) do, so nothing that it writes reaches your checkout or another check. A copy has installed dependencies, but no other files that Git ignores.
+- **Some gates do not run.** The harness leaves out those with `"required": false`, without a command, or with a `phase` other than `merge`. The result lists them as `not-run`.
+- **The plan cannot change during a run.** The agent cannot edit it, and `resume` uses the same one. But the agent can change the tests that a command runs, so look at those changes.
+- **After a `resume`,** a result of the plan still counts if the files are the same. This is different for the commands that the agent ran on its own: it must run those again.
+
+**Read `checks` in the result.** It has the `status`, exit code and time of every check. The events also have the output, and the ID of the files that it ran on.
+
+---
+
 ## Isolated Review
 
 When the agent says it is done and its checks pass, a second session reviews the work before the run can finish.
@@ -333,6 +365,7 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `--witness-provider <slug>` | Pi's pin, or any | Provider that must serve the witness. Repeat to allow several. `run` only. |
 | `--second-look <id>` | off | Model for the [second look](#second-look). `run` only. |
 | `--second-look-provider <slug>` | Pi's pin, or any | Provider that must serve the second look model. Repeat to allow several. `run` only. |
+| `--checks <file>` | off | Plan with [required checks](#required-checks). `run` only. |
 | `--stack <name>` | detected | Modulator stack pack. Repeat for several. `run` only. |
 | `--run-dir <folder>` | `~/.local/state/factory-harness/runs/<id>` | Where the run is saved. `run` only. |
 | `--answer <file>` | | The answer to the open request. `resume` only. |
@@ -350,7 +383,7 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 
 | Code | Outcome | What to do |
 | --- | --- | --- |
-| `0` | `finished` | Look at `reviewed`, `rejected_findings`, `witness` and `second_look`, then at the changes. |
+| `0` | `finished` | Look at `checks`, `reviewed`, `rejected_findings`, `witness` and `second_look`, then at the changes. |
 | `2` | `error` | Read the message on stderr. |
 | `3` | `blocked` | Read `reason`: a check still fails, a review finding is open, or nothing was changed. |
 | `4` | `out-of-budget` | Resume to give it more money or time. |

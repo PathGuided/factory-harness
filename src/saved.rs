@@ -1,9 +1,10 @@
 //! What an event log says about a run. `resume` continues from this.
+use crate::checks::Results;
 use crate::openrouter::Model;
 use crate::workspace::Snapshot;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const FORMAT: u64 = 1;
 
@@ -26,6 +27,8 @@ pub struct Pending {
 #[derive(Debug)]
 pub struct Saved {
     pub run_id: String,
+    /// The checkout in which the run started.
+    pub cwd: PathBuf,
     pub task: String,
     pub model: Model,
     pub review_model: Model,
@@ -33,6 +36,9 @@ pub struct Saved {
     pub self_review: bool,
     pub witness_model: Option<Model>,
     pub second_look_model: Option<Model>,
+    /// The required checks of the plan, and what is known about them.
+    pub checks: Vec<Value>,
+    pub check_results: HashMap<String, Results>,
     pub stacks: Vec<String>,
     pub start_commit: String,
     /// Every message of the run. Modulator rebuilds its state from them.
@@ -76,6 +82,7 @@ impl Saved {
         };
         let mut saved = Self {
             run_id: text(&start["run_id"]),
+            cwd: text(&start["cwd"]).into(),
             task: text(&start["task"]),
             stacks: texts(&start["stacks"]),
             start_commit: text(&start["start_commit"]),
@@ -85,6 +92,8 @@ impl Saved {
             self_review: start.get("review_model").is_none_or(Value::is_object),
             witness_model: start["witness_model"].is_object().then(|| model(&start["witness_model"])),
             second_look_model: start["second_look_model"].is_object().then(|| model(&start["second_look_model"])),
+            checks: start["checks"].as_array().cloned().unwrap_or_default(),
+            check_results: HashMap::new(),
             messages: vec![],
             conversation: vec![],
             instructions: vec![],
@@ -148,6 +157,10 @@ impl Saved {
                 "second_look" => {
                     saved.second_look_used = true;
                     saved.total_cost += event["cost_usd"].as_f64().unwrap_or(0.);
+                }
+                "check" => {
+                    let results = saved.check_results.entry(text(&event["id"])).or_default();
+                    *(if event["when"] == "before" { &mut results.before } else { &mut results.last }) = Some(event.clone());
                 }
                 "tool_start" => saved.started_calls.push(text(&event["call_id"])),
                 "snapshot" => {

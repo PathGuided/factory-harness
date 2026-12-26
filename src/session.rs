@@ -1,5 +1,6 @@
 //! The agent loop. It writes every step to the log before it continues, so a
 //! killed run can be resumed from the last line.
+use crate::checks::Checks;
 use crate::control::{Action, Command};
 use crate::engine::{hex, Engine};
 use crate::log::{now_ms, Log};
@@ -64,7 +65,7 @@ impl End {
     }
 }
 
-fn end<T>(outcome: &'static str, reason: impl Into<String>) -> Result<T, Stop> {
+pub fn end<T>(outcome: &'static str, reason: impl Into<String>) -> Result<T, Stop> {
     Err(Stop::End(End { outcome, reason: Some(reason.into()) }))
 }
 
@@ -124,6 +125,7 @@ pub struct Session {
     pub review_offer: Offer,
     pub witness: Option<Witness>,
     pub second_look: Option<SecondLook>,
+    pub checks: Option<Checks>,
     pub stacks: Vec<String>,
     pub workspace: Workspace,
     pub identity: Identity,
@@ -238,6 +240,7 @@ impl Session {
 
     async fn turn(&mut self) -> Result<(), Stop> {
         self.continue_saved().await?;
+        self.checks_before().await?;
         self.deliver_steers()?;
         self.check_limits()?;
         if self.agent.shorten_at.is_none() {
@@ -409,7 +412,7 @@ impl Session {
         }
     }
 
-    fn say(&mut self, text: &str) -> Result<(), Stop> {
+    pub fn say(&mut self, text: &str) -> Result<(), Stop> {
         self.message(json!({ "role": "user", "content": text, "timestamp": now_ms() }), json!({}))
     }
 
@@ -529,6 +532,10 @@ impl Session {
     }
 
     // Long conversations -----------------------------------------------------------
+
+    pub fn has_replied(&self) -> bool {
+        self.last_reply_end() > 0
+    }
 
     fn last_reply_end(&self) -> usize {
         self.agent.messages.iter().rposition(|message| message["role"] == "assistant").map_or(0, |last| last + 1)
@@ -855,10 +862,14 @@ impl Session {
             return end("blocked", "The model finished without changing anything.");
         }
 
+        if let Some(failing) = self.required_checks().await? {
+            return if self.next_steer().is_some() { Ok(()) } else { self.refuse(&failing) };
+        }
         let requirements = self.requirements();
         let mut attempt = self.engine("finish", json!({ "report": self.report, "requirements": requirements }))?;
         if let Some(brief) = attempt["review"]["brief"].as_str() {
-            attempt = self.review(&format!("{requirements}\n\nThe builder's own report, not verified:\n\n{brief}")).await?;
+            let checks = self.checks.as_ref().map(|checks| format!("\n\n{}", checks.summary())).unwrap_or_default();
+            attempt = self.review(&format!("{requirements}{checks}\n\nThe builder's own report, not verified:\n\n{brief}")).await?;
         }
         self.review = attempt.clone();
         if let Some(reason) = attempt["refused"].as_str() {
@@ -1072,13 +1083,19 @@ impl Session {
             outcome = "blocked";
             reason = Some("The final files could not be matched to the last review.".into());
         }
+        let tree = self.snapshot.as_ref().filter(|_| unsaved.is_none()).map(|snapshot| snapshot.tree.as_str());
+        if outcome == "finished" && self.checks.as_ref().is_some_and(|checks| !checks.all_passed(tree)) {
+            outcome = "blocked";
+            reason = Some("The files changed after the required checks.".into());
+        }
         let [input, output, cache_read, cache_write] = self.usage;
         let mut result = json!({
             "outcome": outcome, "reason": reason, "report": self.report,
             "reviewed": outcome == "finished" && self.review["reviewed"] == true,
             "subagents": self.subagents, "reviews": self.reviews, "review_model": self.self_review.then_some(&self.review_model.id),
-            "witness": self.witness.as_ref().map(|witness| witness.result(self.snapshot.as_ref().filter(|_| unsaved.is_none()).map(|snapshot| snapshot.tree.as_str()), Some(&self.requirements()))),
+            "witness": self.witness.as_ref().map(|witness| witness.result(tree, Some(&self.requirements()))),
             "second_look": self.second_look.as_ref().map(|look| &look.result),
+            "checks": self.checks.as_ref().map(|checks| checks.result(tree)),
             "findings": self.review["findings"], "rejected_findings": self.review["rejectedFindings"],
             "turns": self.agent.turns, "cost_usd": self.cost, "total_cost_usd": self.earlier_cost + self.cost,
             "usage": { "input": input, "output": output, "cache_read": cache_read, "cache_write": cache_write },
