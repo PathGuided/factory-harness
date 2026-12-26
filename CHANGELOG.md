@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-26
+
 ### Added
 - `factory-harness run` gives a spec to an OpenRouter model in a clean Git checkout, with Modulator's build rules and finish checks.
 - Events on stdout, and commands on stdin to steer, queue work, interrupt and answer.
@@ -17,6 +19,3 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - With `--steps <plan>`, subagents do the steps of a prepared plan. A step starts as soon as the steps that it requires are merged, and its required checks run on the merged work. `step` events and `status.json` show the state of each step.
 - With `--checks <plan>`, the harness runs the commands of a verification plan itself, before the agent starts and when it is done. The run finishes only when all required ones pass on the final files. The result has `checks`.
 - `--shell-user` runs the agent's commands as a user who cannot read the API key or the event log.
-
-### Fixed
-- As the first process of a container, the harness left every ended background program behind as a zombie. A long run could reach the container's process limit. It now collects them, without `--init`.
