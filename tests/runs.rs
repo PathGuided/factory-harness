@@ -415,6 +415,27 @@ fn a_fresh_reviewer_checks_a_copy_until_the_work_passes() {
 }
 
 #[test]
+fn a_reviewer_is_told_which_commands_were_killed_at_their_time_limit() {
+    let slow = |command: &str| call("bash", json!({ "command": command, "timeout_s": 1 }));
+    let (_root, project, provider) = setup_review(vec![
+        edit(),
+        slow("sleep 31"),
+        Reply::Text("Changed the greeting."),
+        slow("sleep 32"),
+        verdict(&["The comma is missing"]),
+        call("write", json!({ "path": "new.txt", "content": "," })),
+        Reply::Text("Added the comma."),
+        verdict(&[]),
+    ]);
+    let (code, result) = project.run(&provider, &[]).end();
+    assert_eq!(code, 0, "{result}");
+    let requests = provider.requests();
+    let (first, second) = (text(&requests[3]["messages"][1]), text(&requests[7]["messages"][1]));
+    assert!(first.contains("- after 1 s: sleep 31\n") && !first.contains("sleep 32"), "{first}");
+    assert!(second.contains("- after 1 s: sleep 31\n") && second.contains("- after 1 s: sleep 32\n"), "{second}");
+}
+
+#[test]
 fn work_with_a_rejected_finding_finishes_but_does_not_count_as_reviewed() {
     let (_root, project, provider) = setup_review(vec![
         edit(),

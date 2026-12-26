@@ -673,6 +673,7 @@ fn assemble(
         started: Instant::now(),
         waited: Duration::ZERO,
         background: vec![],
+        killed: vec![],
         report: String::new(),
     })
 }
