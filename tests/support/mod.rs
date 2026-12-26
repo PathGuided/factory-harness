@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const PROVIDER: &str = "Example Cloud";
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 pub enum Reply {
     /// Tool calls, as (name, arguments).
@@ -25,6 +25,17 @@ pub enum Reply {
     Error(u16, &'static str, Option<&'static str>),
     /// Answer from a provider that the run did not ask for.
     From(&'static str),
+    /// A reply to the subagent whose part has this title.
+    Part(&'static str, Box<Reply>),
+}
+
+pub fn part(title: &'static str, reply: Reply) -> Reply {
+    Reply::Part(title, Box::new(reply))
+}
+
+pub fn delegate(titles: &[&str]) -> Reply {
+    let tasks: Vec<_> = titles.iter().map(|title| json!({ "title": title, "instructions": format!("Do {title}.") })).collect();
+    call("delegate", json!({ "tasks": tasks }))
 }
 
 pub fn call(name: &'static str, arguments: Value) -> Reply {
@@ -100,8 +111,18 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
         let endpoints = json!({ "data": { "endpoints": [{ "tag": "example/fp8", "provider_name": PROVIDER, "context_length": window }] } });
         return respond(&mut stream, "200 OK", "", &endpoints.to_string());
     }
-    seen.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
-    let reply = script.lock().unwrap().pop_front().unwrap_or(Reply::Error(400, "The script has no more replies", None));
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    // Subagents ask at the same time, so each has replies of its own, found by the title of its part.
+    let task = request["messages"][1]["content"].as_str().unwrap_or("").to_string();
+    seen.lock().unwrap().push(request);
+    let mut script = script.lock().unwrap();
+    let at = script.iter().position(|reply| match reply {
+        Reply::Part(title, _) => task.contains(&format!("# {title}\n")),
+        _ => !task.starts_with("Do this part"),
+    });
+    let reply = at.and_then(|at| script.remove(at)).unwrap_or(Reply::Error(400, "The script has no more replies", None));
+    drop(script);
+    let reply = if let Reply::Part(_, reply) = reply { *reply } else { reply };
     let mut provider = PROVIDER;
     let (deltas, finish) = match reply {
         Reply::Error(status, message, retry_after) => {
@@ -133,6 +154,7 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
             proceed.recv_timeout(PATIENCE).unwrap();
             (vec![json!({ "content": text })], Some("stop"))
         }
+        Reply::Part(..) => unreachable!("taken apart above"),
         Reply::Hang => (vec![json!({ "content": "Thinking about it" })], None),
         Reply::From(name) => {
             provider = name;

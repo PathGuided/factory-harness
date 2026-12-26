@@ -14,7 +14,8 @@ const READ_LINES: usize = 2000;
 const READ_BYTES: usize = 50 * 1024;
 const MAX_FILE_BYTES: u64 = 32 << 20;
 
-pub fn declarations() -> Vec<Value> {
+/// `subagents` is how many parts of the work the agent may give away at once.
+pub fn declarations(subagents: usize) -> Vec<Value> {
     let schema: Value = serde_json::from_str(include_str!("../engine/decision-request.schema.json")).expect("schema");
     let mut properties = schema["properties"].as_object().expect("properties").clone();
     properties.shift_remove("version");
@@ -28,7 +29,7 @@ pub fn declarations() -> Vec<Value> {
             } },
         })
     };
-    vec![
+    let mut tools = vec![
         tool("bash", "Run a command in a fresh bash shell in the working directory. Returns stdout and stderr together.", json!({
             "command": { "type": "string" },
             "timeout_s": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Seconds before the command is killed. Default 120." },
@@ -51,7 +52,16 @@ pub fn declarations() -> Vec<Value> {
         }), json!(["path", "content"])),
         tool("request_decision", "Ask the operator to decide. Use this only when every acceptable next step needs an authority you lack, such as deploying, spending money, using a credential or destroying data that someone may need. Decide everything else yourself. The operator has not seen your work: explain it in plain words, recommend one option, and put paths, links, commands and identifiers only in references. The session pauses until they answer.",
             Value::Object(properties), json!(required)),
-    ]
+    ];
+    if subagents > 0 {
+        tools.push(tool("delegate", "Give independent parts of the work to other agents, which work at the same time while you wait. Each starts fresh: it sees your instructions and the task, but not this conversation. It works in its own copy of your checkout as it is now, without files that Git ignores. When all have ended, their changes are merged into your checkout and you get their reports. Use it for parts that change different files, or for a broad search whose details you do not need. Do small or dependent steps yourself: decide shared interfaces first, and name them in the instructions.", json!({
+            "tasks": { "type": "array", "minItems": 1, "maxItems": subagents, "items": { "type": "object", "additionalProperties": false, "required": ["title", "instructions"], "properties": {
+                "title": text("A few words"),
+                "instructions": text("What to do or find out, which files it may change, what to rely on, and how to check it"),
+            } } },
+        }), json!(["tasks"])));
+    }
+    tools
 }
 
 pub struct Outcome {

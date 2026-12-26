@@ -15,7 +15,7 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 | OpenRouter is busy or fails | Retries with increasing waits, then saves the run and exits. |
 | A provider other than the pinned one answers | Ends the run instead of using the answer. |
 
-> **Status: early.** The agent loop, tools, Modulator's rules, isolated review, live control, decisions, resume and long runs work and are tested on Linux and macOS. Subagents and parallel workspaces are [not built yet](#what-is-not-built-yet). Options and formats can still change.
+> **Status: early.** The agent loop, tools, Modulator's rules, isolated review, live control, decisions, resume, long runs and [subagents](#subagents) work and are tested on Linux and macOS. Options and formats can still change.
 
 **Contents**
 - [Install and Quickstart](#install-and-quickstart)
@@ -23,10 +23,10 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 - [Decisions: Answer Now or Next Week](#decisions-answer-now-or-next-week)
 - [Run It in a Container](#run-it-in-a-container)
 - [Isolated Review](#isolated-review)
+- [Subagents](#subagents)
 - [Modulator's Rules](#modulators-rules)
 - [Options, Limits and Exit Codes](#options-limits-and-exit-codes)
 - [Long Runs](#long-runs)
-- [What Is Not Built Yet](#what-is-not-built-yet)
 - [Documentation Map](#documentation-map)
 
 ---
@@ -221,6 +221,27 @@ The reviewer is told to stay in its copy, but it runs as the same user as the ag
 
 ---
 
+## Subagents
+
+With `--subagents 3`, the agent can give up to three parts of the work away at once. It is **off by default**: we have not measured yet whether it makes runs better, faster or cheaper.
+
+```sh
+factory-harness run ../spec.md --model tencent/hy4.1-flash --budget 2 --subagents 3
+```
+
+The agent decides when to use it, for parts that change different files or for a broad search whose details it does not need.
+
+- **Each subagent starts fresh.** It gets its instructions and the spec, but not the agent's conversation. It uses the same model.
+- **Each works in its own copy** of the checkout, with the agent's changes so far. Files that Git ignores are not in it.
+- **Their changes are merged** into the checkout when all have ended. Changes that conflict, or that come from a subagent that did not finish, are left out. The agent is told which, and how to see them.
+- **The whole result is checked.** Checks that passed before the merge no longer count, and the [review](#isolated-review) covers the merged work.
+
+Subagents share the run's `--budget` and `--minutes`. When they start, each gets an equal part of the money that is left, and one part is kept for the agent. `--turns` applies to each one. They cannot start subagents or ask you for a decision. A command from you with `abort` stops them; `steer` waits until they have ended.
+
+Each subagent is another process of this program, with a run folder of its own under `subagents/` in the run folder. Expect about 15 MB of memory for each, and disk space for its copy of the files. This needs Git `>= 2.38`.
+
+---
+
 ## Modulator's Rules
 
 The rule engine from Modulator runs unchanged inside the program, in the `build` role. The harness uses the [universal pack](https://github.com/PathGuided/modulator/blob/main/packs/universal/README.md) and the stack packs that fit the project's files. To choose them yourself, name them with `--stack go --stack react`.
@@ -248,9 +269,10 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `--minutes <n>` | `60` | Stop after this time. Waiting for a decision does not count. |
 | `--turns <n>` | `200` | Stop after this many model replies. Each review has its own count with the same limit. The notes for [long runs](#long-runs) cost money but are not counted. |
 | `--decision-wait <minutes>` | `30` | How long to wait for a decision before saving and exiting. |
+| `--subagents <n>` | `0` | Let the agent use up to this many [subagents](#subagents) at once. |
 | `--shell-user <uid>:<gid>` | the current user | Run commands and file tools as this user. |
 
-`resume` keeps the models, providers and stacks of the run. The limits start again from zero.
+`resume` keeps the models, providers and stacks of the run. The limits start again from zero, and `--subagents` must be given again.
 
 ### Exit codes
 
@@ -278,15 +300,6 @@ A run can be much longer than the model's context window. At 80% of the window, 
 - **Not touched:** Modulator's open checks, the latest steps, and the full history in `events.jsonl`.
 
 The agent is told to check every requirement against the code before it reports. The code for this is part of Modulator, whose guide explains [what is kept and the research behind it](https://github.com/PathGuided/modulator/blob/main/docs/headless-harness.md#long-sessions).
-
----
-
-## What Is Not Built Yet
-
-In the order we plan to add them:
-
-1. **Subagents.** Separate sessions for parts of the work.
-2. **Parallel workspaces with OverlayFS.** Only if copying checkouts proves slow in practice. The harness already works on any file system that Git works on.
 
 ---
 

@@ -558,3 +558,134 @@ fn as_process_1_the_harness_collects_ended_programs_and_stops_on_a_signal() {
     assert_eq!((code, &result["reason"]), (130, &json!("The run received SIGTERM.")), "{result}");
     assert!(provider.last_conversation().contains("left: 0"), "{}", provider.last_conversation());
 }
+
+const SUBAGENTS: [&str; 2] = ["--subagents", "3"];
+
+#[test]
+fn subagents_work_at_the_same_time_and_their_changes_are_merged() {
+    // Each waits for the other, so this ends only if they overlap.
+    let meet = |me: &str, other: &str| format!("touch $HOME/{me}; until [ -e $HOME/{other} ]; do sleep 0.02; done; ");
+    let (_root, project, provider) = setup(vec![
+        bash("printf 'one\\ntwo\\nthree\\nfour\\nfive\\n' > list.txt"),
+        delegate(&["first", "second", "third"]),
+        part("first", bash(&(meet("a", "b") + "sed -i.bak s/one/ONE/ list.txt && rm list.txt.bak; printf '\\0\\1' > data.bin"))),
+        part("first", Reply::Text("Changed one.")),
+        part("second", bash(&(meet("b", "a") + "sed -i.bak s/five/FIVE/ list.txt && rm list.txt.bak greeting.txt"))),
+        part("second", Reply::Text("Changed five.")),
+        part("third", Reply::Text("Found nothing.")),
+        Reply::Text("Done."),
+    ]);
+    let checkout = project.checkout().to_string_lossy().into_owned();
+    std::fs::write(project.root.join("spec.md"), format!("Change the greeting in {checkout}/greeting.txt.")).unwrap();
+    let (code, result) = project.run(&provider, &SUBAGENTS).end();
+    assert_eq!((code, &result["subagents"], &result["turns"]), (0, &json!(3), &json!(3)), "{result}");
+    assert_eq!(format!("{:.2}", result["cost_usd"].as_f64().unwrap()), "0.08");
+    assert_eq!(project.read("checkout/list.txt"), "ONE\ntwo\nthree\nfour\nFIVE\n");
+    assert_eq!(std::fs::read(project.checkout().join("data.bin")).unwrap(), [0, 1]);
+    assert!(!project.checkout().join("greeting.txt").exists());
+
+    let told = provider.last_conversation();
+    for text in [
+        "Changed one.",
+        "Changed five.",
+        "Found nothing.\n",
+        "It changed no files.",
+        "Its changes are in your checkout: data.bin, list.txt.",
+    ] {
+        assert!(told.contains(text), "{text}: {told}");
+    }
+    let requests = provider.requests();
+    let first = requests.iter().find(|request| request["messages"][1]["content"].as_str().unwrap().contains("# first")).unwrap();
+    let tools: Vec<_> = first["tools"].as_array().unwrap().iter().map(|tool| &tool["function"]["name"]).collect();
+    assert_eq!(tools, ["bash", "read", "edit", "write"]);
+    assert!(text(&first["messages"][1]).contains("Do first."));
+    // Agents name their own checkout in instructions. A part that followed that would skip its copy.
+    assert!(text(&first["messages"][1]).contains("subagents/1-copy/greeting.txt"), "{first}");
+    assert!(!first.to_string().contains(&checkout), "{first}");
+    assert!(!project.run_dir().join("subagents/1-copy").exists() && project.run_dir().join("subagents/1/events.jsonl").exists());
+}
+
+#[test]
+fn work_of_a_subagent_that_conflicts_or_fails_is_kept_but_not_merged() {
+    let (_root, project, provider) = setup(vec![
+        delegate(&["first", "second", "third"]),
+        part("first", bash("echo first > greeting.txt")),
+        part("first", Reply::Text("Done.")),
+        part("second", bash("echo second > greeting.txt; echo second > second.txt")),
+        part("second", Reply::Text("Done.")),
+        part("third", bash("echo third > third.txt")),
+        part("third", Reply::Error(400, "No such model", None)),
+        Reply::Text("Done."),
+    ]);
+    let mut run = project.run(&provider, &SUBAGENTS);
+    let (code, result) = run.end();
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(project.git(&project.checkout(), &["status", "--porcelain"]), "M greeting.txt");
+    assert_eq!(project.read("checkout/greeting.txt"), "first\n");
+    let told = provider.last_conversation();
+    assert!(told.contains("because they conflict with another task in greeting.txt"), "{told}");
+    assert!(told.contains("Ended as provider-unavailable") && told.contains("because it did not finish"), "{told}");
+    // The commands that the agent is given show the lost work.
+    let kept: Vec<_> = told.split('`').filter(|text| text.starts_with("git diff ")).collect();
+    let shown = |command: &str| project.git(&project.checkout(), &command.split(' ').skip(1).collect::<Vec<_>>());
+    assert!(shown(kept[0]).contains("+second") && shown(kept[1]).contains("+third"), "{kept:?}");
+}
+
+#[test]
+fn a_check_from_before_a_merge_does_not_count() {
+    let (_root, project, provider) = setup(vec![
+        call("write", json!({ "path": "a.go", "content": "package greeting\n" })),
+        bash("go test ./..."),
+        delegate(&["first"]),
+        part("first", call("write", json!({ "path": "b.go", "content": "package greeting\n" }))),
+        part("first", bash("go test ./...")),
+        part("first", Reply::Text("Done.")),
+        Reply::Text("Done."),
+        bash("go test ./..."),
+        Reply::Text("Done, and the merged code passes."),
+    ]);
+    project.use_go();
+    let (code, result) = project.run(&provider, &["--stack", "go", "--subagents", "1"]).end();
+    assert_eq!((code, &result["report"]), (0, &json!("Done, and the merged code passes.")), "{result}");
+}
+
+#[test]
+fn subagents_end_with_an_interruption_or_with_the_run() {
+    let hang = "echo $$ > $HOME/pid.new; mv $HOME/pid.new $HOME/pid; sleep 300";
+    let (_root, project, provider) =
+        setup(vec![delegate(&["first"]), part("first", bash(hang)), edit(), delegate(&["second"]), part("second", bash(hang))]);
+    let pid = || {
+        let path = project.root.join("home/pid");
+        while !path.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        pid.trim().to_string()
+    };
+    let mut run = project.run(&provider, &SUBAGENTS);
+    let first = pid();
+    run.send(json!({ "type": "abort", "message": "Do it yourself." }));
+    let end = run.event("subagent_end");
+    assert_eq!((&end["outcome"], &end["cost_usd"]), (&json!("cancelled"), &json!(0.01)), "{end}");
+    assert!(gone(&first));
+
+    let second = pid();
+    run.child.kill().unwrap();
+    assert!(gone(&second), "a killed run leaves nothing running");
+}
+
+#[test]
+fn a_merge_never_overwrites_a_file_that_changed_meanwhile() {
+    let (_root, project, provider) = setup(vec![
+        delegate(&["first"]),
+        part("first", bash("echo part > new.txt; echo part > other.txt; echo mine > ../../../checkout/new.txt")),
+        part("first", Reply::Text("Done.")),
+        Reply::Text("Done."),
+    ]);
+    let (code, result) = project.run(&provider, &SUBAGENTS).end();
+    assert_eq!(code, 0, "{result}");
+    assert_eq!((project.read("checkout/new.txt"), project.checkout().join("other.txt").exists()), ("mine\n".into(), false));
+    let told = provider.last_conversation();
+    assert!(told.contains("NOT in your checkout, because your checkout changed") && !told.contains("Its changes are in"), "{told}");
+}

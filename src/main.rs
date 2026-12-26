@@ -6,6 +6,7 @@ mod openrouter;
 mod process;
 mod saved;
 mod session;
+mod subagents;
 mod tools;
 mod workspace;
 
@@ -94,6 +95,12 @@ struct Options {
     /// Minutes to wait for a decision before saving the run and exiting
     #[arg(long, default_value_t = 30.0)]
     decision_wait: f64,
+    /// Let the agent give parts of the work to this many subagents at once
+    #[arg(long, default_value_t = 0)]
+    subagents: usize,
+    /// Internal: this run does a part of the work in that checkout
+    #[arg(long, hide = true)]
+    part_of: Option<PathBuf>,
     /// Run commands and file tools as <uid>:<gid>. Needs root
     #[arg(long)]
     shell_user: Option<String>,
@@ -182,6 +189,8 @@ fn limits(options: &Options) -> Result<(Limits, Identity), String> {
     let limits = Limits {
         budget_usd: options.budget,
         turns: options.turns,
+        subagents: options.subagents,
+        part_of: options.part_of.clone(),
         time: minutes(options.minutes, "minutes")?,
         decision_wait: minutes(options.decision_wait, "decision-wait")?,
     };
@@ -263,6 +272,7 @@ async fn start(
         pending: None,
         decisions: 0,
         reviews: 0,
+        subagents: 0,
         snapshot: None,
         started_calls: vec![],
         turns: 0,
@@ -324,6 +334,9 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         // A killed process leaves its copy behind.
         workspace.remove_copy(&run_dir.join(format!("review-{number}")))?;
     }
+    for number in 1..=saved.subagents {
+        workspace.remove_copy(&run_dir.join(format!("subagents/{number}-copy")))?;
+    }
     let away = span(now_ms().saturating_sub(saved.last));
     log.event(
         "resume",
@@ -378,7 +391,14 @@ fn assemble(
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| error.to_string())?;
         }
     }
-    let declarations = tools::declarations();
+    let part_of = limits.part_of.take();
+    if limits.subagents > 0 && !workspace.can_merge() {
+        return Err("--subagents needs Git 2.38 or later.".into());
+    }
+    let mut declarations = tools::declarations(limits.subagents);
+    if part_of.is_some() {
+        declarations.retain(|tool| tool["function"]["name"] != "request_decision");
+    }
     let engine = Engine::load(identity, &workspace.root)?;
     let state = resume_note.as_ref().map(|note| {
         let mut messages = saved.messages.clone();
@@ -397,8 +417,9 @@ fn assemble(
     names.extend(saved.messages.iter().flat_map(saved::calls).map(|call| call["name"].clone()));
     let started = engine.call(
         "start",
+        // The operator approved the rules in the main checkout. The whole work is reviewed there too.
         &json!({
-            "role": "build", "reviewDepth": 0, "cwd": workspace.root, "repoPath": workspace.root, "stacks": saved.stacks, "scratchDir": scratch,
+            "role": "build", "reviewDepth": 0, "selfReview": part_of.is_none(), "cwd": workspace.root, "repoPath": part_of.as_ref().unwrap_or(&workspace.root), "stacks": saved.stacks, "scratchDir": scratch,
             "model": format!("openrouter/{}", saved.model.id), "sessionId": saved.run_id, "tools": names, "saved": state,
         }),
     )?;
@@ -410,7 +431,12 @@ fn assemble(
         limits.time = limits.time.min(Duration::from_millis(ms as u64));
     }
     let call_ids = saved.messages.iter().flat_map(saved::calls).filter_map(|call| call["id"].as_str().map(String::from)).collect();
-    let system = system_prompt(&workspace.root.to_string_lossy(), started["startText"].as_str().unwrap_or(""));
+    let system = system_prompt(
+        &workspace.root.to_string_lossy(),
+        started["startText"].as_str().unwrap_or(""),
+        limits.subagents > 0,
+        part_of.is_some(),
+    );
     let (snapshot, bundle) = saved.snapshot.map_or((None, None), |(snapshot, bundle, _)| (Some(snapshot), Some(bundle)));
     Ok(Session {
         log,
@@ -456,6 +482,8 @@ fn assemble(
         unrestored_checks: started["unrestoredChecks"].clone(),
         resume_note,
         reviews: saved.reviews,
+        subagents: saved.subagents,
+        is_part: part_of.is_some(),
         review_snapshot: None,
         review: json!({ "findings": [], "rejectedFindings": [] }),
         cost: 0.,

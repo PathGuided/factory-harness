@@ -20,7 +20,8 @@ stdout <- events  <─┘        │                └─> Modulator's rule eng
 | `src/log.rs`, `src/control.rs` | Events out, commands in |
 | `src/openrouter.rs` | Requests, provider pins, retries, Pi's settings |
 | `src/tools.rs`, `src/process.rs` | Tools, and every program that the harness starts |
-| `src/workspace.rs` | Saves, restores and copies the files in the checkout |
+| `src/subagents.rs` | Starts subagents and merges their changes |
+| `src/workspace.rs` | Saves, restores, copies and merges the files in the checkout |
 | `src/engine.rs`, `engine/` | Modulator and the decision-request checker |
 
 ## The event log is the checkpoint
@@ -49,6 +50,14 @@ Modulator compares the agent's checkout before and after a review. The harness a
 
 A review is not resumed. If the process stops during one, the agent reports again. The harness counts every review start across resumes and blocks a fourth attempt.
 
+## Subagents
+
+A subagent is another process of this program, on a copy of the checkout in which the work so far is the starting commit. So it has the same loop, checks, limits and log, a crash cannot reach the main run, and several can work at the same time while the main loop stays simple. It ends when its stdin closes, so it cannot outlive the run.
+
+When all have ended, Git merges their snapshots one after another without touching the checkout. The result is applied in one step, or not at all if a file has changed meanwhile. A subagent whose changes conflict is left out as a whole, because half of its work could be worse than none. Its commit is kept under `refs/factory/`.
+
+The main agent waits, instead of working beside its subagents. That keeps one writer in the checkout.
+
 ## Waiting for a decision
 
 A waiting process costs a container but answers fast. A stopped one costs nothing but must be started again. So the harness does both: it saves the run first, waits for a limited time, and then exits. The supervisor that started it decides where the run folder lives and when to resume.
@@ -74,6 +83,7 @@ A mistake in a shim could make a rule stay silent. One test therefore replays th
 | The agent leaves programs running | Each command has its own process group, which is killed on timeout, on `abort` and at the end. A program that starts its own session can escape, so the container must end too. |
 | Ended programs use up the container's process limit | As process 1, the harness collects them and passes signals to a child, which does the run. |
 | A different provider answers | The provider's name is checked on the first event of each reply. |
+| Subagents overwrite each other's work | Each has its own copy. Git merges the results, and leaves out what conflicts. |
 | A silent provider | A request ends after 5 minutes without data, and is retried. |
 | Two processes resume the same run | The event log is locked. |
 
@@ -81,4 +91,6 @@ The harness does not restrict the network or the file system. That is the contai
 
 ## File systems
 
-The harness needs nothing from the file system except what Git needs. A review uses a copy that Git makes, and parallel agents will need several. OverlayFS can make copies faster, but it needs privileges that many containers do not have, so it will be an option and not a requirement.
+The harness needs nothing from the file system except what Git needs. Reviews and subagents use copies that Git makes.
+
+OverlayFS could make those copies faster, but it needs privileges that many containers do not have, and there is little to gain. One copy took 0.02 seconds for a repository with 216 files, and 4 to 6 seconds for Node.js with 58,235 files and 890 MB (Linux on arm64, three copies of each). The review or subagent that uses it runs for much longer. A copy does need disk space for all files that are not ignored.
