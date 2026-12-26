@@ -203,6 +203,14 @@ fn provider_errors_are_retried_only_when_waiting_can_help() {
     assert_eq!((code, &result["outcome"]), (7, &json!("provider-unavailable")));
     assert_eq!(provider.requests().len(), 3);
 
+    // A busy provider can say "now" every time. The attempts must not all be used up at once.
+    let (_root, project, provider) = setup(vec![Reply::Error(429, "Busy", Some("0")), Reply::Error(429, "Busy", Some("0"))]);
+    let mut run = project.run(&provider, &[]);
+    assert_eq!(run.event("retry")["wait_ms"], 0);
+    assert_eq!(run.event("retry")["wait_ms"], 4000);
+    run.send(json!({ "type": "abort" }));
+    assert_eq!(run.end().0, 130);
+
     let (_root, project, provider) = setup(vec![Reply::From("Somebody Else")]);
     let (code, result) = project.run(&provider, &[]).end();
     assert_eq!(code, 7);
