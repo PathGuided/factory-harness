@@ -15,6 +15,7 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 | Type | Fields | When |
 | --- | --- | --- |
 | `run_start` | `format`, `run_id`, `version`, `engine`, `run_dir`, `cwd`, `start_commit`, `model`, `review_model`, `witness_model`, `second_look_model`, `checks`, `stacks`, `task`, `max_subagents` | Once, as the first event of a run. `max_subagents` is how many subagents the agent may use at once. |
+| `continued` | `run_dir`, `messages` | Only in the log of a subagent that does a step: it starts with the conversation of an earlier subagent, whose run folder is `run_dir`. |
 | `resume` | `run_id`, `version`, `engine`, `restored`, `max_subagents` | A new process continues the run. `restored` is true in a new checkout. |
 | `message` | `message` | A message joined the conversation. It uses Pi's message format. For your messages, `command_id` is the `id` of your command. |
 | `tool_start` | `call_id`, `tool` | A tool begins. Its result is a `message` with the role `toolResult`. |

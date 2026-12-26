@@ -209,7 +209,7 @@ A [review](#isolated-review) of 80 tool calls adds about 8 MB while it runs. It 
 
 ## Steps
 
-If your spec is already divided into steps, the harness can do the independent ones at the same time. It is **off by default**: in our first trials, on plans of 5 to 8 steps, it was not faster than one agent, and it usually cost more. Most of the work in those plans was in one row of steps that need each other, and each subagent had to read the code again. It may help when most steps are independent, which we have not measured yet.
+If your spec is already divided into steps, the harness can do the independent ones at the same time. It is **off by default**: in our first trials, on plans of 5 to 8 steps, it was not faster than one agent, and it usually cost more. Most of the work in those plans was in one row of steps that need each other. It may help when most steps are independent, which we have not measured yet.
 
 ```sh
 factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --steps ../spec-steps.json --checks ../plan.json
@@ -229,6 +229,7 @@ If the file `step-001-subspec.md` is beside the plan, it takes the place of the 
 - **Steps can change the same files.** Each one is done by a [subagent](#subagents) on a private view of the checkout that has all merged work so far. Git merges its changes as soon as it ends. Your checkout gets the result once, at the end.
 - **Each step is checked when it is merged.** A gate in [`--checks`](#required-checks) belongs to a step if it has its number as `ownerStep`. It runs on the merged work, before any other step can build on it.
 - **Problems are repaired at once.** After a conflict or a failed check, another subagent continues with the merged files and is told what is wrong. After three failures, the main agent gets the step at the end, with the ones that need it.
+- **A step knows what an earlier one learned.** Its subagent continues the conversation of a finished step that it requires, and is told which files others changed since. Of several, it takes the one with the longest log. A repair starts a new conversation.
 - **Steps in a row stay together.** If nothing else can run between two steps, one subagent does both. If the whole plan is one row, or what is left of it after a stop, the main agent does it without subagents.
 - **The main agent has the last word.** It gets the merged work with the text and the report of each step, compares the work with the spec and the steps, and finishes as usual, with the checks and the review.
 

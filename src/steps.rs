@@ -3,14 +3,14 @@
 use crate::checks::Files;
 use crate::layer::Mount;
 use crate::log::now_ms;
-use crate::saved::logged_cost;
+use crate::saved::{complete_events, logged_cost, Saved};
 use crate::session::{broken, end, Session, Stop};
 use crate::subagents::{Order, Part, Running, GRACE};
 use crate::tools;
 use crate::workspace::Snapshot;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -387,7 +387,11 @@ impl Session {
         };
         let steps = self.steps.as_ref().expect("the steps of this run");
         let names: Vec<_> = unit.steps.iter().map(|number| title(steps.get(*number))).collect();
-        let task = self.step_task(&unit.steps, problem.as_deref());
+        let mut task = self.step_task(&unit.steps, problem.as_deref());
+        let after = if problem.is_none() { self.earlier_part(&unit.steps) } else { None };
+        if let Some((_, files)) = &after {
+            task = format!("[next step] Your last part is done and merged. {} Now do this.\n\n{task}", self.news(files, &start));
+        }
         let part = self.new_part(place.folder, names.join(", "));
         let files = if place.mount.is_some() { "layer" } else { "copy" };
         self.log
@@ -401,7 +405,14 @@ impl Session {
         let process = match self.prepare_at(&part.copy, &place.files.saved, &committed(&start), place.mount).await? {
             Ok(()) => {
                 let model = self.agent.model.clone();
-                let order = Order { task, model: &model, budget: unit.budget, time: self.time_left(), probes: None };
+                let order = Order {
+                    task,
+                    model: &model,
+                    budget: unit.budget,
+                    time: self.time_left(),
+                    probes: None,
+                    after: after.map(|(dir, _)| dir),
+                };
                 self.start_part(&part, place.mount, order).await
             }
             Err(problem) => Err(problem),
@@ -433,6 +444,28 @@ impl Session {
         };
         let run = self.attend(tools::capture(command, SWITCH_SECONDS)).await?;
         Ok(if run.exit_code == Some(0) { Ok(()) } else { Err(format!("The merged work could not be shown: {}", run.text.trim())) })
+    }
+
+    /// The subagent that did a step which these need, with its last files. It knows the code already.
+    /// Of several, the one that has seen the most.
+    fn earlier_part(&self, numbers: &[u64]) -> Option<(PathBuf, Snapshot)> {
+        let steps = self.steps.as_ref()?;
+        let needed = numbers.iter().flat_map(|number| &steps.get(*number).requires).map(|number| steps.get(*number));
+        // On resume, steps grouped together can still name their own interrupted subagent.
+        let finished = needed.filter(|step| step.status == "done");
+        let dirs = finished.filter_map(|step| step.subagent).map(|number| self.run_dir.join(format!("subagents/{number}")));
+        let dir = dirs.max_by_key(|dir| std::fs::metadata(dir.join("events.jsonl")).map_or(0, |log| log.len()))?;
+        let saved = Saved::read(&complete_events(&std::fs::read(dir.join("events.jsonl")).ok()?)).ok()?;
+        saved.snapshot.map(|(files, ..)| (dir, files))
+    }
+
+    /// What changed since a subagent last saw the files.
+    fn news(&self, seen: &Snapshot, now: &Snapshot) -> String {
+        match self.workspace.git(&["-c", "core.quotePath=false", "diff-tree", "-r", "--name-only", &seen.tree, &now.tree]) {
+            Ok(files) if files.is_empty() => "The files are as you left them.".into(),
+            Ok(files) => format!("Others changed these files since you last saw them:\n\n{files}\n\nThe rest is as you left it."),
+            Err(_) => "Others may have changed files since you last saw them.".into(),
+        }
     }
 
     fn step_task(&self, numbers: &[u64], problem: Option<&str>) -> String {

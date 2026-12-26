@@ -140,6 +140,7 @@ impl Saved {
                     saved.unmerged = None;
                 }
                 "message" => saved.add_message(event),
+                "continued" => saved.conversation = event["messages"].as_array().cloned().unwrap_or_default(),
                 "command" if event["queued"] == true => saved.queue.push(Queued {
                     id: event["id"].clone(),
                     text: text(&event["message"]),

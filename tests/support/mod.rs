@@ -40,6 +40,13 @@ pub fn is_second_look(request: &Value) -> bool {
     request["messages"][0]["content"] == "You check a code change against its requirements. You have no tools. Answer in one reply."
 }
 
+/// The first message, or the last step that a subagent got after it.
+pub fn task_of(request: &Value) -> &str {
+    let messages = request["messages"].as_array().unwrap();
+    let step = messages.iter().rev().filter_map(|message| message["content"].as_str()).find(|text| text.contains("[next step]"));
+    step.or(messages[1]["content"].as_str()).unwrap_or("")
+}
+
 pub fn part(title: &'static str, reply: Reply) -> Reply {
     Reply::Part(title, Box::new(reply))
 }
@@ -143,7 +150,7 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
     }
     let request: Value = serde_json::from_slice(&body).unwrap();
     // Subagents ask at the same time, so each has replies of its own, found by the title of its part.
-    let task = request["messages"][1]["content"].as_str().unwrap_or("").to_string();
+    let task = task_of(&request).to_string();
     let second_look = is_second_look(&request);
     seen.lock().unwrap().push(request);
     let mut script = script.lock().unwrap();
@@ -154,7 +161,7 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
         _ if second_look => false,
         Reply::Part("Witness", _) => probes.is_some(),
         Reply::Part(title, _) => task.contains(&format!("# {title}\n")),
-        _ => probes.is_none() && !task.starts_with("Do this part"),
+        _ => probes.is_none() && !task.starts_with("Do this part") && !task.contains("[next step]"),
     });
     let reply = at.and_then(|at| script.remove(at)).unwrap_or(Reply::Error(400, "The script has no more replies", None));
     drop(script);
