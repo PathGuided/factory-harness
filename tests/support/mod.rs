@@ -22,12 +22,15 @@ pub enum Reply {
     PausedText(std::sync::mpsc::Sender<()>, Receiver<()>, &'static str),
     /// Wait for the client to disconnect during model discovery.
     PauseDiscovery(std::sync::mpsc::Sender<()>, std::sync::mpsc::Sender<()>),
+    /// Model discovery returns no endpoints for this model.
+    MissingModel(&'static str),
     /// Send some text, then nothing more.
     Hang,
     Error(u16, &'static str, Option<&'static str>),
     /// Answer from a provider that the run did not ask for.
     From(&'static str),
-    /// A reply to the subagent whose part has this title.
+    /// A reply to the subagent whose part has this title, or to the "Witness". In a command
+    /// of the witness, PROBES stands for the folder where it must save its probes.
     Part(&'static str, Box<Reply>),
 }
 
@@ -121,6 +124,10 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
             }
             return Ok(());
         }
+        let request = first.split_whitespace().nth(1).unwrap_or_default();
+        if script.iter().any(|reply| matches!(reply, Reply::MissingModel(id) if request == format!("/models/{id}/endpoints"))) {
+            return respond(&mut stream, "200 OK", "", r#"{"data":{"endpoints":[]}}"#);
+        }
         let endpoints = json!({ "data": { "endpoints": [{ "tag": "example/fp8", "provider_name": PROVIDER, "context_length": window }] } });
         return respond(&mut stream, "200 OK", "", &endpoints.to_string());
     }
@@ -129,9 +136,12 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
     let task = request["messages"][1]["content"].as_str().unwrap_or("").to_string();
     seen.lock().unwrap().push(request);
     let mut script = script.lock().unwrap();
+    let probes = task.split_once("Save it in \"").and_then(|(_, rest)| rest.split_once('"')).map(|(folder, _)| folder.to_string());
     let at = script.iter().position(|reply| match reply {
+        Reply::MissingModel(_) => false,
+        Reply::Part("Witness", _) => probes.is_some(),
         Reply::Part(title, _) => task.contains(&format!("# {title}\n")),
-        _ => !task.starts_with("Do this part"),
+        _ => probes.is_none() && !task.starts_with("Do this part"),
     });
     let reply = at.and_then(|at| script.remove(at)).unwrap_or(Reply::Error(400, "The script has no more replies", None));
     drop(script);
@@ -154,7 +164,10 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
             ];
             for (index, (name, arguments)) in calls.into_iter().enumerate() {
                 // Real providers split the arguments over several events. Some number the calls of each reply.
-                let arguments = arguments.to_string();
+                let mut arguments = arguments.to_string();
+                if let Some(folder) = &probes {
+                    arguments = arguments.replace("PROBES", folder);
+                }
                 let cut = arguments.char_indices().nth(5).map_or(arguments.len(), |(at, _)| at);
                 deltas.push(json!({ "tool_calls": [{ "index": index, "id": format!("call-{index}"), "function": { "name": name, "arguments": &arguments[..cut] } }] }));
                 deltas.push(json!({ "tool_calls": [{ "index": index, "function": { "arguments": &arguments[cut..] } }] }));
@@ -167,7 +180,7 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
             proceed.recv_timeout(PATIENCE).unwrap();
             (vec![json!({ "content": text })], Some("stop"))
         }
-        Reply::Part(..) | Reply::PauseDiscovery(..) => unreachable!("handled above"),
+        Reply::Part(..) | Reply::PauseDiscovery(..) | Reply::MissingModel(_) => unreachable!("handled above"),
         Reply::Hang => (vec![json!({ "content": "Thinking about it" })], None),
         Reply::From(name) => {
             provider = name;

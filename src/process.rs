@@ -35,8 +35,15 @@ impl Identity {
     }
 
     pub fn command(&self, program: &str) -> Command {
+        let mut command = self.command_in_group(program);
+        command.process_group(0);
+        command
+    }
+
+    /// The same in the process group of this program, for one that only starts another.
+    pub fn command_in_group(&self, program: &str) -> Command {
         let mut command = Command::new(program);
-        command.env_clear().envs(self.env()).process_group(0);
+        command.env_clear().envs(self.env());
         if let Some((uid, gid)) = self.0 {
             // As root, `uid` also drops root's supplementary groups.
             command.uid(uid).gid(gid);

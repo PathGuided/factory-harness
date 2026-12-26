@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A run that nearly fills the model's context window, or that the provider refuses as too long, is shortened and continues. The spec, your messages and your decisions stay word for word.
 - A fresh session reviews a copy of the finished work against the spec before a run can finish. `--review-model` and `--review-provider` choose another model for it. The result has `reviewed`, `reviews`, `review_model`, `findings` and `rejected_findings`.
 - With `--subagents <n>`, the agent can give up to `n` parts of the work to subagents that run at the same time in copies of the checkout. Their changes are merged. Off by default.
+- With `--witness <model>`, another model tries to prove with small programs that the finished work breaks the spec. The harness runs each one again before the agent sees it, and once more after a repair. Off by default. It takes the place of the review unless `--review-model` is given. The result has `witness`.
 - `--shell-user` runs the agent's commands as a user who cannot read the API key or the event log.
 
 ### Fixed

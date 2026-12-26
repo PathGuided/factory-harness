@@ -75,6 +75,7 @@ pub fn failed(text: impl Into<String>) -> Outcome {
 
 pub struct BashRun {
     pub text: String,
+    pub started: bool,
     /// None when bash did not start or was killed.
     pub exit_code: Option<i32>,
     pub timed_out: bool,
@@ -85,16 +86,40 @@ pub struct BashRun {
 
 /// Run one command. Dropping the future kills everything the command started.
 pub async fn bash(identity: Identity, cwd: PathBuf, script: String, timeout_s: u64) -> BashRun {
+    let mut command = identity.command("bash");
+    command.arg("-c").arg(script).current_dir(cwd);
+    let mut run = capture(command, timeout_s).await;
+    let note = match run.exit_code {
+        _ if !run.started => String::new(),
+        _ if run.timed_out => format!("Killed after {timeout_s} s."),
+        None => "Killed by a signal.".into(),
+        Some(0) => String::new(),
+        Some(code) => format!("Exit code {code}"),
+    };
+    if !note.is_empty() {
+        if !run.text.is_empty() && !run.text.ends_with('\n') {
+            run.text.push('\n');
+        }
+        run.text.push_str(&note);
+    }
+    if run.text.is_empty() {
+        run.text = "(no output)".into();
+    }
+    run
+}
+
+/// Run a program that is the first of its process group, and return what it wrote.
+pub async fn capture(mut command: std::process::Command, timeout_s: u64) -> BashRun {
     let not_started = |error: std::io::Error| BashRun {
         text: format!("Could not start bash: {error}"),
+        started: false,
         exit_code: None,
         timed_out: false,
         truncated: false,
         background: None,
     };
     // One pipe for both streams keeps their order.
-    let mut command = identity.command("bash");
-    command.arg("-c").arg(script).current_dir(cwd).stdin(Stdio::null());
+    command.stdin(Stdio::null());
     let started = std::io::pipe().and_then(|(output, input)| {
         command.stdout(input.try_clone()?).stderr(input);
         let mut command = tokio::process::Command::from(command);
@@ -135,24 +160,9 @@ pub async fn bash(identity: Identity, cwd: PathBuf, script: String, timeout_s: u
         }
     }
     let exit_code = status.flatten();
-    let (mut text, truncated) = capture.text();
-    let note = match exit_code {
-        _ if timed_out => format!("Killed after {timeout_s} s."),
-        None => "Killed by a signal.".into(),
-        Some(0) => String::new(),
-        Some(code) => format!("Exit code {code}"),
-    };
-    if !note.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&note);
-    }
-    if text.is_empty() {
-        text = "(no output)".into();
-    }
+    let (text, truncated) = capture.text();
     let background = group.alive().then_some(group);
-    BashRun { text, exit_code, timed_out, truncated, background }
+    BashRun { text, started: true, exit_code, timed_out, truncated, background }
 }
 
 /// The first and last 32 KB of an output of any size.
@@ -190,8 +200,8 @@ impl Capture {
 
 /// Run a file tool in a helper process as the shell user, so the operating system
 /// applies the same permissions to it as to `bash`.
-pub fn file_tool(identity: Identity, cwd: &Path, readable: &Path, tool: &str, input: &Value) -> Outcome {
-    let request = json!({ "cwd": cwd, "readable": readable, "tool": tool, "input": input }).to_string();
+pub fn file_tool(identity: Identity, cwd: &Path, readable: &Path, probes: Option<&Path>, tool: &str, input: &Value) -> Outcome {
+    let request = json!({ "cwd": cwd, "readable": readable, "probes": probes, "tool": tool, "input": input }).to_string();
     let run = std::env::current_exe().and_then(|program| {
         let mut command = identity.command(&program.to_string_lossy());
         command.arg("file-tool").current_dir(cwd);
@@ -227,6 +237,7 @@ fn run_file_tool(request: &Value) -> Result<String, String> {
     if tool == "read" {
         allowed.push(text(request, "readable")?.into());
     }
+    allowed.extend(request["probes"].as_str().map(PathBuf::from));
     let path = confine(&cwd.join(&shown), &allowed).ok_or(format!("{shown} is outside the working directory. Use bash."))?;
     // Opening a pipe or a device can wait forever.
     match fs::metadata(&path) {

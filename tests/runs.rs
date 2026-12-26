@@ -1130,3 +1130,307 @@ fn total_cost_usd_counts_a_killed_review_and_a_killed_subagent() {
     let (_, result) = project.resume(&provider, &project.checkout(), &[]).end();
     assert_eq!(format!("{:.2}", result["total_cost_usd"].as_f64().unwrap()), "0.05", "{result}");
 }
+
+/// Replies of a witness that saves probes and names them.
+fn witness(save: &str, reply: &'static str) -> [Reply; 2] {
+    [part("Witness", bash(save)), part("Witness", Reply::Text(reply))]
+}
+
+const WITNESS: [&str; 4] = ["--witness", "example/other", "--witness-provider", "example"];
+
+#[test]
+fn a_witness_shows_a_failure_until_it_is_repaired() {
+    let [save, reply] = witness(
+        // The first imports an installed dependency. The second passes, and the third would replace a file.
+        "git status --short | grep node_modules && exit
+         if [ -e target/.env ]; then touch \"$HOME/saw-target\"; fi
+         echo '[ \"$(cat greeting.txt)\" = \"$(cat node_modules/dep/word)\" ] || { echo \"got $(cat greeting.txt)\"; exit 1; }' > PROBES/word.sh
+         echo 'grep -q good greeting.txt' > passes.sh; cp PROBES/word.sh PROBES/other.sh; echo spoiled > node_modules/dep/word",
+        r#"I found these: {"witnesses": [
+            {"file": "PROBES/word.sh", "rel_dest": "checks/word.sh", "run_cmd": "sh checks/word.sh", "spec_quote": "to goodbye", "summary": "The word is cut off"},
+            {"file": "passes.sh", "rel_dest": "", "run_cmd": "sh passes.sh", "summary": "Passes"},
+            {"file": "other.sh", "rel_dest": "greeting.txt", "run_cmd": "false", "summary": "Replaces a file"}]}"#,
+    );
+    let (_root, project, provider) = setup(vec![
+        call("write", json!({ "path": "greeting.txt", "content": "good\n" })),
+        Reply::Text("Done."),
+        save,
+        reply,
+        call("write", json!({ "path": "greeting.txt", "content": "goodbye\n" })),
+        Reply::Text("Repaired."),
+    ]);
+    std::fs::write(project.checkout().join(".git/info/exclude"), "node_modules/\ntarget/\n").unwrap();
+    std::fs::create_dir(project.checkout().join("target")).unwrap();
+    std::fs::write(project.checkout().join("target/.env"), "private").unwrap();
+    std::fs::create_dir_all(project.checkout().join("node_modules/dep")).unwrap();
+    std::fs::write(project.checkout().join("node_modules/dep/word"), "goodbye\n").unwrap();
+
+    let mut run = project.run(&provider, &WITNESS);
+    let files = run.event("subagent_start")["files"].clone();
+    let (code, result) = run.end();
+    if files == "copy" {
+        assert!(!project.root.join("home/saw-target").exists(), "the witness copy included ignored build output");
+    }
+    assert_eq!((code, &result["report"], &result["witness"]["outcome"]), (0, &json!("Repaired."), &json!("passed")), "{result}");
+    let probes = result["witness"]["probes"].as_array().unwrap();
+    assert_eq!((probes.len(), &probes[0]["summary"], &probes[0]["status"]), (1, &json!("The word is cut off"), &json!("passed")));
+    // It takes the place of the review by the same model.
+    assert_eq!((&result["reviews"], &result["review_model"], &result["reviewed"]), (&json!(0), &Value::Null, &json!(false)));
+    assert_eq!(format!("{:.2}", result["cost_usd"].as_f64().unwrap()), "0.06", "{result}");
+
+    let told = provider.last_conversation();
+    assert!(told.contains("The word is cut off") && told.contains("got good"), "{told}");
+    assert!(!told.contains("Replaces a file"), "{told}");
+    let statuses: Vec<_> = project
+        .read("run/events.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["type"] == "witness")
+        .map(|event| event["probes"].as_array().unwrap().iter().map(|probe| probe["run"]["status"].clone()).collect())
+        .unwrap();
+    assert_eq!(statuses, ["failed", "passed", "probe-invalid"]);
+    // Neither the witness nor a probe changed the checkout.
+    assert_eq!(project.git(&project.checkout(), &["status", "--porcelain"]), "M greeting.txt");
+    assert_eq!(project.read("checkout/node_modules/dep/word"), "goodbye\n");
+}
+
+#[test]
+fn a_probe_that_the_agent_does_not_repair_is_named_in_the_result() {
+    let [save, reply] = witness(
+        "echo 'exit 1' > PROBES/no.sh",
+        r#"{"witnesses": [{"file": "no.sh", "rel_dest": "no.sh", "run_cmd": "sh no.sh", "summary": "Never right"}]}"#,
+    );
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        Reply::Text("Done."),
+        save,
+        reply,
+        bash("echo more > more.txt"),
+        Reply::Text("Changed something."),
+        bash("echo more >> more.txt"),
+        Reply::Text("The probe is wrong."),
+    ]);
+    let (code, result) = project.run(&provider, &WITNESS).end();
+    assert_eq!((code, &result["report"]), (0, &json!("The probe is wrong.")), "{result}");
+    assert_eq!(result["witness"]["outcome"], "failing");
+    assert_eq!(result["witness"]["probes"][0]["summary"], "Never right");
+    assert_eq!(provider.last_conversation().matches("[modulator witness: replay]").count(), 1);
+}
+
+#[test]
+fn a_probe_that_cannot_run_again_does_not_count_as_repaired() {
+    let found = |command| {
+        witness(
+            "echo PROBES > $HOME/where; echo 'exit 1' > PROBES/no.sh",
+            Box::leak(
+                json!({ "witnesses": [{ "file": "no.sh", "rel_dest": "no.sh", "run_cmd": command, "summary": "Real" }] })
+                    .to_string()
+                    .into_boxed_str(),
+            ),
+        )
+    };
+    // The harness saves a deleted probe again, but it does not have the other files that one needs.
+    for (command, removal, outcome) in
+        [("sh no.sh", "rm -r \"$(cat $HOME/where)\"", "failing"), ("bash ./tool.sh", "rm tool.sh", "skipped")]
+    {
+        let [save, reply] = found(command);
+        let (_root, project, provider) = setup(vec![
+            bash("echo 'exit 1' > tool.sh"),
+            Reply::Text("Done."),
+            save,
+            reply,
+            bash(&format!("{removal}; echo more > more.txt")),
+            Reply::Text("Cleaned up."),
+            Reply::Text("The probe is wrong."),
+        ]);
+        let (code, result) = project.run(&provider, &WITNESS).end();
+        assert_eq!((code, &result["witness"]["outcome"]), (0, &json!(outcome)), "{result}");
+        assert_eq!(result["witness"]["probes"][0]["summary"], "Real");
+    }
+}
+
+#[test]
+fn a_failure_stays_known_after_another_search_finds_nothing() {
+    // The new instruction arrives during the first search.
+    let [save, reply] = witness(
+        "until [ -e $HOME/go ]; do sleep 0.02; done; echo 'exit 1' > PROBES/no.sh",
+        r#"{"witnesses": [{"file": "no.sh", "rel_dest": "no.sh", "run_cmd": "sh no.sh", "summary": "Real"}]}"#,
+    );
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        Reply::Text("Done."),
+        save,
+        reply,
+        Reply::Text("The probe is wrong."),
+        bash("echo more > more.txt"),
+        Reply::Text("Did more."),
+        Reply::Text("Still wrong."),
+        part("Witness", Reply::Text(r#"{"witnesses": []}"#)),
+    ]);
+    let mut run = project.run(&provider, &WITNESS);
+    run.event("subagent_start");
+    run.send(json!({ "type": "follow_up", "id": "1", "message": "Also add more.txt." }));
+    run.event("command");
+    std::fs::write(project.root.join("home/go"), "").unwrap();
+    let (code, result) = run.end();
+    assert_eq!((code, &result["subagents"], &result["witness"]["outcome"]), (0, &json!(2), &json!("failing")), "{result}");
+    assert_eq!(result["witness"]["probes"][0]["summary"], "Real");
+}
+
+#[test]
+fn the_agent_is_told_when_repaired_work_breaks_again() {
+    let [save, reply] = witness(
+        "until [ -e $HOME/go ]; do sleep 0.02; done; echo 'grep -q goodbye greeting.txt' > PROBES/word.sh",
+        r#"{"witnesses": [{"file": "word.sh", "rel_dest": "word.sh", "run_cmd": "sh word.sh", "summary": "The word is cut off"}]}"#,
+    );
+    let say = |word: &str| call("write", json!({ "path": "greeting.txt", "content": word }));
+    let (_root, project, provider) = setup(vec![
+        say("good"),
+        Reply::Text("Done."),
+        save,
+        reply,
+        say("goodbye"),
+        Reply::Text("Repaired."),
+        part("Witness", Reply::Text(r#"{"witnesses": []}"#)),
+        say("good, more"),
+        Reply::Text("Did more."),
+        say("goodbye, more"),
+        Reply::Text("Repaired again."),
+        part("Witness", Reply::Text(r#"{"witnesses": []}"#)),
+    ]);
+    let mut run = project.run(&provider, &WITNESS);
+    run.event("subagent_start");
+    std::fs::write(project.root.join("home/go"), "").unwrap();
+    // The repair passed, and this arrives before the search that a new instruction starts is over.
+    run.until(|event| event["type"] == "witness" && event["phase"] == "search");
+    run.send(json!({ "type": "follow_up", "id": "1", "message": "Add more." }));
+    let (code, result) = run.end();
+    assert_eq!((code, &result["witness"]["outcome"]), (0, &json!("passed")), "{result}");
+    assert_eq!(result["report"], "Repaired again.");
+}
+
+#[test]
+fn a_witness_never_makes_the_run_exceed_its_turns() {
+    let [save, reply] = witness(
+        "echo 'exit 1' > PROBES/no.sh",
+        r#"{"witnesses": [{"file": "no.sh", "rel_dest": "no.sh", "run_cmd": "sh no.sh", "summary": "Real"}]}"#,
+    );
+    let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), save, reply]);
+    let mut args = WITNESS.to_vec();
+    args.extend(["--turns", "2"]);
+    let (code, result) = project.run(&provider, &args).end();
+    assert_eq!((code, &result["witness"]["outcome"]), (0, &json!("failing")), "{result}");
+    assert_eq!(result["witness"]["reason"], "The turn limit left too little for a repair.");
+}
+
+#[test]
+fn nothing_found_is_not_reported_for_an_instruction_that_was_not_searched() {
+    let [save, reply] = witness(
+        "echo 'exit 1' > PROBES/no.sh; echo 'touch $HOME/slow; sleep 60' > PROBES/slow.sh",
+        r#"{"witnesses": [{"file": "no.sh", "rel_dest": "no.sh", "run_cmd": "sh no.sh", "summary": "Real"},
+            {"file": "slow.sh", "rel_dest": "slow.sh", "run_cmd": "sh slow.sh", "summary": "Slow"}]}"#,
+    );
+    let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), save, reply]);
+    let mut run = project.run(&provider, &WITNESS);
+    run.event("subagent_end");
+    while !project.root.join("home/slow").exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::process::Command::new("kill").arg(run.child.id().to_string()).status().unwrap();
+    let (code, result) = run.end();
+    // The first probe had failed before the signal.
+    assert_eq!((code, &result["witness"]["outcome"]), (130, &json!("failing")), "{result}");
+
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        Reply::Text("Done."),
+        part("Witness", bash("until [ -e $HOME/go ]; do sleep 0.02; done")),
+        part("Witness", Reply::Text(r#"{"witnesses": []}"#)),
+        Reply::Error(400, "Gone", None),
+    ]);
+    let mut run = project.run(&provider, &WITNESS);
+    run.event("subagent_start");
+    run.send(json!({ "type": "follow_up", "id": "1", "message": "Add more." }));
+    run.event("command");
+    std::fs::write(project.root.join("home/go"), "").unwrap();
+    let (_, result) = run.end();
+    assert_eq!(result["witness"]["outcome"], "skipped", "{result}");
+}
+
+#[test]
+fn a_probe_is_never_saved_over_the_work() {
+    let (_root, project, _) = setup(vec![]);
+    let checkout = project.checkout();
+    let probe = |file: String| json!({ "file": file, "rel_dest": "", "run_cmd": "exit 1", "summary": "Real" });
+    let outside = format!("../../..{}/greeting.txt", checkout.display());
+    let reply = json!({ "witnesses": [probe(outside), probe("link/greeting.txt".into())] });
+    let provider = Provider::new(vec![
+        edit(),
+        Reply::Text("Done."),
+        part("Witness", bash(&format!("ln -s '{}' PROBES/link", checkout.display()))),
+        part("Witness", Reply::Text(Box::leak(reply.to_string().into_boxed_str()))),
+        Reply::Text("The probe is wrong."),
+    ]);
+    let (code, result) = project.run(&provider, &WITNESS).end();
+    assert_eq!((code, &result["witness"]["outcome"]), (0, &json!("skipped")), "{result}");
+    // Saving a probe makes it executable.
+    let mode = std::os::unix::fs::PermissionsExt::mode(&checkout.join("greeting.txt").metadata().unwrap().permissions());
+    assert_eq!(mode & 0o111, 0);
+}
+
+#[test]
+fn a_missing_witness_model_does_not_block_resume() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Error(400, "Stopped", None)]);
+    assert_eq!(project.run(&provider, &WITNESS).end().0, 7);
+
+    let provider = Provider::new(vec![Reply::MissingModel("example/other"), Reply::Text("Done.")]);
+    let clone = project.clone_checkout("clone");
+    let (code, result) = project.resume(&provider, &clone, &[]).end();
+    assert_eq!((code, &result["witness"]["outcome"]), (0, &json!("skipped")), "{result}");
+    assert!(result["witness"]["reason"].as_str().unwrap().contains("does not offer example/other"), "{result}");
+    assert_eq!(project.read("clone/greeting.txt"), "goodbye\n");
+}
+
+#[test]
+fn a_witness_that_fails_does_not_fail_the_run_and_a_new_instruction_starts_another() {
+    let nothing = || part("Witness", Reply::Text(r#"{"witnesses": []}"#));
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        Reply::Text("Done."),
+        part("Witness", Reply::Error(400, "No such model", None)),
+        bash("echo more > more.txt"),
+        Reply::Text("Did more."),
+        nothing(),
+    ]);
+    let (code, result) = project.run(&provider, &WITNESS).end();
+    assert_eq!((code, &result["witness"]["outcome"]), (0, &json!("skipped")), "{result}");
+    assert!(result["witness"]["reason"].as_str().unwrap().contains("No such model"), "{result}");
+    let (code, result) = project.resume(&provider, &project.checkout(), &["--message", "Add more."]).end();
+    assert_eq!((code, &result["witness"]["outcome"]), (0, &json!("none")), "{result}");
+    let task = provider.requests().last().unwrap()["messages"][1]["content"].to_string();
+    assert!(task.contains("Later instruction: Add more."), "{task}");
+}
+
+#[test]
+#[ignore = "requires root on Linux that allows overlay mounts"]
+fn shell_user_witness_in_a_layer() {
+    let [save, reply] = witness(
+        "id -u > PROBES/user; ls ignored/kept && echo 'id -u; cat ignored/kept; env | grep -c OPENROUTER_API_KEY; exit 1' > PROBES/no.sh",
+        r#"{"witnesses": [{"file": "no.sh", "rel_dest": "no.sh", "run_cmd": "sh no.sh", "summary": "Never right"}]}"#,
+    );
+    let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), save, reply, Reply::Text("The probe is wrong.")]);
+    std::fs::create_dir(project.checkout().join("ignored")).unwrap();
+    std::fs::write(project.checkout().join("ignored/kept"), "from the checkout\n").unwrap();
+    let owned = std::process::Command::new("chown").args(["-R", "1000:1000"]).arg(&project.root).status().unwrap();
+    assert!(owned.success());
+    std::fs::set_permissions(&project.root, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut args = WITNESS.to_vec();
+    args.extend(["--shell-user", "1000:1000"]);
+    let mut run = project.run(&provider, &args);
+    assert_eq!(run.event("subagent_start")["files"], "layer");
+    let (code, result) = run.end();
+    assert_eq!((code, &result["witness"]["outcome"]), (0, &json!("failing")), "{result}");
+    let told = provider.last_conversation();
+    assert!(told.contains("1000\nfrom the checkout\n0\n"), "{told}");
+    assert!(!project.checkout().join("no.sh").exists());
+}

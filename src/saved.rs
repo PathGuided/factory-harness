@@ -29,6 +29,9 @@ pub struct Saved {
     pub task: String,
     pub model: Model,
     pub review_model: Model,
+    /// Whether the work is reviewed. A witness can take the place of the review.
+    pub self_review: bool,
+    pub witness_model: Option<Model>,
     pub stacks: Vec<String>,
     pub start_commit: String,
     /// Every message of the run. Modulator rebuilds its state from them.
@@ -76,6 +79,8 @@ impl Saved {
             model: model(&start["model"]),
             // Runs from before there were reviews name no reviewer.
             review_model: model(if start["review_model"].is_object() { &start["review_model"] } else { &start["model"] }),
+            self_review: start.get("review_model").is_none_or(Value::is_object),
+            witness_model: start["witness_model"].is_object().then(|| model(&start["witness_model"])),
             messages: vec![],
             conversation: vec![],
             instructions: vec![],

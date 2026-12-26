@@ -7,6 +7,7 @@ use crate::openrouter::{Client, Failure, Model, Offer};
 use crate::process::{Group, Identity};
 use crate::saved::{answer_text, calls, check_answer, shorten, span, Pending, Queued, Saved};
 use crate::tools::{self, failed, Outcome};
+use crate::witness::Witness;
 use crate::workspace::{Snapshot, Workspace};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -36,6 +37,8 @@ pub struct Limits {
     pub subagents: usize,
     /// The checkout of the run that started this one for a part of its work.
     pub part_of: Option<PathBuf>,
+    /// This run is a witness, and saves its probes in that folder.
+    pub probes: Option<PathBuf>,
 }
 
 /// Why the current work stopped.
@@ -48,6 +51,16 @@ pub enum Stop {
 pub struct End {
     outcome: &'static str,
     reason: Option<String>,
+}
+
+impl End {
+    pub fn is_limit(&self) -> bool {
+        self.outcome == "out-of-budget"
+    }
+
+    pub fn why(self) -> String {
+        self.reason.unwrap_or_default()
+    }
 }
 
 fn end<T>(outcome: &'static str, reason: impl Into<String>) -> Result<T, Stop> {
@@ -105,7 +118,10 @@ pub struct Session {
     /// The one at work.
     pub agent: Agent,
     pub review_model: Model,
+    /// Whether the finished work is reviewed.
+    pub self_review: bool,
     pub review_offer: Offer,
+    pub witness: Option<Witness>,
     pub stacks: Vec<String>,
     pub workspace: Workspace,
     pub identity: Identity,
@@ -179,6 +195,16 @@ fn review_prompt(cwd: &str, instructions: &str, start_text: &str) -> String {
         "Files that Git ignores, such as installed dependencies and build output, are not in this copy. Install what you need to run checks, and change nothing outside the copy.",
         "A reply without a tool call ends the review.",
         instructions,
+        start_text,
+    ].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
+/// The task has the instructions, because they are the same in Modulator's own harness.
+pub fn witness_prompt(cwd: &str, probes: &Path, start_text: &str) -> String {
+    [
+        &format!("You are working alone in {cwd}. Nobody will answer questions, so decide and continue."),
+        &format!("Your tools are bash, read and write. Use read and write for files in that directory and in {}, and bash for anything else. Each command starts in a fresh shell in that directory. Set timeout_s for slow commands, and redirect the output of anything you leave running in the background. Exit codes are reported for you.", probes.display()),
+        "A reply without a tool call ends your work.",
         start_text,
     ].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
@@ -395,7 +421,7 @@ impl Session {
         self.message(message, json!({}))
     }
 
-    fn engine(&mut self, name: &str, input: Value) -> Result<Value, Stop> {
+    pub fn engine(&mut self, name: &str, input: Value) -> Result<Value, Stop> {
         let result = self.agent.engine.call(name, &input);
         let seen = self.agent.engine.call("drain", &Value::Null).map_err(broken)?;
         for delivery in seen["deliveries"].as_array().into_iter().flatten() {
@@ -648,7 +674,7 @@ impl Session {
             event["details"] = json!({ "truncation": { "truncated": run.truncated } });
             (run.text, run.exit_code != Some(0))
         } else {
-            let run = tools::file_tool(self.identity, &self.agent.root, &self.agent.scratch, &name, &input);
+            let run = tools::file_tool(self.identity, &self.agent.root, &self.agent.scratch, self.limits.probes.as_deref(), &name, &input);
             (run.text, run.is_error)
         };
         event["content"] = blocks(&text);
@@ -809,6 +835,12 @@ impl Session {
         if self.report.is_empty() {
             return self.refuse("Your reply was empty. Continue, or reply with your final report.");
         }
+        if self.limits.probes.is_some() {
+            return match self.engine("witnesses", json!(self.report))? {
+                Value::Null => self.refuse("Finish with only the JSON described in your task."),
+                _ => Err(Stop::End(End { outcome: "finished", reason: None })),
+            };
+        }
         if self.workspace.head().map_err(broken)? != self.start_commit {
             let text = format!(
                 "HEAD moved from the starting commit. Run `git reset --soft {}` so your changes are uncommitted, then finish.",
@@ -839,6 +871,12 @@ impl Session {
         if let Some(reason) = attempt["blocked"].as_str() {
             return end("blocked", reason);
         }
+        if self.queue.is_empty() {
+            if let Some(message) = self.witness_check().await? {
+                self.agent.refused = 0;
+                return self.say(&message);
+            }
+        }
         if !self.queue.is_empty() {
             self.agent.refused = 0;
             return self.deliver(0);
@@ -866,7 +904,7 @@ impl Session {
         let number = self.reviews;
         let (cost, usage) = (self.cost, self.usage);
         self.log.event("review_start", json!({ "number": number, "model": self.review_model.id })).map_err(broken)?;
-        let temporary = self.place_for_copies()?;
+        let temporary = self.place_for_copies().map_err(broken)?;
         let parent = temporary.as_ref().map_or(self.run_dir.as_path(), |dir| dir.path());
         let copy = parent.join(format!("review-{number}"));
         let scratch = if temporary.is_some() { parent.join("scratch") } else { parent.join(format!("scratch/review-{number}")) };
@@ -1030,7 +1068,8 @@ impl Session {
         let mut result = json!({
             "outcome": outcome, "reason": reason, "report": self.report,
             "reviewed": outcome == "finished" && self.review["reviewed"] == true,
-            "subagents": self.subagents, "reviews": self.reviews, "review_model": self.review_model.id,
+            "subagents": self.subagents, "reviews": self.reviews, "review_model": self.self_review.then_some(&self.review_model.id),
+            "witness": self.witness.as_ref().map(|witness| witness.result(self.snapshot.as_ref().filter(|_| unsaved.is_none()).map(|snapshot| snapshot.tree.as_str()), Some(&self.requirements()))),
             "findings": self.review["findings"], "rejected_findings": self.review["rejectedFindings"],
             "turns": self.agent.turns, "cost_usd": self.cost, "total_cost_usd": self.earlier_cost + self.cost,
             "usage": { "input": input, "output": output, "cache_read": cache_read, "cache_write": cache_write },

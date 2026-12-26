@@ -9,6 +9,7 @@ mod saved;
 mod session;
 mod subagents;
 mod tools;
+mod witness;
 mod workspace;
 
 use clap::{Args, Parser, Subcommand};
@@ -46,7 +47,7 @@ enum Task {
         /// OpenRouter provider slug that must serve the model. Repeat to allow several
         #[arg(long)]
         provider: Vec<String>,
-        /// Reasoning effort of both models, such as low, medium or high
+        /// Reasoning effort of all models, such as low, medium or high
         #[arg(long)]
         reasoning: Option<String>,
         /// Another model for the review of the finished work. The default is the same model
@@ -55,6 +56,13 @@ enum Task {
         /// OpenRouter provider slug that must serve the review model. Repeat to allow several
         #[arg(long, requires = "review_model")]
         review_provider: Vec<String>,
+        /// Another model that tries to prove that the finished work breaks the spec. It takes the
+        /// place of the review, unless you give --review-model too
+        #[arg(long)]
+        witness: Option<String>,
+        /// OpenRouter provider slug that must serve the witness. Repeat to allow several
+        #[arg(long, requires = "witness")]
+        witness_provider: Vec<String>,
         /// Modulator stack pack to turn on. Repeat for several
         #[arg(long)]
         stack: Vec<String>,
@@ -89,6 +97,14 @@ enum Task {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<std::ffi::OsString>,
     },
+    /// Internal: run bash as the shell user, in the process group of this program
+    #[command(hide = true)]
+    InShell {
+        #[arg(long)]
+        shell_user: Option<String>,
+        #[arg(last = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Internal: check that a layer shows a clean checkout with its own Git data
     #[command(hide = true)]
     CheckLayer {
@@ -118,6 +134,9 @@ struct Options {
     /// Internal: this run does a part of the work in that checkout
     #[arg(long, hide = true)]
     part_of: Option<PathBuf>,
+    /// Internal: this run is a witness, and saves its probes in that folder
+    #[arg(long, hide = true, requires = "part_of")]
+    probes: Option<PathBuf>,
     /// Run commands and file tools as <uid>:<gid>. Needs root
     #[arg(long)]
     shell_user: Option<String>,
@@ -155,6 +174,16 @@ fn main() {
         note(&layer::enter(checkout, git_objects, upper, args));
         std::process::exit(1);
     }
+    if let Task::InShell { shell_user, args } = &task {
+        note(&match shell_user.as_deref().map(Identity::parse).transpose() {
+            Ok(identity) => {
+                let mut bash = identity.unwrap_or_default().command_in_group("bash");
+                std::os::unix::process::CommandExt::exec(bash.args(args)).to_string()
+            }
+            Err(problem) => problem,
+        });
+        std::process::exit(126);
+    }
     if let Task::CheckLayer { commit, shell_user } = &task {
         let problem = check_layer(commit, shell_user.as_deref()).err();
         problem.iter().for_each(|problem| note(problem));
@@ -175,17 +204,30 @@ fn main() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("an async runtime");
     let result = runtime.block_on(async {
         match task {
-            Task::Run { spec, model, provider, reasoning, review_model, review_provider, stack, run_dir, options } => {
+            Task::Run {
+                spec,
+                model,
+                provider,
+                reasoning,
+                review_model,
+                review_provider,
+                witness,
+                witness_provider,
+                stack,
+                run_dir,
+                options,
+            } => {
                 let pi = pi_dir();
-                let model = openrouter::resolve(&model, provider, reasoning.clone(), pi.as_deref())?;
-                let review_model = match review_model {
-                    Some(id) => openrouter::resolve(&id, review_provider, reasoning, pi.as_deref())?,
-                    None => model.clone(),
+                let resolve = |id: &str, pins| openrouter::resolve(id, pins, reasoning.clone(), pi.as_deref());
+                let models = Models {
+                    model: resolve(&model, provider)?,
+                    review: review_model.map(|id| resolve(&id, review_provider)).transpose()?,
+                    witness: witness.map(|id| resolve(&id, witness_provider)).transpose()?,
                 };
-                start(&spec, [model, review_model], stack, run_dir, options).await
+                start(&spec, models, stack, run_dir, options).await
             }
             Task::Resume { run_dir, answer, message, options } => resume(&run_dir, answer.as_deref(), message, options).await,
-            Task::FileTool | Task::InLayer { .. } | Task::CheckLayer { .. } => unreachable!("handled above"),
+            Task::FileTool | Task::InLayer { .. } | Task::InShell { .. } | Task::CheckLayer { .. } => unreachable!("handled above"),
         }
     });
     let code = match result {
@@ -223,6 +265,7 @@ fn limits(options: &Options) -> Result<(Limits, Identity), String> {
         turns: options.turns,
         subagents: options.subagents.unwrap_or(0),
         part_of: options.part_of.clone(),
+        probes: options.probes.clone(),
         time: minutes(options.minutes, "minutes")?,
         decision_wait: minutes(options.decision_wait, "decision-wait")?,
     };
@@ -230,12 +273,21 @@ fn limits(options: &Options) -> Result<(Limits, Identity), String> {
     Ok((limits, identity.unwrap_or_default()))
 }
 
-/// Check both models before spending anything.
-async fn connect(model: &Model, review_model: &Model) -> Result<(Client, [Offer; 2]), String> {
+struct Models {
+    model: Model,
+    review: Option<Model>,
+    witness: Option<Model>,
+}
+
+/// Check all models before spending anything.
+async fn connect(model: &Model, review_model: &Model, witness: Option<&Model>) -> Result<(Client, [Offer; 2]), String> {
     let client = Client::new(openrouter::key(pi_dir().as_deref())?);
     let offer = client.offer(model).await.map_err(|failure| failure.reason)?;
     let review_offer =
         if review_model == model { offer.clone() } else { client.offer(review_model).await.map_err(|failure| failure.reason)? };
+    if let Some(witness) = witness.filter(|witness| *witness != model && *witness != review_model) {
+        client.offer(witness).await.map_err(|failure| failure.reason)?;
+    }
     Ok((client, [offer, review_offer]))
 }
 
@@ -257,7 +309,7 @@ fn cwd() -> Result<PathBuf, String> {
 
 async fn start(
     spec: &Path,
-    [model, review_model]: [Model; 2],
+    Models { model, review, witness }: Models,
     stacks: Vec<String>,
     run_dir: Option<PathBuf>,
     options: Options,
@@ -271,13 +323,16 @@ async fn start(
     let run_id = format!("{}-{}", time.trim_end_matches('Z'), &engine::uuid()[..8]);
     let workspace = Workspace::open(&cwd()?, identity, &run_id)?;
     let start_commit = workspace.head().map_err(|_| "The checkout has no commit yet.")?;
-    if !workspace.clean()? {
+    // A witness is there to check uncommitted changes.
+    if limits.probes.is_none() && !workspace.clean()? {
         return Err("The checkout has uncommitted changes. Commit them or use a clean clone.".into());
     }
+    let self_review = review.is_some() || witness.is_none();
+    let review_model = review.unwrap_or_else(|| model.clone());
     // A part can lose its parent while the provider is still looking up the model.
     let mut commands = control::listen();
     let (client, offers) = tokio::select! {
-        result = connect(&model, &review_model) => result?,
+        result = connect(&model, &review_model, witness.as_ref()) => result?,
         _ = commands.recv(), if limits.part_of.is_some() => return Err("The run that started this part ended.".into()),
     };
 
@@ -304,7 +359,7 @@ async fn start(
     let event = json!({
         "format": saved::FORMAT, "run_id": run_id, "version": env!("CARGO_PKG_VERSION"), "engine": engine::versions(),
         "run_dir": run_dir, "cwd": workspace.root, "start_commit": start_commit,
-        "model": name(&model), "review_model": name(&review_model), "stacks": stacks, "task": task,
+        "model": name(&model), "review_model": self_review.then(|| name(&review_model)), "witness_model": witness.as_ref().map(name), "stacks": stacks, "task": task,
         "max_subagents": limits.subagents,
     });
     let started = format!("run {run_id} saves to {}", run_dir.display());
@@ -313,6 +368,8 @@ async fn start(
         task: task.clone(),
         model,
         review_model,
+        self_review,
+        witness_model: witness,
         stacks,
         start_commit,
         messages: vec![],
@@ -363,7 +420,8 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         None => None,
     };
     let workspace = Workspace::open(&cwd()?, identity, &saved.run_id)?;
-    let (client, offers) = connect(&saved.model, &saved.review_model).await?;
+    // A saved witness may no longer be available. Let its own process check when the search starts.
+    let (client, offers) = connect(&saved.model, &saved.review_model, None).await?;
 
     let original = workspace.is_original();
     match &saved.snapshot {
@@ -387,8 +445,14 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         // A killed process leaves its copy behind.
         workspace.remove_copy(&run_dir.join(format!("review-{number}")))?;
     }
-    for number in 1..=saved.subagents {
-        workspace.remove_layer(&run_dir.join(format!("subagents/{number}-copy")))?;
+    for entry in std::fs::read_dir(run_dir.join("subagents")).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if ["-copy", "-probes"].iter().any(|end| name.to_string_lossy().ends_with(end)) {
+            // New ones have other names, so this only wastes space.
+            if let Err(problem) = workspace.remove_layer(&entry.path()) {
+                log.event("warning", json!({ "message": problem }))?;
+            }
+        }
     }
     let away = span(now_ms().saturating_sub(saved.last));
     log.event(
@@ -453,9 +517,12 @@ fn assemble(
         return Err("--subagents needs Git 2.38 or later.".into());
     }
     let mut declarations = tools::declarations(limits.subagents);
-    if part_of.is_some() {
-        declarations.retain(|tool| tool["function"]["name"] != "request_decision");
-    }
+    let is_witness = limits.probes.is_some();
+    declarations.retain(|tool| match tool["function"]["name"].as_str() {
+        Some("request_decision") => part_of.is_none(),
+        Some("edit") => !is_witness,
+        _ => true,
+    });
     let engine = Engine::load(identity, &workspace.root)?;
     let state = resume_note.as_ref().map(|note| {
         let mut messages = saved.messages.clone();
@@ -476,7 +543,7 @@ fn assemble(
         "start",
         // The operator approved the rules in the main checkout. The whole work is reviewed there too.
         &json!({
-            "role": "build", "reviewDepth": 0, "selfReview": part_of.is_none(), "cwd": workspace.root, "repoPath": part_of.as_ref().unwrap_or(&workspace.root), "stacks": saved.stacks, "scratchDir": scratch,
+            "role": if is_witness { "review" } else { "build" }, "reviewDepth": is_witness as u8, "selfReview": part_of.is_none() && saved.self_review, "cwd": workspace.root, "repoPath": part_of.as_ref().unwrap_or(&workspace.root), "stacks": saved.stacks, "scratchDir": scratch,
             "model": format!("openrouter/{}", saved.model.id), "sessionId": saved.run_id, "tools": names, "saved": state,
         }),
     )?;
@@ -488,12 +555,11 @@ fn assemble(
         limits.time = limits.time.min(Duration::from_millis(ms as u64));
     }
     let call_ids = saved.messages.iter().flat_map(saved::calls).filter_map(|call| call["id"].as_str().map(String::from)).collect();
-    let system = system_prompt(
-        &workspace.root.to_string_lossy(),
-        started["startText"].as_str().unwrap_or(""),
-        limits.subagents > 0,
-        part_of.is_some(),
-    );
+    let (root, start_text) = (workspace.root.to_string_lossy(), started["startText"].as_str().unwrap_or(""));
+    let system = match &limits.probes {
+        Some(probes) => session::witness_prompt(&root, probes, start_text),
+        None => system_prompt(&root, start_text, limits.subagents > 0, part_of.is_some()),
+    };
     let (snapshot, bundle) = saved.snapshot.map_or((None, None), |(snapshot, bundle, _)| (Some(snapshot), Some(bundle)));
     Ok(Session {
         log,
@@ -518,7 +584,9 @@ fn assemble(
             verdict: None,
         },
         review_model: saved.review_model,
+        self_review: saved.self_review,
         review_offer,
+        witness: saved.witness_model.map(witness::Witness::new),
         stacks: saved.stacks,
         workspace,
         identity,
