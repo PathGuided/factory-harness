@@ -451,7 +451,9 @@ impl Session {
     fn earlier_part(&self, numbers: &[u64]) -> Option<(PathBuf, Snapshot)> {
         let steps = self.steps.as_ref()?;
         let needed = numbers.iter().flat_map(|number| &steps.get(*number).requires).map(|number| steps.get(*number));
-        let dirs = needed.filter_map(|step| step.subagent).map(|number| self.run_dir.join(format!("subagents/{number}")));
+        // On resume, steps grouped together can still name their own interrupted subagent.
+        let finished = needed.filter(|step| step.status == "done");
+        let dirs = finished.filter_map(|step| step.subagent).map(|number| self.run_dir.join(format!("subagents/{number}")));
         let dir = dirs.max_by_key(|dir| std::fs::metadata(dir.join("events.jsonl")).map_or(0, |log| log.len()))?;
         let saved = Saved::read(&complete_events(&std::fs::read(dir.join("events.jsonl")).ok()?)).ok()?;
         saved.snapshot.map(|(files, ..)| (dir, files))

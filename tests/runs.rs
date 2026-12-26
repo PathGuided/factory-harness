@@ -1964,6 +1964,30 @@ fn steps_wait_for_a_provider_that_is_gone() {
     assert_eq!((code, status_of(&result)), (0, vec![("done", 1), ("done", 1)]), "{result}");
 }
 
+// cargo test --test runs resumed_steps_do_not_continue_their_own_unmerged_attempt
+#[test]
+fn resumed_steps_do_not_continue_their_own_unmerged_attempt() {
+    let (_root, project, provider) = setup(vec![
+        part("Step 1: one", bash("echo discarded > one")),
+        part("Step 1: one", Reply::Error(400, "Gone", None)),
+        // Only the first request after resume matters.
+        part("Step 1: one", Reply::Error(400, "Gone", None)),
+    ]);
+    // Steps 1 and 2 share a subagent. Step 3 keeps the plan parallel on resume.
+    let steps = steps(&project, &[("one", &[]), ("two", &[1]), ("three", &[])]);
+    let args = [&steps.each_ref().map(String::as_str)[..], &["--parallel", "1"]].concat();
+    let (code, result) = project.run(&provider, &args).end();
+    assert_eq!(code, 7, "{result}");
+    assert!(!project.checkout().join("one").exists());
+
+    let before = provider.requests().len();
+    let (code, result) = project.resume(&provider, &project.checkout(), &["--parallel", "1"]).end();
+    assert_eq!(code, 7, "{result}");
+    let requests = provider.requests();
+    let retry = requests[before..].iter().find(|request| task_of(request).contains("# Step 1: one")).unwrap();
+    assert!(!retry["messages"].to_string().contains("echo discarded"), "{retry}");
+}
+
 // cargo test --test runs status_counts_a_running_delegate_without_using_a_step_slot
 #[test]
 fn status_counts_a_running_delegate_without_using_a_step_slot() {
