@@ -227,7 +227,7 @@ The reviewer is told to stay in its copy, but it runs as the same user as the ag
 
 ## Subagents
 
-With `--subagents 3`, the agent can give up to three parts of the work away at once. It is **off by default**: we have not measured yet whether it makes runs better, faster or cheaper.
+With `--subagents 3`, the agent can give up to three parts of the work away at once. It is **off by default**: we have not measured yet whether it makes runs better, faster or cheaper. A resumed run keeps this number.
 
 ```sh
 factory-harness run ../spec.md --model tencent/hy4.1-flash --budget 2 --subagents 3
@@ -289,10 +289,10 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `--minutes <n>` | `60` | Stop after this time. Waiting for a decision does not count. |
 | `--turns <n>` | `200` | Stop after this many model replies. Each review has its own count with the same limit. The notes for [long runs](#long-runs) cost money but are not counted. |
 | `--decision-wait <minutes>` | `30` | How long to wait for a decision before saving and exiting. |
-| `--subagents <n>` | `0` | Let the agent use up to this many [subagents](#subagents) at once. |
+| `--subagents <n>` | `0` | Let the agent use up to this many [subagents](#subagents) at once. `resume` keeps the number of the run. |
 | `--shell-user <uid>:<gid>` | the current user | Run commands and file tools as this user. |
 
-`resume` keeps the models, providers and stacks of the run. The limits start again from zero, and `--subagents` must be given again.
+`resume` keeps the models, providers and stacks of the run, and its `--subagents` unless you give another number. The other limits start again from zero, so `--budget` applies to each process alone. `total_cost_usd` in the result is what the whole run has cost so far.
 
 ### Exit codes
 

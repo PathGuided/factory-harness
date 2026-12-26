@@ -2,7 +2,7 @@
 //! of this program, with its own copy of the checkout, run folder and limits.
 use crate::layer::{self, Mount};
 use crate::process;
-use crate::saved::Saved;
+use crate::saved::{self, Saved};
 use crate::session::{broken, Session, Stop};
 use crate::tools::{failed, Outcome};
 use crate::workspace::{Conflict, Snapshot};
@@ -335,15 +335,7 @@ impl Session {
     /// The result of an ended part. What it spent counts for this run.
     fn settle_part(&mut self, part: &Part, errors: String) -> Value {
         let (events, may_have_worked) = match std::fs::read(part.run_dir.join("events.jsonl")) {
-            Ok(log) => {
-                // A kill can split a UTF-8 character in the last line. Keep the complete events.
-                let events: Vec<Value> = log
-                    .split_inclusive(|&byte| byte == b'\n')
-                    .filter(|line| line.ends_with(b"\n"))
-                    .filter_map(|line| serde_json::from_slice(line).ok())
-                    .collect();
-                (events, !log.is_empty())
-            }
+            Ok(log) => (saved::complete_events(&log), !log.is_empty()),
             // Only a missing or empty log tells us the part never started work.
             Err(error) => (Vec::new(), error.kind() != std::io::ErrorKind::NotFound),
         };
@@ -352,7 +344,7 @@ impl Session {
             // It was killed, or it could not start.
             _ => json!({
                 "resumable": !may_have_worked, "outcome": "error", "reason": errors.trim().lines().last().unwrap_or("It stopped without a result."),
-                "cost_usd": Saved::read(&events).map_or(0., |saved| saved.cost),
+                "cost_usd": Saved::read(&events).map_or(0., |saved| saved.total_cost),
             }),
         };
         if result["report"].as_str().is_none_or(str::is_empty) {

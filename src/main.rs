@@ -113,8 +113,8 @@ struct Options {
     #[arg(long, default_value_t = 30.0)]
     decision_wait: f64,
     /// Let the agent give parts of the work to this many subagents at once
-    #[arg(long, default_value_t = 0)]
-    subagents: usize,
+    #[arg(long)]
+    subagents: Option<usize>,
     /// Internal: this run does a part of the work in that checkout
     #[arg(long, hide = true)]
     part_of: Option<PathBuf>,
@@ -221,7 +221,7 @@ fn limits(options: &Options) -> Result<(Limits, Identity), String> {
     let limits = Limits {
         budget_usd: options.budget,
         turns: options.turns,
-        subagents: options.subagents,
+        subagents: options.subagents.unwrap_or(0),
         part_of: options.part_of.clone(),
         time: minutes(options.minutes, "minutes")?,
         decision_wait: minutes(options.decision_wait, "decision-wait")?,
@@ -305,6 +305,7 @@ async fn start(
         "format": saved::FORMAT, "run_id": run_id, "version": env!("CARGO_PKG_VERSION"), "engine": engine::versions(),
         "run_dir": run_dir, "cwd": workspace.root, "start_commit": start_commit,
         "model": name(&model), "review_model": name(&review_model), "stacks": stacks, "task": task,
+        "max_subagents": limits.subagents,
     });
     let started = format!("run {run_id} saves to {}", run_dir.display());
     let saved = Saved {
@@ -322,10 +323,11 @@ async fn start(
         decisions: 0,
         reviews: 0,
         subagents: 0,
+        max_subagents: limits.subagents,
         snapshot: None,
         started_calls: vec![],
         turns: 0,
-        cost: 0.,
+        total_cost: 0.,
         last: now_ms(),
         outcome: None,
     };
@@ -337,7 +339,7 @@ async fn start(
 }
 
 async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, options: Options) -> Result<Value, String> {
-    let (limits, identity) = limits(&options)?;
+    let (mut limits, identity) = limits(&options)?;
     let run_dir = run_dir.canonicalize().map_err(|_| format!("There is no run folder at {}.", run_dir.display()))?;
     let path = run_dir.join("events.jsonl");
     if !path.exists() {
@@ -345,7 +347,9 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
     }
     let (mut log, events) = Log::open(&path)?;
     let mut saved = Saved::read(&events)?;
+    saved.add_unsettled_subagents(&events, &run_dir);
     drop(events);
+    limits.subagents = options.subagents.unwrap_or(saved.max_subagents);
     if saved.outcome.as_deref() == Some("finished") && message.is_none() {
         return Err("This run is finished. Use --message to give it more work.".into());
     }
@@ -389,7 +393,10 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
     let away = span(now_ms().saturating_sub(saved.last));
     log.event(
         "resume",
-        json!({ "run_id": saved.run_id, "version": env!("CARGO_PKG_VERSION"), "engine": engine::versions(), "restored": !original }),
+        json!({
+            "run_id": saved.run_id, "version": env!("CARGO_PKG_VERSION"), "engine": engine::versions(),
+            "restored": !original, "max_subagents": limits.subagents,
+        }),
     )?;
     if let (Some(answer), Some(pending)) = (answer, &mut saved.pending) {
         log.event("decision_answer", json!({ "request_id": pending.request_id, "answer": answer }))?;
@@ -537,6 +544,7 @@ fn assemble(
         review_snapshot: None,
         review: json!({ "findings": [], "rejectedFindings": [] }),
         cost: 0.,
+        earlier_cost: saved.total_cost,
         usage: [0; 4],
         started: Instant::now(),
         waited: Duration::ZERO,
