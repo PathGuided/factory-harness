@@ -698,6 +698,53 @@ fn a_merge_never_overwrites_a_file_that_changed_meanwhile() {
     assert!(told.contains("NOT in your checkout, because your checkout changed") && !told.contains("Its changes are in"), "{told}");
 }
 
+#[test]
+fn subagent_changes_are_withheld_even_when_a_concurrent_edit_is_outside_the_patch() {
+    let (_root, project, provider) = setup(vec![
+        bash("printf '1\\n2\\n3\\n4\\n5\\n6\\n' > list.txt"),
+        delegate(&["first"]),
+        part("first", bash("sed -i.bak s/1/one/ list.txt && rm list.txt.bak; echo new > other.txt; echo 7 >> ../../../checkout/list.txt")),
+        part("first", Reply::Text("Done.")),
+        Reply::Text("Done."),
+    ]);
+    let (code, result) = project.run(&provider, &SUBAGENTS).end();
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(project.read("checkout/list.txt"), "1\n2\n3\n4\n5\n6\n7\n");
+    assert!(!project.checkout().join("other.txt").exists());
+    assert!(provider.last_conversation().contains("your checkout changed"));
+}
+
+#[test]
+fn a_subagent_stops_during_model_discovery_when_its_parent_dies() {
+    let (ready, started) = std::sync::mpsc::channel();
+    let (closed, stopped) = std::sync::mpsc::channel();
+    let (_root, project, provider) = setup(vec![delegate(&["first"]), Reply::PauseDiscovery(ready, closed)]);
+    let mut run = project.run(&provider, &SUBAGENTS);
+    started.recv_timeout(Duration::from_secs(30)).unwrap();
+    run.child.kill().unwrap();
+    run.child.wait().unwrap();
+    stopped.recv_timeout(Duration::from_secs(5)).expect("the child closes its discovery connection");
+}
+
+#[test]
+fn an_unsaved_subagent_keeps_its_files_without_merging_an_earlier_checkpoint() {
+    let (_root, project, provider) = setup(vec![
+        delegate(&["first"]),
+        part("first", bash("echo earlier > greeting.txt")),
+        // Prevent the final Git snapshot after the first checkpoint has been written.
+        part("first", bash(r#"echo latest > greeting.txt; for index in .git/factory-*.index; do touch "$index.lock"; done"#)),
+        part("first", Reply::Text("Done.")),
+        bash("echo parent > other.txt"),
+        Reply::Text("Done."),
+    ]);
+    let (code, result) = project.run(&provider, &SUBAGENTS).end();
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(project.read("checkout/greeting.txt"), "hello\n");
+    assert_eq!(project.read("run/subagents/1-unsaved/greeting.txt"), "latest\n");
+    let told = provider.last_conversation();
+    assert!(told.contains("could not be saved") && told.contains("1-unsaved"), "{told}");
+}
+
 // cargo test --test runs shell_user_subagents_with_a_private_run_parent -- --ignored
 #[test]
 #[ignore = "requires root on Linux"]

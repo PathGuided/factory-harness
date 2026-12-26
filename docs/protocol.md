@@ -102,6 +102,8 @@ If the process was killed, there is no `run_end`. The run can still be resumed.
 | `subagents/<number>/` | The run folder of a subagent, with the same files as this one. `<number>.md` beside it has its instructions. |
 | `scratch/` | Long outputs that Modulator stored for the agent. After a move to another machine, the agent may refer to a path that no longer exists. |
 
+If a subagent cannot save its final files, its changes are left out. The `subagent_end` event gives the location of the working copy in `changes`. Recover the files there before removing the copy. With `--shell-user` the copy is in the container’s temporary directory and lasts only as long as the container.
+
 The folder contains your source code, the task and everything the agent read. It never contains the API key, unless the agent printed it from somewhere else.
 
 One process can use a run folder at a time. On a network file system, this protection depends on its support for file locks.

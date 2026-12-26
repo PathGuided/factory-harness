@@ -230,7 +230,12 @@ async fn start(
     if !workspace.clean()? {
         return Err("The checkout has uncommitted changes. Commit them or use a clean clone.".into());
     }
-    let (client, offers) = connect(&model, &review_model).await?;
+    // A part can lose its parent while the provider is still looking up the model.
+    let mut commands = control::listen();
+    let (client, offers) = tokio::select! {
+        result = connect(&model, &review_model) => result?,
+        _ = commands.recv(), if limits.part_of.is_some() => return Err("The run that started this part ended.".into()),
+    };
 
     let run_dir = match run_dir {
         Some(run_dir) => run_dir,
@@ -280,7 +285,7 @@ async fn start(
         last: now_ms(),
         outcome: None,
     };
-    let mut session = assemble(saved, log, workspace, client, offers, run_dir, limits, identity, None)?;
+    let mut session = assemble(saved, log, workspace, client, offers, run_dir, limits, identity, commands, None)?;
     session.log.event("run_start", event)?;
     note(&started);
     session.open(&task)?;
@@ -368,7 +373,7 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         saved.queue.push(saved::Queued { id: Value::Null, text, follow_up: false });
     }
     note(&format!("run {} resumed from {}", saved.run_id, run_dir.display()));
-    Ok(assemble(saved, log, workspace, client, offers, run_dir, limits, identity, Some(resume_note))?.run().await)
+    Ok(assemble(saved, log, workspace, client, offers, run_dir, limits, identity, control::listen(), Some(resume_note))?.run().await)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -381,6 +386,7 @@ fn assemble(
     run_dir: PathBuf,
     mut limits: Limits,
     identity: Identity,
+    commands: tokio::sync::mpsc::Receiver<control::Command>,
     resume_note: Option<String>,
 ) -> Result<Session, String> {
     let scratch = run_dir.join("scratch");
@@ -470,7 +476,7 @@ fn assemble(
         run_id: saved.run_id,
         task: saved.task,
         start_commit: saved.start_commit,
-        commands: control::listen(),
+        commands,
         listening: true,
         signals: Signals::new()?,
         instructions: saved.instructions,

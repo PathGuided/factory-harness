@@ -9,6 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 /// How long an interrupted subagent may take to stop its programs and save its log.
 const GRACE: Duration = Duration::from_secs(10);
@@ -24,6 +25,7 @@ struct Part {
 enum Work {
     Nothing,
     Unreadable(String),
+    Unsaved(PathBuf),
     /// This commit has them, but they were not merged.
     Left(String, String),
     Merged(String),
@@ -49,7 +51,7 @@ impl Session {
             return Ok(failed(format!("Not run. The files could not be saved. {problem}")));
         }
         let base = self.snapshot.clone().expect("the snapshot that was just saved");
-        let copies = self.place_for_copies()?;
+        let mut copies = self.place_for_copies()?;
         let parent = self.run_dir.join("subagents");
         std::fs::create_dir_all(&parent)
             .and_then(|()| std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o711)))
@@ -76,34 +78,65 @@ impl Session {
             parts.push(part);
             running.push(child.map(|mut child| {
                 inputs.push(child.stdin.take());
-                tokio::spawn(child.wait_with_output())
+                // Drain stderr concurrently, but keep ownership of the child until it is reaped.
+                let mut stderr = child.stderr.take().expect("piped stderr");
+                let errors = tokio::spawn(async move {
+                    let mut bytes = Vec::new();
+                    stderr.read_to_end(&mut bytes).await?;
+                    Ok::<_, std::io::Error>(String::from_utf8_lossy(&bytes).into_owned())
+                });
+                (child, errors)
             }));
         }
 
         let mut ended: Vec<Option<String>> = running.iter().map(|part| part.as_ref().err().cloned()).collect();
-        let wait = async {
-            for (part, ended) in running.iter_mut().zip(&mut ended) {
-                if let (Ok(part), None) = (part, &ended) {
-                    *ended = Some(match part.await {
-                        Ok(Ok(output)) => String::from_utf8_lossy(&output.stderr).into_owned(),
-                        Ok(Err(error)) => error.to_string(),
-                        Err(error) => error.to_string(),
-                    });
+        let stopped;
+        {
+            let wait = async {
+                for (part, ended) in running.iter_mut().zip(&mut ended) {
+                    if let Ok((child, errors)) = part {
+                        *ended = Some(match child.wait().await {
+                            Ok(_) => match errors.await {
+                                Ok(Ok(text)) => text,
+                                Ok(Err(error)) => error.to_string(),
+                                Err(error) => error.to_string(),
+                            },
+                            Err(error) => error.to_string(),
+                        });
+                    }
                 }
+            };
+            tokio::pin!(wait);
+            stopped = self.attend(&mut wait).await.err();
+            if stopped.is_some() {
+                inputs.clear();
+                let _ = tokio::time::timeout(GRACE, wait).await;
             }
-        };
-        tokio::pin!(wait);
-        let stopped = self.attend(&mut wait).await.err();
-        if stopped.is_some() {
-            // A subagent ends itself when its input closes. What is left is killed when dropped.
-            inputs.clear();
-            let _ = tokio::time::timeout(GRACE, wait).await;
+        }
+        for (part, result) in running.into_iter().zip(&ended) {
+            if let (Ok((mut child, errors)), None) = (part, result) {
+                let _ = child.kill().await;
+                errors.abort();
+            }
         }
 
         let mut merged = base.clone();
         let mut results = vec![];
         for (part, errors) in parts.iter().zip(ended) {
-            let result = self.settle_part(part, errors.unwrap_or_default());
+            let mut result = self.settle_part(part, errors.unwrap_or_default());
+            if result["resumable"] == false {
+                // The reported snapshot may be an earlier checkpoint. Keep the actual files,
+                // outside the path that resume cleans up after an interrupted run.
+                let recovered = part.copy.with_file_name(format!("{}-unsaved", part.number));
+                let path = if std::fs::rename(&part.copy, &recovered).is_ok() { &recovered } else { &part.copy };
+                if let Some(dir) = copies.take() {
+                    let _ = dir.keep();
+                }
+                result["outcome"] = json!("error");
+                result["reason"] = json!("The final files could not be saved.");
+                results.push((part, result, Work::Unsaved(path.clone())));
+                continue;
+            }
             let work = match self.workspace.collect(&part.copy, &result, part.number) {
                 Ok(None) => Work::Nothing,
                 Err(problem) => Work::Unreadable(problem),
@@ -137,6 +170,7 @@ impl Session {
             };
             let changes = match (&work, &applied) {
                 (Work::Nothing, _) => "It changed no files.".into(),
+                (Work::Unsaved(path), _) => format!("Its changes were not merged. Recover the files in {}.", path.display()),
                 (Work::Unreadable(problem), _) => format!("Its changes could not be read: {problem}"),
                 (Work::Left(commit, why), _) => left(commit, why),
                 (Work::Merged(commit), Err(why)) => left(commit, why),
@@ -160,6 +194,9 @@ impl Session {
                 result["outcome"].as_str().unwrap_or("error"),
                 result["report"].as_str().unwrap_or(""),
             ));
+            if matches!(work, Work::Unsaved(_)) {
+                continue;
+            }
             if let Err(problem) = self.workspace.remove_copy(&part.copy) {
                 self.log.event("warning", json!({ "message": problem })).map_err(broken)?;
             }

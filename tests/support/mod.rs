@@ -20,6 +20,8 @@ pub enum Reply {
     Text(&'static str),
     /// Let the operator send commands while the request is outstanding.
     PausedText(std::sync::mpsc::Sender<()>, Receiver<()>, &'static str),
+    /// Wait for the client to disconnect during model discovery.
+    PauseDiscovery(std::sync::mpsc::Sender<()>, std::sync::mpsc::Sender<()>),
     /// Send some text, then nothing more.
     Hang,
     Error(u16, &'static str, Option<&'static str>),
@@ -108,6 +110,17 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
     if first.starts_with("GET") {
+        let mut script = script.lock().unwrap();
+        if matches!(script.front(), Some(Reply::PauseDiscovery(..))) {
+            let Some(Reply::PauseDiscovery(ready, closed)) = script.pop_front() else { unreachable!() };
+            drop(script);
+            ready.send(()).unwrap();
+            stream.set_read_timeout(Some(PATIENCE))?;
+            if reader.read(&mut [0; 1])? == 0 {
+                let _ = closed.send(());
+            }
+            return Ok(());
+        }
         let endpoints = json!({ "data": { "endpoints": [{ "tag": "example/fp8", "provider_name": PROVIDER, "context_length": window }] } });
         return respond(&mut stream, "200 OK", "", &endpoints.to_string());
     }
@@ -154,7 +167,7 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
             proceed.recv_timeout(PATIENCE).unwrap();
             (vec![json!({ "content": text })], Some("stop"))
         }
-        Reply::Part(..) => unreachable!("taken apart above"),
+        Reply::Part(..) | Reply::PauseDiscovery(..) => unreachable!("handled above"),
         Reply::Hang => (vec![json!({ "content": "Thinking about it" })], None),
         Reply::From(name) => {
             provider = name;

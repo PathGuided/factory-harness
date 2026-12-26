@@ -73,7 +73,7 @@ impl Workspace {
     }
 
     /// Save all files that Git does not ignore. The checkout and its index stay as they are.
-    pub fn snapshot(&self, last: Option<&Snapshot>) -> Result<Snapshot, String> {
+    fn working_tree(&self) -> Result<String, String> {
         // A separate index, kept between snapshots so Git reads only changed files again.
         let index = self.git_dir.join(format!("factory-{}.index", self.run_id));
         if !index.exists() {
@@ -88,7 +88,11 @@ impl Workspace {
             self.output(command).map(|out| String::from_utf8_lossy(&out).trim().to_string())
         };
         with_index(&["add", "--all", "--", "."])?;
-        let tree = with_index(&["write-tree"])?;
+        with_index(&["write-tree"])
+    }
+
+    pub fn snapshot(&self, last: Option<&Snapshot>) -> Result<Snapshot, String> {
+        let tree = self.working_tree()?;
         let head = self.head()?;
         if let Some(last) = last.filter(|last| last.tree == tree && last.head == head) {
             return Ok(last.clone());
@@ -218,6 +222,10 @@ impl Workspace {
         ]))?;
         if patch.is_empty() {
             return Ok(());
+        }
+        // A patch can still apply after a concurrent edit outside its context lines.
+        if self.working_tree()? != base.tree || self.head()? != base.head {
+            return Err("the files or HEAD no longer match the starting snapshot".into());
         }
         let run =
             process::run(self.command(&["apply", "--whitespace=nowarn"]), Some(&patch), GIT_TIMEOUT).map_err(|error| error.to_string())?;
