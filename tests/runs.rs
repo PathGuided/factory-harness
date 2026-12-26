@@ -1722,3 +1722,268 @@ fn a_plan_that_cannot_be_used_stops_the_run_before_it_costs_anything() {
     }
     assert!(provider.requests().is_empty());
 }
+
+/// A plan with these steps, as (name, the numbers of the steps that it requires).
+fn steps(project: &Project, steps: &[(&str, &[u64])]) -> [String; 2] {
+    let steps: Vec<_> = (1..)
+        .zip(steps)
+        .map(|(number, (name, requires))| json!({ "step": number, "name": name, "description": format!("Do {name}."), "requires": requires }))
+        .collect();
+    let path = project.root.join("spec-steps.json");
+    std::fs::write(&path, json!({ "steps": steps }).to_string()).unwrap();
+    ["--steps".into(), path.to_str().unwrap().into()]
+}
+
+/// A file with ten lines, so that Git can merge changes to different ones.
+fn use_lines(project: &Project) {
+    std::fs::write(project.checkout().join("lines.txt"), (0..10).map(|line| format!("line {line}\n")).collect::<String>()).unwrap();
+    project.git(&project.checkout(), &["add", "."]);
+    project.git(&project.checkout(), &["commit", "-q", "-m", "Lines"]);
+}
+
+fn change(line: u8, to: &str) -> String {
+    format!("sed -i.bak 's/^line {line}$/{to}/' lines.txt && rm lines.txt.bak")
+}
+
+fn status_of(result: &Value) -> Vec<(&str, u64)> {
+    let steps = result["steps"].as_array().unwrap_or_else(|| panic!("no steps in {result}"));
+    steps.iter().map(|step| (step["status"].as_str().unwrap(), step["attempts"].as_u64().unwrap())).collect()
+}
+
+/// Wait until a subagent with this text in its task has asked the model.
+fn wait_for_request(provider: &Provider, text: &str) {
+    let asked = || provider.requests().iter().any(|request| request["messages"][1]["content"].as_str().unwrap().contains(text));
+    while !asked() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn events(project: &Project, kind: &str) -> Vec<Value> {
+    let events = project.read("run/events.jsonl");
+    events.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).filter(|event| event["type"] == kind).collect()
+}
+
+#[test]
+fn independent_steps_change_one_file_at_the_same_time_and_the_next_step_sees_both() {
+    // Each of the first two waits for the other one, so they pass only when they run together.
+    let meet = |own: &str, other: &str, change: String| {
+        bash(&format!(
+            "touch $HOME/{own}; for i in $(seq 100); do [ -e $HOME/{other} ] && break; sleep 0.1; done; [ -e $HOME/{other} ] && {change}"
+        ))
+    };
+    let (_root, project, provider) = setup(vec![
+        part("Step 1: one", meet("one", "two", change(1, "first"))),
+        part("Step 1: one", Reply::Text("Report of one.")),
+        part("Step 2: two", meet("two", "one", change(8, "second") + " && git rm -q greeting.txt")),
+        part("Step 2: two", Reply::Text("Report of two.")),
+        part(
+            "Step 3: three",
+            bash("grep first lines.txt && grep second lines.txt && test ! -e greeting.txt && git diff --quiet HEAD && echo 3 > three"),
+        ),
+        part("Step 3: three", Reply::Text("Report of three.")),
+        Reply::Text("All steps are done."),
+    ]);
+    use_lines(&project);
+    let plan = plan(
+        &project,
+        json!([{ "id": "EV-1", "command": "grep second lines.txt && grep first lines.txt && test -e three", "ownerStep": 3 }]),
+    );
+    let steps = steps(&project, &[("one", &[]), ("two", &[]), ("three", &[1, 2])]);
+    let args: Vec<_> = steps.iter().chain(&plan).map(String::as_str).collect();
+    let (code, result) = project.run(&provider, &args).end();
+    assert_eq!((code, status_of(&result)), (0, vec![("done", 1), ("done", 1), ("done", 1)]), "{result}");
+    let lines = std::fs::read_to_string(project.checkout().join("lines.txt")).unwrap();
+    assert!(lines.contains("first\n") && lines.contains("second\n") && !project.checkout().join("greeting.txt").exists(), "{lines}");
+
+    // The third step knows what the others reported, and the main agent gets all of it.
+    let asked = |text: &str| provider.requests().iter().any(|request| request["messages"][1]["content"].as_str().unwrap().contains(text));
+    assert!(asked("# Already done: Step 2: two\n\nReport of two.") && asked("EV-1: `grep second"));
+    assert!(provider.last_conversation().contains("## Step 3: three\n\nReport of three."), "{}", provider.last_conversation());
+    // The check of the third step passed on the final files, so it did not run again.
+    assert_eq!(
+        events(&project, "check").iter().map(|check| check["when"].as_str().unwrap().to_string()).collect::<Vec<_>>(),
+        ["before", "step"]
+    );
+    let status: Value = serde_json::from_str(&project.read("run/status.json")).unwrap();
+    assert_eq!(
+        (&status["outcome"], &status["steps"][2]["status"], &status["slots"]["free"]),
+        (&json!("finished"), &json!("done"), &json!(4))
+    );
+    let first = events(&project, "step").into_iter().find(|step| step["step"] == 3).unwrap();
+    assert_eq!((&first["status"], &first["waits_for"]), (&json!("waiting"), &json!([1, 2])));
+}
+
+#[test]
+fn a_step_with_a_conflict_or_a_failing_check_is_repaired_on_the_merged_work() {
+    let later = |command: String| bash(&format!("until [ -e $HOME/merged ]; do sleep 0.05; done; {command}"));
+    let (_root, project, provider) = setup(vec![
+        part("Step 1: one", bash(&change(1, "first"))),
+        part("Step 1: one", Reply::Text("Done.")),
+        part("Step 2: two", later(change(1, "second") + " && echo 2 > two")),
+        part("Step 2: two", Reply::Text("Done.")),
+        // Its other file is still there, and the line has the first version.
+        part("Step 2: two", bash("test -e two && sed -i.bak 's/^first$/first and second/' lines.txt && rm lines.txt.bak")),
+        part("Step 2: two", Reply::Text("Repaired.")),
+        part("Step 2: two", Reply::Text("I think it is right.")),
+        part("Step 2: two", bash("grep 'first and second' lines.txt && echo fixed > two")),
+        part("Step 2: two", Reply::Text("Repaired again.")),
+        Reply::Text("Checked."),
+    ]);
+    use_lines(&project);
+    // The first check tells the second step that the first one is merged.
+    let plan = plan(
+        &project,
+        json!([{ "id": "A", "command": "! grep -q first lines.txt || touch $HOME/merged", "ownerStep": 1 }, { "id": "B", "command": "grep fixed two", "ownerStep": 2 }]),
+    );
+    let steps = steps(&project, &[("one", &[]), ("two", &[])]);
+    let args: Vec<_> = steps.iter().chain(&plan).map(String::as_str).collect();
+    let (code, result) = project.run(&provider, &args).end();
+    assert_eq!((code, status_of(&result)), (0, vec![("done", 1), ("done", 4)]), "{result}");
+    assert!(std::fs::read_to_string(project.checkout().join("lines.txt")).unwrap().contains("first and second\n"));
+    let repairs: Vec<_> = events(&project, "step").into_iter().filter(|step| step["status"] == "repairing").collect();
+    let reason = |at: usize| repairs[at]["reason"].as_str().unwrap();
+    assert!(reason(0).contains("conflict") && reason(0).contains("lines.txt") && reason(1).contains("grep fixed two"), "{repairs:?}");
+}
+
+#[test]
+fn the_main_agent_does_a_step_that_failed_and_the_ones_that_need_it() {
+    let mut script: Vec<_> = (0..3).map(|_| part("Step 1: one", Reply::Text("I did nothing."))).collect();
+    script.extend([
+        part("Step 2: two", bash("echo 2 > two")),
+        part("Step 2: two", Reply::Text("Report of two.")),
+        bash("test -e two && echo 1 > one && echo 3 > three"),
+        Reply::Text("Done."),
+    ]);
+    let (_root, project, provider) = setup(script);
+    let plan = plan(&project, json!([{ "id": "EV-1", "command": "test -e one", "ownerStep": 1 }]));
+    let steps = steps(&project, &[("one", &[]), ("two", &[]), ("three", &[1, 2])]);
+    let args: Vec<_> = steps.iter().chain(&plan).map(String::as_str).collect();
+    let (code, result) = project.run(&provider, &args).end();
+    assert_eq!((code, status_of(&result)), (0, vec![("done", 3), ("done", 1), ("done", 0)]), "{result}");
+    let told = provider.last_conversation();
+    assert!(told.contains("Do three.") && told.contains("After 3 attempts, step 1 is still not done"), "{told}");
+    let skipped = events(&project, "step").into_iter().find(|step| step["status"] == "skipped").unwrap();
+    assert_eq!((&skipped["step"], &skipped["reason"]), (&json!(3), &json!("It needs step 1, which failed.")));
+}
+
+#[test]
+fn steps_wait_for_a_provider_that_is_gone() {
+    let (_root, project, provider) = setup(vec![
+        part("Step 1: one", Reply::Error(400, "Gone", None)),
+        part("Step 1: one", bash("echo 1 > one")),
+        part("Step 1: one", Reply::Text("Done.")),
+        part("Step 2: two", bash("echo 2 > two")),
+        part("Step 2: two", Reply::Text("Done.")),
+        Reply::Text("Checked."),
+    ]);
+    let steps = steps(&project, &[("one", &[]), ("two", &[])]);
+    let args = [&steps.each_ref().map(String::as_str)[..], &["--parallel", "1"]].concat();
+    let (code, result) = project.run(&provider, &args).end();
+    assert_eq!((code, status_of(&result)[0]), (7, ("ready", 1)), "{result}");
+    let (code, result) = project.resume(&provider, &project.checkout(), &[]).end();
+    assert_eq!((code, status_of(&result)), (0, vec![("done", 1), ("done", 1)]), "{result}");
+}
+
+#[test]
+fn a_killed_run_does_not_repeat_the_steps_that_are_merged() {
+    for clone in [false, true] {
+        let (_root, project, provider) = setup(vec![
+            part("Step 1: one", bash("echo 1 > one")),
+            part("Step 1: one", Reply::Text("Report of one.")),
+            part("Step 2: two", Reply::Hang),
+            part("Step 2: two", bash("test -e one && echo 2 > two")),
+            part("Step 2: two", Reply::Text("Done.")),
+            part("Step 3: three", bash("test -e one && echo 3 > three")),
+            part("Step 3: three", Reply::Text("Done.")),
+            Reply::Text("Checked."),
+        ]);
+        let steps = steps(&project, &[("one", &[]), ("two", &[]), ("three", &[])]);
+        let args = [&steps.each_ref().map(String::as_str)[..], &["--parallel", "1"]].concat();
+        let mut run = project.run(&provider, &args);
+        run.until(|event| event["type"] == "step" && event["step"] == 1 && event["status"] == "done");
+        wait_for_request(&provider, "# Step 2: two\n");
+        run.child.kill().unwrap();
+        run.child.wait().unwrap();
+        assert!(!project.checkout().join("one").exists());
+        let checkout = if clone { project.clone_checkout("clone") } else { project.checkout() };
+        let (code, result) = project.resume(&provider, &checkout, &["--parallel", "2"]).end();
+        assert_eq!((code, status_of(&result)), (0, vec![("done", 1), ("done", 1), ("done", 1)]), "{result}");
+        assert!(["one", "two", "three"].iter().all(|name| checkout.join(name).exists()), "{result}");
+        assert!(provider.last_conversation().contains("Report of one."));
+    }
+}
+
+#[test]
+fn an_abort_with_a_message_starts_the_unfinished_steps_again() {
+    let mut script = vec![part("Step 1: one", bash("echo 1 > one")), part("Step 1: one", Reply::Text("Done.")), Reply::Text("Checked.")];
+    for (title, command) in [("Step 2: two", "echo 2 > two"), ("Step 3: three", "echo 3 > three")] {
+        script.extend([part(title, Reply::Hang), part(title, bash(command)), part(title, Reply::Text("Done."))]);
+    }
+    let (_root, project, provider) = setup(script);
+    let steps = steps(&project, &[("one", &[]), ("two", &[]), ("three", &[])]);
+    let mut run = project.run(&provider, &steps.each_ref().map(String::as_str));
+    run.until(|event| event["type"] == "step" && event["step"] == 1 && event["status"] == "done");
+    wait_for_request(&provider, "# Step 2: two\n");
+    wait_for_request(&provider, "# Step 3: three\n");
+    run.send(json!({ "type": "abort", "message": "Use small letters." }));
+    let (code, result) = run.end();
+    assert_eq!((code, status_of(&result), &result["subagents"]), (0, vec![("done", 1); 3], &json!(5)), "{result}");
+    let tasks: Vec<_> = provider.requests().iter().map(|request| request["messages"][1]["content"].to_string()).collect();
+    assert_eq!(tasks.iter().filter(|task| task.contains("# Step 2: two") && task.contains("Use small letters.")).count(), 2);
+    assert!(["one", "two", "three"].iter().all(|name| project.checkout().join(name).exists()));
+}
+
+#[test]
+fn steps_that_need_each_other_in_a_row_get_no_subagents() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done.")]);
+    let steps = steps(&project, &[("one", &[]), ("two", &[1]), ("three", &[1, 2])]);
+    std::fs::write(project.root.join("step-002-subspec.md"), "The details of two.\n").unwrap();
+    let (code, result) = project.run(&provider, &steps.each_ref().map(String::as_str)).end();
+    assert_eq!((code, &result["subagents"], status_of(&result)), (0, &json!(0), vec![("done", 0); 3]), "{result}");
+    let told = provider.last_conversation();
+    assert!(told.contains("The details of two.") && !told.contains("Do two."), "{told}");
+}
+
+#[test]
+fn steps_that_cannot_be_ordered_stop_the_run_before_it_costs_anything() {
+    let (_root, project, provider) = setup(vec![edit()]);
+    let plans: [&[(&str, &[u64])]; 4] = [&[], &[("", &[])], &[("one", &[7])], &[("one", &[2]), ("two", &[1])]];
+    for plan in plans {
+        let mut steps = steps(&project, plan);
+        if plan == [("", &[][..])] {
+            std::fs::write(&steps[1], r#"{"steps":[{"step":1},{"step":1,"name":"again"}]}"#).unwrap();
+        }
+        let mut run = project.run(&provider, &steps.each_mut().map(|arg| arg.as_str()));
+        assert_eq!(run.child.wait().unwrap().code(), Some(2), "{plan:?}");
+    }
+    assert!(provider.requests().is_empty());
+}
+
+#[test]
+#[ignore = "requires root on Linux that allows overlay mounts"]
+fn shell_user_steps_in_layers() {
+    let (_root, project, provider) = setup(vec![
+        part("Step 1: one", bash("id -u > one && rm greeting.txt")),
+        part("Step 1: one", Reply::Text("Done.")),
+        part("Step 2: two", bash("echo 2 > two")),
+        part("Step 2: two", Reply::Text("Done.")),
+        part("Step 3: three", bash("test -e one && test -e two && test ! -e greeting.txt && cat ignored/kept && touch three")),
+        part("Step 3: three", Reply::Text("Done.")),
+        Reply::Text("Checked."),
+    ]);
+    std::fs::create_dir(project.checkout().join("ignored")).unwrap();
+    std::fs::write(project.checkout().join("ignored/kept"), "from the checkout\n").unwrap();
+    let plan = plan(&project, json!([{ "id": "EV-1", "command": "test $(id -u) = 1000 && test -e three", "ownerStep": 3 }]));
+    let steps = steps(&project, &[("one", &[]), ("two", &[]), ("three", &[1, 2])]);
+    let owned = std::process::Command::new("chown").args(["-R", "1000:1000"]).arg(&project.root).status().unwrap();
+    assert!(owned.success());
+    std::fs::set_permissions(&project.root, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut args: Vec<_> = steps.iter().chain(&plan).map(String::as_str).collect();
+    args.extend(["--shell-user", "1000:1000"]);
+    let mut run = project.run(&provider, &args);
+    assert_eq!(run.event("subagent_start")["files"], "layer");
+    let (code, result) = run.end();
+    assert_eq!((code, status_of(&result)), (0, vec![("done", 1), ("done", 1), ("done", 1)]), "{result}");
+    assert_eq!(std::fs::read_to_string(project.checkout().join("one")).unwrap(), "1000\n");
+    assert!(!project.checkout().join("greeting.txt").exists());
+}

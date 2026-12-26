@@ -22,8 +22,11 @@ pub struct Results {
     pub last: Option<Value>,
 }
 
-/// The saved files that a check is for, and when the ones in the checkout changed last.
-type Files = (Snapshot, ChangeTimes);
+/// The saved files of the checkout, and when they changed last.
+pub struct Files {
+    pub saved: Snapshot,
+    times: ChangeTimes,
+}
 
 pub struct Checks {
     /// The checks of the plan, with `id`, `title`, `command` and `timeout`. One that the harness
@@ -59,7 +62,7 @@ pub fn read_plan(path: &Path) -> Result<Vec<Value>, String> {
             _ if command.is_empty() => Some("It has no command.".into()),
             _ => None,
         };
-        checks.push(json!({ "id": id, "title": gate["title"], "command": command, "timeout": gate["timeout"], "skipped": skipped }));
+        checks.push(json!({ "id": id, "title": gate["title"], "command": command, "timeout": gate["timeout"], "step": gate["ownerStep"], "skipped": skipped }));
     }
     if checks.iter().all(|check| check["skipped"].is_string()) {
         return Err(problem("no gate has a command that must pass before the merge".into()));
@@ -96,6 +99,16 @@ impl Checks {
 
     pub fn all_passed(&self, tree: Option<&str>) -> bool {
         tree.is_some_and(|tree| self.to_run().all(|check| self.passed(check, tree)))
+    }
+
+    fn of_steps(&self, steps: &[u64]) -> impl Iterator<Item = &Value> {
+        let steps = steps.to_vec();
+        self.to_run().filter(move |check| check["step"].as_u64().is_some_and(|step| steps.contains(&step)))
+    }
+
+    /// The checks that belong to these steps, for their subagent.
+    pub fn commands_of(&self, steps: &[u64]) -> String {
+        self.of_steps(steps).map(line).collect::<Vec<_>>().join("\n")
     }
 
     /// For a reviewer, who sees the same files.
@@ -143,7 +156,7 @@ impl Session {
         }
         let files = self.saved_files()?;
         for check in &open {
-            let result = self.run_check(checks, check, &files, "before").await?;
+            let result = self.run_check(checks, check, &files, None, "before").await?;
             checks.results.entry(id(check).into()).or_default().before = Some(result);
         }
         let lines = checks.to_run().map(|check| {
@@ -167,14 +180,14 @@ impl Session {
 
     async fn run_required(&mut self, checks: &mut Checks) -> Result<Option<String>, Stop> {
         let files = self.saved_files()?;
-        let open: Vec<_> = checks.to_run().filter(|check| !checks.passed(check, &files.0.tree)).cloned().collect();
+        let open: Vec<_> = checks.to_run().filter(|check| !checks.passed(check, &files.saved.tree)).cloned().collect();
         // The ones that failed before come first. The others wait until those pass.
         let failed_before = |check: &Value| checks.last(check).is_some_and(|last| last["status"] != "passed");
         let (first, rest): (Vec<_>, Vec<_>) = open.into_iter().partition(failed_before);
         let mut failing = vec![];
         for group in [first, rest] {
             for check in group {
-                let result = self.run_check(checks, &check, &files, "finish").await?;
+                let result = self.run_check(checks, &check, &files, None, "finish").await?;
                 if result["status"] != "passed" {
                     failing.push(describe(&check, &result, checks));
                 }
@@ -188,24 +201,53 @@ impl Session {
         Ok(None)
     }
 
-    fn saved_files(&mut self) -> Result<Files, Stop> {
+    /// Run the checks that belong to these steps on their merged work, which is not in the checkout
+    /// yet. Returns what must be repaired.
+    pub async fn checks_of_steps(&mut self, steps: &[u64], files: &Files, merged: &Snapshot) -> Result<Option<String>, Stop> {
+        let Some(mut checks) = self.checks.take() else { return Ok(None) };
+        let result = self.run_of_steps(&mut checks, steps, files, merged).await;
+        self.checks = Some(checks);
+        let failing = result?;
+        Ok((!failing.is_empty()).then(|| format!("These required checks do not pass on the merged work:\n\n{}", failing.join("\n\n"))))
+    }
+
+    async fn run_of_steps(&mut self, checks: &mut Checks, steps: &[u64], files: &Files, merged: &Snapshot) -> Result<Vec<String>, Stop> {
+        let mut failing = vec![];
+        for check in checks.of_steps(steps).cloned().collect::<Vec<_>>() {
+            let result = self.run_check(checks, &check, files, Some(merged), "step").await?;
+            if result["status"] != "passed" {
+                failing.push(describe(&check, &result, checks));
+            }
+            checks.results.entry(id(&check).into()).or_default().last = Some(result);
+        }
+        Ok(failing)
+    }
+
+    pub fn saved_files(&mut self) -> Result<Files, Stop> {
         // The times come first, so they also show a change while the files are saved.
         let times = self.workspace.change_times();
         match (times, self.save_files()) {
-            (Ok(times), None) => Ok((self.snapshot.clone().expect("the snapshot that was just saved"), times)),
+            (Ok(times), None) => Ok(Files { saved: self.snapshot.clone().expect("the snapshot that was just saved"), times }),
             (Err(problem), _) | (_, Some(problem)) => end("blocked", format!("The required checks need the saved files. {problem}")),
         }
     }
 
-    /// Run one check on the saved files, in a layer or copy that nothing has used before.
-    async fn run_check(&mut self, checks: &mut Checks, check: &Value, (snapshot, times): &Files, when: &str) -> Result<Value, Stop> {
+    /// Run one check on the saved files, or on the `merged` ones, in a layer or copy that nothing has used before.
+    async fn run_check(
+        &mut self,
+        checks: &mut Checks,
+        check: &Value,
+        Files { saved, times }: &Files,
+        merged: Option<&Snapshot>,
+        when: &str,
+    ) -> Result<Value, Stop> {
         let cannot = |problem: String| end("blocked", format!("The check {} could not run: {problem}", id(check)));
         if checks.place.is_none() {
             let (folder, temporary) = match self.places() {
                 Ok(places) => places,
                 Err(problem) => return cannot(problem),
             };
-            let mount = self.find_mount(&folder.join("check-copy"), snapshot)?;
+            let mount = self.find_mount(&folder.join("check-copy"), saved)?;
             checks.place = Some((folder, temporary, mount));
         }
         let (folder, _, mount) = checks.place.as_ref().expect("the place that was just set");
@@ -213,7 +255,7 @@ impl Session {
         checks.runs += 1;
         // Also new after a resume, because an old program can still write to the old files.
         let copy = folder.join(format!("check-{}-{}", crate::log::now_ms(), checks.runs));
-        let ran = self.run_check_at(&copy, check, snapshot, mount).await;
+        let ran = self.run_check_at(&copy, check, saved, merged, mount).await;
         self.clear(&copy)?;
         let (run, seconds) = match ran? {
             Ok((run, seconds)) if run.started => (run, seconds),
@@ -230,7 +272,7 @@ impl Session {
         };
         let result = json!({
             "id": check["id"], "when": when, "command": check["command"], "status": status, "exit_code": run.exit_code,
-            "seconds": seconds, "tree": snapshot.tree, "output": move_path(&run.text, &copy, &self.workspace.root),
+            "seconds": seconds, "tree": merged.unwrap_or(saved).tree, "output": move_path(&run.text, &copy, &self.workspace.root),
         });
         self.log.event("check", result.clone()).map_err(broken)?;
         Ok(result)
@@ -240,10 +282,15 @@ impl Session {
         &mut self,
         copy: &Path,
         check: &Value,
-        snapshot: &Snapshot,
+        saved: &Snapshot,
+        merged: Option<&Snapshot>,
         mount: Option<Mount>,
     ) -> Result<Result<(tools::BashRun, f64), String>, Stop> {
-        if let Err(problem) = self.prepare_to_run(copy, snapshot, mount).await? {
+        let prepared = match merged {
+            Some(merged) => self.prepare_at(copy, saved, merged, mount).await?,
+            None => self.prepare_to_run(copy, saved, mount).await?,
+        };
+        if let Err(problem) = prepared {
             return Ok(Err(problem));
         }
         let command = check["command"].as_str().unwrap_or("");

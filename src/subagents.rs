@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// How long an interrupted subagent may take to stop its programs and save its log.
-const GRACE: Duration = Duration::from_secs(10);
+pub const GRACE: Duration = Duration::from_secs(10);
 /// How long a check of the machine may take. The first program of a new container can be slow to load.
 const CHECK: Duration = Duration::from_secs(60);
 
@@ -37,10 +37,10 @@ pub struct Order<'a> {
 }
 
 pub struct Running {
-    child: tokio::process::Child,
+    pub child: tokio::process::Child,
     /// It ends when this closes.
-    input: Option<tokio::process::ChildStdin>,
-    errors: tokio::task::JoinHandle<std::io::Result<String>>,
+    pub input: Option<tokio::process::ChildStdin>,
+    pub errors: tokio::task::JoinHandle<std::io::Result<String>>,
 }
 
 /// What became of the files that a part changed.

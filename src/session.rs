@@ -8,6 +8,7 @@ use crate::openrouter::{Client, Failure, Model, Offer};
 use crate::process::{Group, Identity};
 use crate::saved::{answer_text, calls, check_answer, shorten, span, Pending, Queued, Saved};
 use crate::second_look::SecondLook;
+use crate::steps::Steps;
 use crate::tools::{self, failed, Outcome};
 use crate::witness::Witness;
 use crate::workspace::{Snapshot, Workspace};
@@ -126,6 +127,7 @@ pub struct Session {
     pub witness: Option<Witness>,
     pub second_look: Option<SecondLook>,
     pub checks: Option<Checks>,
+    pub steps: Option<Steps>,
     pub stacks: Vec<String>,
     pub workspace: Workspace,
     pub identity: Identity,
@@ -241,6 +243,7 @@ impl Session {
     async fn turn(&mut self) -> Result<(), Stop> {
         self.continue_saved().await?;
         self.checks_before().await?;
+        self.run_steps().await?;
         self.deliver_steers()?;
         self.check_limits()?;
         if self.agent.shorten_at.is_none() {
@@ -290,6 +293,7 @@ impl Session {
         tokio::pin!(work);
         loop {
             let left = self.time_left();
+            self.beat();
             tokio::select! {
                 biased;
                 signal = self.signals.next() => return end("cancelled", format!("The run received {signal}.")),
@@ -300,6 +304,7 @@ impl Session {
                 },
                 result = &mut work => return Ok(result),
                 _ = tokio::time::sleep(left) => return end("out-of-budget", self.time_reason()),
+                _ = tokio::time::sleep(crate::steps::BEAT), if self.steps.is_some() => {}
             }
         }
     }
@@ -448,7 +453,7 @@ impl Session {
         format!("Time limit of {} minutes reached.", self.limits.time.as_secs() / 60)
     }
 
-    fn check_limits(&self) -> Result<(), Stop> {
+    pub fn check_limits(&self) -> Result<(), Stop> {
         if self.time_left().is_zero() {
             return end("out-of-budget", self.time_reason());
         }
@@ -1033,28 +1038,32 @@ impl Session {
     // Checkpoints ----------------------------------------------------------------
 
     /// Copy the changed files to the run folder. Returns why it could not.
+    /// Keep a snapshot in the run folder. `in_checkout` says whether the checkout has these files.
+    pub fn store(&mut self, snapshot: Snapshot, in_checkout: bool) -> Result<(), String> {
+        if self.snapshot.as_ref() == Some(&snapshot) {
+            return Ok(());
+        }
+        let bytes = self.workspace.bundle(&self.start_commit)?;
+        let name = format!("files-{}.bundle", &snapshot.commit[..12]);
+        let path = self.run_dir.join(&name);
+        std::fs::write(&path, &bytes)
+            .and_then(|()| std::fs::File::open(&path)?.sync_all())
+            .map_err(|error| format!("Cannot write {name}: {error}"))?;
+        // The log names the new file before the old one goes, so one is always valid.
+        self.log.event("snapshot", json!({
+            "head": snapshot.head, "tree": snapshot.tree, "commit": snapshot.commit, "bundle": name, "sha256": hex(&Sha256::digest(&bytes)),
+            "in_checkout": in_checkout,
+        }))?;
+        if let Some(old) = self.bundle.replace(name).filter(|old| Some(old) != self.bundle.as_ref()) {
+            let _ = std::fs::remove_file(self.run_dir.join(old));
+        }
+        self.snapshot = Some(snapshot);
+        Ok(())
+    }
+
     pub fn save_files(&mut self) -> Option<String> {
-        let mut save = || -> Result<(), String> {
-            let snapshot = self.workspace.snapshot(self.snapshot.as_ref())?;
-            if self.snapshot.as_ref() != Some(&snapshot) {
-                let bytes = self.workspace.bundle(&self.start_commit)?;
-                let name = format!("files-{}.bundle", &snapshot.commit[..12]);
-                let path = self.run_dir.join(&name);
-                std::fs::write(&path, &bytes)
-                    .and_then(|()| std::fs::File::open(&path)?.sync_all())
-                    .map_err(|error| format!("Cannot write {name}: {error}"))?;
-                // The log names the new file before the old one goes, so one is always valid.
-                self.log.event("snapshot", json!({
-                    "head": snapshot.head, "tree": snapshot.tree, "commit": snapshot.commit, "bundle": name, "sha256": hex(&Sha256::digest(&bytes)),
-                }))?;
-                if let Some(old) = self.bundle.replace(name).filter(|old| Some(old) != self.bundle.as_ref()) {
-                    let _ = std::fs::remove_file(self.run_dir.join(old));
-                }
-                self.snapshot = Some(snapshot);
-            }
-            Ok(())
-        };
-        let problem = save().err();
+        let saved = self.workspace.snapshot(self.snapshot.as_ref()).and_then(|snapshot| self.store(snapshot, true));
+        let problem = saved.err();
         if let Some(problem) = &problem {
             let _ = self.log.event("warning", json!({ "message": format!("The files were not saved. {problem}") }));
         }
@@ -1088,6 +1097,8 @@ impl Session {
             outcome = "blocked";
             reason = Some("The files changed after the required checks.".into());
         }
+        self.end_steps(outcome);
+        let tree = self.snapshot.as_ref().filter(|_| unsaved.is_none()).map(|snapshot| snapshot.tree.as_str());
         let [input, output, cache_read, cache_write] = self.usage;
         let mut result = json!({
             "outcome": outcome, "reason": reason, "report": self.report,
@@ -1096,6 +1107,7 @@ impl Session {
             "witness": self.witness.as_ref().map(|witness| witness.result(tree, Some(&self.requirements()))),
             "second_look": self.second_look.as_ref().map(|look| &look.result),
             "checks": self.checks.as_ref().map(|checks| checks.result(tree)),
+            "steps": self.steps.as_ref().map(Steps::result),
             "findings": self.review["findings"], "rejected_findings": self.review["rejectedFindings"],
             "turns": self.agent.turns, "cost_usd": self.cost, "total_cost_usd": self.earlier_cost + self.cost,
             "usage": { "input": input, "output": output, "cache_read": cache_read, "cache_write": cache_write },
