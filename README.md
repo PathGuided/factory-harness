@@ -38,7 +38,7 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 
 ## Install and Quickstart
 
-You need Git, `bash` and Rust `>= 1.89` to build it. The result is one file of about 5 MB. It does not need Node.js, Pi or Modulator on the machine where it runs.
+You need Git, `bash` and Rust `>= 1.89` to build it. The result is one file of about 6 MB. It does not need Node.js, Pi or Modulator on the machine where it runs.
 
 ### 1. Try the `$0` offline demo (no API key required)
 
@@ -166,7 +166,7 @@ This `Containerfile` is for a Node.js project:
 
 ```dockerfile
 FROM docker.io/library/rust:1-bookworm AS build
-RUN cargo install --locked --git https://github.com/PathGuided/factory-harness
+RUN cargo install --locked --git https://github.com/PathGuided/factory-harness --tag v0.1.0
 
 FROM docker.io/library/node:24-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
@@ -209,7 +209,7 @@ A [review](#isolated-review) of 80 tool calls adds about 8 MB while it runs. It 
 
 ## Steps
 
-If your spec is already divided into steps, the harness can do the independent ones at the same time. It is **off by default**: we have not measured yet whether it makes runs faster or cheaper.
+If your spec is already divided into steps, the harness can do the independent ones at the same time. It is **off by default**: in our first trials, on plans of 5 to 8 steps, it was not faster than one agent, and it usually cost more. Most of the work in those plans was in one row of steps that need each other, and each subagent had to read the code again. It may help when most steps are independent, which we have not measured yet.
 
 ```sh
 factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --steps ../spec-steps.json --checks ../plan.json
