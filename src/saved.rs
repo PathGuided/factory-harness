@@ -1,4 +1,5 @@
 //! What an event log says about a run. `resume` continues from this.
+use crate::checks::Results;
 use crate::openrouter::Model;
 use crate::workspace::Snapshot;
 use serde_json::{json, Value};
@@ -33,6 +34,9 @@ pub struct Saved {
     pub self_review: bool,
     pub witness_model: Option<Model>,
     pub second_look_model: Option<Model>,
+    /// The required checks of the plan, and what is known about them.
+    pub checks: Vec<Value>,
+    pub check_results: HashMap<String, Results>,
     pub stacks: Vec<String>,
     pub start_commit: String,
     /// Every message of the run. Modulator rebuilds its state from them.
@@ -85,6 +89,8 @@ impl Saved {
             self_review: start.get("review_model").is_none_or(Value::is_object),
             witness_model: start["witness_model"].is_object().then(|| model(&start["witness_model"])),
             second_look_model: start["second_look_model"].is_object().then(|| model(&start["second_look_model"])),
+            checks: start["checks"].as_array().cloned().unwrap_or_default(),
+            check_results: HashMap::new(),
             messages: vec![],
             conversation: vec![],
             instructions: vec![],
@@ -148,6 +154,10 @@ impl Saved {
                 "second_look" => {
                     saved.second_look_used = true;
                     saved.total_cost += event["cost_usd"].as_f64().unwrap_or(0.);
+                }
+                "check" => {
+                    let results = saved.check_results.entry(text(&event["id"])).or_default();
+                    *(if event["when"] == "before" { &mut results.before } else { &mut results.last }) = Some(event.clone());
                 }
                 "tool_start" => saved.started_calls.push(text(&event["call_id"])),
                 "snapshot" => {

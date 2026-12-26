@@ -1563,3 +1563,130 @@ fn shell_user_witness_in_a_layer() {
     assert!(told.contains("1000\nfrom the checkout\n0\n"), "{told}");
     assert!(!project.checkout().join("no.sh").exists());
 }
+
+/// A plan whose gates have these fields.
+fn plan(project: &Project, gates: Value) -> [String; 2] {
+    let path = project.root.join("plan.json");
+    std::fs::write(&path, json!({ "gates": gates }).to_string()).unwrap();
+    ["--checks".into(), path.to_str().unwrap().into()]
+}
+
+fn checks_of(result: &Value) -> Vec<(&str, &str, Option<&str>)> {
+    let checks = result["checks"].as_array().unwrap_or_else(|| panic!("no checks in {result}"));
+    checks.iter().map(|check| (check["id"].as_str().unwrap(), check["status"].as_str().unwrap(), check["before"].as_str())).collect()
+}
+
+#[test]
+fn required_checks_must_pass_on_the_final_files() {
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        Reply::Text("All checks pass."),
+        call("write", json!({ "path": "greeting.txt", "content": "goodbye all\n" })),
+        Reply::Text("Repaired."),
+    ]);
+    // What a check writes must not reach the work or another check.
+    let plan = plan(
+        &project,
+        json!([
+            { "id": "EV-1", "title": "It says all", "command": "test ! -e left && touch left && cat greeting.txt && grep -q all greeting.txt" },
+            { "id": "EV-2", "command": "test ! -e left && test -s greeting.txt", "phase": "merge", "required": true },
+            { "id": "EV-3", "command": "touch $HOME/ran", "phase": "post-deploy" },
+            { "id": "EV-4", "command": "touch $HOME/ran", "required": false },
+            { "id": "EV-5" },
+        ]),
+    );
+    let (code, result) = project.run(&provider, &plan.each_ref().map(String::as_str)).end();
+    assert_eq!((code, &result["report"]), (0, &json!("Repaired.")), "{result}");
+    assert_eq!(
+        checks_of(&result),
+        [
+            ("EV-1", "passed", Some("failed")),
+            ("EV-2", "passed", Some("passed")),
+            ("EV-3", "not-run", None),
+            ("EV-4", "not-run", None),
+            ("EV-5", "not-run", None)
+        ]
+    );
+    assert!(!project.root.join("home/ran").exists() && !project.checkout().join("left").exists());
+
+    let requests = provider.requests();
+    let last = |request: &Value| request["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(last(&requests[0]).contains("EV-2: `test ! -e left && test -s greeting.txt` It passes now."), "{}", last(&requests[0]));
+    let told = last(&requests[2]);
+    assert!(told.contains("EV-1 (It says all)") && told.contains("Exit code 1") && told.contains("goodbye"), "{told}");
+    assert!(!told.contains("EV-2"), "{told}");
+}
+
+#[test]
+fn a_result_for_other_files_is_not_reused_and_one_for_these_files_is() {
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        Reply::Text("Done."),
+        Reply::Text("Nothing to do."),
+        call("write", json!({ "path": "greeting.txt", "content": "bad\n" })),
+        Reply::Text("Done again."),
+        call("write", json!({ "path": "greeting.txt", "content": "goodbye\n" })),
+        Reply::Text("Back."),
+    ]);
+    // The first check always passes and the second never likes "bad".
+    let plan = plan(
+        &project,
+        json!([{ "id": "A", "command": "echo A >> $HOME/log" }, { "id": "B", "command": "echo B >> $HOME/log; ! grep -q bad greeting.txt" }]),
+    );
+    let (code, result) = project.run(&provider, &plan.each_ref().map(String::as_str)).end();
+    assert_eq!((code, checks_of(&result)), (0, vec![("A", "passed", Some("passed")), ("B", "passed", Some("passed"))]), "{result}");
+    let ran = || project.read("home/log").replace('\n', "");
+    assert_eq!(ran(), "ABAB");
+
+    // The same files after a resume need no new results.
+    let (code, result) = project.resume(&provider, &project.checkout(), &["--message", "Look again."]).end();
+    assert_eq!((code, checks_of(&result)), (0, vec![("A", "passed", Some("passed")), ("B", "passed", Some("passed"))]), "{result}");
+    assert_eq!(ran(), "ABAB");
+
+    let (code, result) = project.resume(&provider, &project.checkout(), &["--message", "Make it better."]).end();
+    assert_eq!((code, &result["report"]), (0, &json!("Back.")), "{result}");
+    // B failed on the bad files after A passed. On the repaired files, B is first.
+    assert_eq!(ran(), "ABABABBA");
+}
+
+#[test]
+fn files_that_change_after_a_required_check_do_not_finish() {
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        bash("touch $HOME/armed; (until [ -e $HOME/checking ]; do sleep 0.02; done; echo more >> greeting.txt; touch $HOME/changed) > /dev/null 2>&1 &"),
+        Reply::Text("Done."),
+    ]);
+    let command = "[ -e $HOME/armed ] || exit 0; touch $HOME/checking; until [ -e $HOME/changed ]; do sleep 0.02; done";
+    let plan = plan(&project, json!([{ "id": "EV-1", "command": command, "timeout": 30 }]));
+    let (code, result) = project.run(&provider, &plan.each_ref().map(String::as_str)).end();
+    assert_eq!((code, checks_of(&result)), (3, vec![("EV-1", "stale", Some("passed"))]), "{result}");
+    assert_eq!(result["reason"], "The files changed after the required checks.");
+}
+
+#[test]
+fn a_check_that_the_agent_cannot_repair_blocks_the_run() {
+    let mut script = vec![edit()];
+    script.extend((0..8).map(|_| Reply::Text("Done.")));
+    let (_root, project, provider) = setup(script);
+    let plan = plan(&project, json!([{ "id": "EV-1", "command": "sleep 30", "timeout": 1 }]));
+    let (code, result) = project.run(&provider, &plan.each_ref().map(String::as_str)).end();
+    assert_eq!((code, checks_of(&result)), (3, vec![("EV-1", "timeout", Some("timeout"))]), "{result}");
+    assert!(result["reason"].as_str().unwrap().contains("EV-1"), "{result}");
+}
+
+#[test]
+fn a_plan_that_cannot_be_used_stops_the_run_before_it_costs_anything() {
+    let (_root, project, provider) = setup(vec![edit()]);
+    for gates in [
+        json!([]),
+        json!([{ "command": "true" }]),
+        json!([{ "id": "A", "command": "true" }, { "id": "A", "command": "true" }]),
+        json!([{ "id": "A", "command": "true", "phase": "deploy" }]),
+        json!([{ "id": "A", "command": "true", "timeout": "1m" }]),
+    ] {
+        let plan = plan(&project, gates.clone());
+        let mut run = project.run(&provider, &plan.each_ref().map(String::as_str));
+        assert_eq!(run.child.wait().unwrap().code(), Some(2), "{gates}");
+    }
+    assert!(provider.requests().is_empty());
+}

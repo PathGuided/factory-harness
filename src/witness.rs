@@ -426,13 +426,20 @@ impl Session {
         let when = if first { "first" } else { "again" };
         let args = ["-c", RUN, "bash", text(probe, "path"), text(probe, "relDest"), when, &here(text(probe, "runCmd"))]
             .map(std::ffi::OsString::from);
+        let mut command = self.command_at(copy, mount, args.into())?;
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+        Ok(command)
+    }
+
+    /// Bash with these arguments in a prepared layer or copy.
+    pub fn command_at(&self, copy: &Path, mount: Option<Mount>, args: Vec<std::ffi::OsString>) -> Result<std::process::Command, String> {
         let mut command = match mount {
             Some(mount) => {
                 let mut inside = vec!["in-shell".into()];
                 inside.extend(self.shell_user_arg().map(Into::into));
                 inside.push("--".into());
                 inside.extend(args);
-                layer::command(mount, root, &self.workspace.objects()?, copy, &inside)?
+                layer::command(mount, &self.workspace.root, &self.workspace.objects()?, copy, &inside)?
             }
             None => {
                 let mut command = self.identity.command("bash");
@@ -440,13 +447,12 @@ impl Session {
                 command
             }
         };
-        command.env("PYTHONDONTWRITEBYTECODE", "1");
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         Ok(command)
     }
 
     /// Prepare a layer or copy in which the project can run. A copy needs what is installed.
-    async fn prepare_to_run(&mut self, path: &Path, start: &Snapshot, mount: Option<Mount>) -> Result<Result<(), String>, Stop> {
+    pub async fn prepare_to_run(&mut self, path: &Path, start: &Snapshot, mount: Option<Mount>) -> Result<Result<(), String>, Stop> {
         if let Err(problem) = self.prepare(path, start, mount) {
             return Ok(Err(problem));
         }
@@ -461,7 +467,7 @@ impl Session {
         Ok(Ok(()))
     }
 
-    fn clear(&mut self, path: &Path) -> Result<(), Stop> {
+    pub fn clear(&mut self, path: &Path) -> Result<(), Stop> {
         match self.workspace.remove_layer(path) {
             Ok(()) => Ok(()),
             Err(problem) => self.log.event("warning", json!({ "message": problem })).map_err(broken),

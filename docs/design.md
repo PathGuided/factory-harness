@@ -22,6 +22,7 @@ stdout <- events  <─┘        │                └─> Modulator's rule eng
 | `src/tools.rs`, `src/process.rs` | Tools, and every program that the harness starts |
 | `src/layer.rs` | Mounts a private layer over the checkout for a subagent |
 | `src/subagents.rs` | Starts subagents and merges their changes |
+| `src/checks.rs` | Reads the plan and runs the required checks |
 | `src/witness.rs` | Lets another model look for failures, and runs its probes |
 | `src/second_look.rs` | Asks another model which parts of the task the change may still break |
 | `src/workspace.rs` | Saves, restores, copies and merges the files in the checkout |
@@ -42,6 +43,16 @@ Modulator decides what stays, so its own harness and this one behave the same. T
 The full conversation is still in the log. On `resume`, Modulator rebuilds its state from all of it, and the model gets the shortened one.
 
 A provider may number tool calls from zero in each reply. The harness remembers every ID of the run, because an ID that is no longer visible can still be in the log.
+
+## Required checks
+
+Modulator already asks the agent for a passing check of its last change. Required checks are different: the operator chooses the commands, and the harness runs them. So the result does not depend on what the agent ran or reports.
+
+A result belongs to the Git tree of the files that it ran on. When the agent finishes, a check without a passing result for the current tree runs. After a failure, the failed checks run first, and the others wait until those pass. The results are events, so a resumed run with the same files does not repeat them.
+
+The checks run one after another, because two of them can need the same port or database.
+
+They run before the review. A review costs more, and the reviewer is told what passed on the same files.
 
 ## Reviewing the work
 
