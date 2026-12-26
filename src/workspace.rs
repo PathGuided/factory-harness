@@ -318,9 +318,27 @@ impl Workspace {
             tree = with_index(&["write-tree"], None)?;
             // Git gives some conflicts, such as a file against a folder, new paths that nobody asked for.
             let own = self.changed(&base.commit, commit);
-            if self.changed(&merged.tree, &tree).iter().any(|path| !own.contains(path)) {
+            let changed = self.changed(&merged.tree, &tree);
+            if changed.iter().any(|path| !own.contains(path)) {
                 let paths: Vec<_> = conflicts.into_iter().map(|conflict| conflict.path).collect();
                 return Err(format!("conflicts in {}", paths.join(", ")));
+            }
+            // When the incoming task renamed a file, stage 2 can hold our bytes at
+            // their new path. Undo that exact move in the temporary index.
+            if changed.iter().any(|path| ours.contains_key(path.as_str())) {
+                let moves = self.git(&["diff-tree", "-r", "-M100%", "--diff-filter=R", "--name-status", "-z", &merged.tree, &tree])?;
+                let mut undo = String::new();
+                let mut fields = moves.split_terminator('\0');
+                while let (Some(_), Some(from), Some(to)) = (fields.next(), fields.next(), fields.next()) {
+                    if let Some(Some(entry)) = ours.get(to) {
+                        undo += &format!("{gone}\t{to}\0{entry}\t{from}\0");
+                    }
+                }
+                with_index(&["update-index", "-z", "--index-info"], Some(undo.as_bytes()))?;
+                tree = with_index(&["write-tree"], None)?;
+                if self.changed(&merged.tree, &tree).iter().any(|path| ours.contains_key(path.as_str())) {
+                    return Err("a conflict would move or replace an earlier file".into());
+                }
             }
         }
         // On `base`, so the next merge compares with the same files.
@@ -341,7 +359,15 @@ impl Workspace {
             return vec![];
         }
         let attributes = format!("core.attributesFile={}", path.display());
-        let driver = "merge.mergiraf.driver=mergiraf merge --git -t 10000 %O %A %B -p %P -l %L";
+        // Git treats exit 1 as a content conflict even if the driver failed before
+        // writing a result. Keep the original input for a per-file Git fallback.
+        let driver = r#"merge.mergiraf.driver=trial=$(mktemp) || exit 129
+            trap 'rm -f "$trial"' EXIT
+            if cp %A "$trial" && mergiraf merge --git -t 10000 %O "$trial" %B -p %P -l %L; then
+                cat "$trial" > %A
+            else
+                git merge-file --zdiff3 --marker-size=%L -L first -L base -L second %A %O %B
+            fi"#;
         ["-c", &attributes, "-c", driver].map(String::from).into()
     }
 
