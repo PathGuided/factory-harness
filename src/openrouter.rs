@@ -10,7 +10,7 @@ const URL: &str = "https://openrouter.ai/api/v1";
 const SILENCE: Duration = Duration::from_secs(300);
 
 /// What the run asks for. Saved with the run, so `resume` uses the same model.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub id: String,
     /// Provider slugs that may serve the model. Empty allows any provider.

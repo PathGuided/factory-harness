@@ -74,12 +74,17 @@ export function readSync(file, buffer, offset = 0, length = buffer.length - offs
 }
 export const closeSync = file => { files.delete(file); };
 
-// Used only by isolated reviews, which the harness does not run yet.
+export const mkdtempSync = prefix => {
+  const path = `${prefix}${host.uuid().slice(0, 8)}`;
+  check(host.mkdirOwn(path), path);
+  return path;
+};
+export const copyFileSync = (from, to) => { check(host.copy(pathOf(from), pathOf(to)), from); };
+export const utimesSync = (path, atime, mtime) => { check(host.setTime(pathOf(path), mtime), path); };
+export const rmSync = (path, options = {}) => { check(host.removeAll(pathOf(path), options.force === true), path); };
+
+// Used only by Modulator's own review copies. The harness makes its copies itself.
 const unsupported = name => () => { throw new Error(`${name} is not available in the embedded engine`); };
 export const cpSync = unsupported('cpSync');
 export const symlinkSync = unsupported('symlinkSync');
-export const copyFileSync = unsupported('copyFileSync');
-export const mkdtempSync = unsupported('mkdtempSync');
-export const rmSync = unsupported('rmSync');
-export const utimesSync = unsupported('utimesSync');
 export default {};

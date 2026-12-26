@@ -7,6 +7,7 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 | When this happens during a run... | Factory Harness... |
 | --- | --- |
 | The agent says it is done, but the changed code has no passing check | Refuses the finish and says which check to run. A run that keeps ignoring the check ends as `blocked`, not `finished`. |
+| The agent says it is done and its checks pass | Starts a fresh session that checks a copy of the work against the spec. The agent fixes what it finds, or rejects a finding and names the requirement that it would break. |
 | The agent needs a decision that it has no authority to make | Sends you a [decision request](https://github.com/PathGuided/decision-requests) and waits 30 minutes. Answer in time and the run continues at once. |
 | Nobody answers in time | Saves the run and exits. Answer days later, and it continues in a fresh clone. |
 | The container is killed | Continues from the last completed step, if the run folder survived. |
@@ -14,13 +15,14 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 | OpenRouter is busy or fails | Retries with increasing waits, then saves the run and exits. |
 | A provider other than the pinned one answers | Ends the run instead of using the answer. |
 
-> **Status: first milestone.** The agent loop, tools, Modulator's rules, live control, decisions, resume and long runs work and are tested on Linux and macOS. **There is no isolated review yet**, so every result says `"reviewed": false`. Subagents and parallel workspaces are [not built yet](#what-is-not-built-yet). Options and formats can still change.
+> **Status: early.** The agent loop, tools, Modulator's rules, isolated review, live control, decisions, resume and long runs work and are tested on Linux and macOS. Subagents and parallel workspaces are [not built yet](#what-is-not-built-yet). Options and formats can still change.
 
 **Contents**
 - [Install and Quickstart](#install-and-quickstart)
 - [Watch and Steer a Run](#watch-and-steer-a-run)
 - [Decisions: Answer Now or Next Week](#decisions-answer-now-or-next-week)
 - [Run It in a Container](#run-it-in-a-container)
+- [Isolated Review](#isolated-review)
 - [Modulator's Rules](#modulators-rules)
 - [Options, Limits and Exit Codes](#options-limits-and-exit-codes)
 - [Long Runs](#long-runs)
@@ -35,7 +37,7 @@ You need Git, `bash` and Rust `>= 1.89` to build it. The result is one file of a
 
 ### 1. Try the `$0` offline demo (no API key required)
 
-A script plays the part of the model. The agent changes a file, is refused because it ran no tests, asks for a decision, gets no answer, and finishes later in a fresh clone:
+A script plays the part of the model. The agent changes a file, is refused because it ran no tests, asks for a decision, gets no answer, and finishes later in a fresh clone after a review:
 
 ```sh
 git clone https://github.com/PathGuided/factory-harness.git
@@ -170,7 +172,30 @@ Commands, file tools and Git then run as that user, who must own the checkout. T
 | Peak memory of the harness | 15 MB | 27 MB |
 | Harness time per turn, including rules, the command and the saved copy | 20 ms | 25 ms |
 
-It starts in less than 0.1 seconds. Large repositories take longer, because Git has to look at more files.
+A [review](#isolated-review) of 80 tool calls adds about 8 MB while it runs. It starts in less than 0.1 seconds. Large repositories take longer, because Git has to look at more files.
+
+---
+
+## Isolated Review
+
+When the agent says it is done and its checks pass, a second session reviews the work before the run can finish.
+
+- **It starts fresh.** The reviewer gets the spec, your later messages and the agent's report. It does not see the agent's conversation.
+- **It works on a copy.** The copy is a separate Git repository with the same history and the agent's changes. The reviewer can run commands there, and the copy is deleted afterwards. Files that Git ignores, such as installed dependencies, are not in it, so the reviewer installs what it needs.
+- **Its findings go back to the agent.** The agent fixes each one, or rejects it and names the requirement that the fix would break. Then a new reviewer checks the changed work. A run has at most three reviews.
+- **An open finding is not success.** If findings are neither fixed nor rejected, or the last changes did not pass a review, the run ends as `blocked`.
+
+The review uses the same model unless you choose another:
+
+```sh
+factory-harness run ../spec.md --model tencent/hy4.1-flash --review-model meta/muse-ember-1.1 --budget 2
+```
+
+**Read `reviewed` in the result.** It is `true` only when a reviewer passed exactly these changes against the full task. It is `false` when the agent rejected a finding, or when your message arrived after the review started and changed no files. The result also lists the `findings` of the last review and the `rejected_findings`.
+
+**A review costs money and time.** Both count toward `--budget` and `--minutes`. To run without reviews, set `MODULATOR_DISABLE_RULES=fresh-self-review`, or add that rule to `disabled_rules` in `.modulator/config.json`.
+
+The reviewer is told to stay in its copy, but it runs as the same user as the agent. If the agent's files change during a review, that review does not count as a pass.
 
 ---
 
@@ -190,26 +215,28 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | --- | --- | --- |
 | `--model <id>` | required | OpenRouter model ID or Pi model reference. `run` only. |
 | `--provider <slug>` | Pi's pin, or any | Provider that must serve the model. Repeat to allow several. `run` only. |
-| `--reasoning <effort>` | the model's default | Such as `low`, `medium` or `high`. `run` only. |
+| `--reasoning <effort>` | the model's default | Such as `low`, `medium` or `high`. Applies to both models. `run` only. |
+| `--review-model <id>` | the same model | Model for the [review](#isolated-review). `run` only. |
+| `--review-provider <slug>` | Pi's pin, or any | Provider that must serve the review model. Repeat to allow several. `run` only. |
 | `--stack <name>` | detected | Modulator stack pack. Repeat for several. `run` only. |
 | `--run-dir <folder>` | `~/.local/state/factory-harness/runs/<id>` | Where the run is saved. `run` only. |
 | `--answer <file>` | | The answer to the open request. `resume` only. |
 | `--message <text>` | | An instruction to add. `resume` only. |
 | `--budget <dollars>` | `5` | Stop after this much spending. |
 | `--minutes <n>` | `60` | Stop after this time. Waiting for a decision does not count. |
-| `--turns <n>` | `200` | Stop after this many model replies. |
+| `--turns <n>` | `200` | Stop after this many model replies. Each review has its own count with the same limit. The notes for [long runs](#long-runs) cost money but are not counted. |
 | `--decision-wait <minutes>` | `30` | How long to wait for a decision before saving and exiting. |
 | `--shell-user <uid>:<gid>` | the current user | Run commands and file tools as this user. |
 
-`resume` keeps the model, providers and stacks of the run. The limits start again from zero.
+`resume` keeps the models, providers and stacks of the run. The limits start again from zero.
 
 ### Exit codes
 
 | Code | Outcome | What to do |
 | --- | --- | --- |
-| `0` | `finished` | Review the changes. No other model has reviewed them. |
+| `0` | `finished` | Look at `reviewed` and `rejected_findings`, then at the changes. |
 | `2` | `error` | Read the message on stderr. |
-| `3` | `blocked` | Read `reason`: a check is still failing, or nothing was changed. |
+| `3` | `blocked` | Read `reason`: a check still fails, a review finding is open, or nothing was changed. |
 | `4` | `out-of-budget` | Resume to give it more money or time. |
 | `5` | `turn-limit` | Resume to give it more turns. |
 | `6` | `needs-decision` | Answer, then resume with `--answer`. |
@@ -236,9 +263,8 @@ The agent is told to check every requirement against the code before it reports.
 
 In the order we plan to add them:
 
-1. **Isolated review.** A fresh session, and optionally other models, check a copy of the finished work.
-2. **Subagents.** Separate sessions for parts of the work.
-3. **Parallel workspaces with OverlayFS.** Only if copying checkouts proves slow in practice. The harness already works on any file system that Git works on.
+1. **Subagents.** Separate sessions for parts of the work.
+2. **Parallel workspaces with OverlayFS.** Only if copying checkouts proves slow in practice. The harness already works on any file system that Git works on.
 
 ---
 

@@ -346,3 +346,127 @@ fn compaction_keeps_the_decision_and_the_source_of_operator_like_output() {
     assert_eq!(messages[3]["tool_calls"][0]["function"]["name"], "request_decision");
     assert!(messages.as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains(answer.trim()));
 }
+
+fn setup_review(script: Vec<Reply>) -> (tempfile::TempDir, Project, Provider) {
+    let (root, mut project, provider) = setup(script);
+    project.review = true;
+    (root, project, provider)
+}
+
+fn text(message: &Value) -> &str {
+    message["content"].as_str().unwrap()
+}
+
+#[test]
+fn a_fresh_reviewer_checks_a_copy_until_the_work_passes() {
+    let (_root, project, provider) = setup_review(vec![
+        call("write", json!({ "path": "new.txt", "content": "Goodbye\n" })),
+        Reply::Text("Added the file."),
+        bash(
+            "cat new.txt; git diff HEAD --stat; echo spoiled > new.txt; echo spoiled > other.txt; sleep 300 >/dev/null 2>&1 & echo pid $!",
+        ),
+        call("write", json!({ "path": "new.txt", "content": "spoiled" })),
+        verdict(&["The greeting must be goodbye"]),
+        edit(),
+        Reply::Text("Changed the greeting."),
+        verdict(&[]),
+    ]);
+    let (code, result) = project.run(&provider, &["--review-model", "example/reviewer", "--review-provider", "example"]).end();
+    assert_eq!((code, &result["reviewed"], &result["reviews"], &result["turns"]), (0, &json!(true), &json!(2), &json!(4)), "{result}");
+    assert_eq!((&result["findings"], format!("{:.2}", result["cost_usd"].as_f64().unwrap())), (&json!([]), "0.08".into()));
+
+    let requests = provider.requests();
+    let review = &requests[2];
+    assert_eq!((&review["model"], &review["provider"]["only"]), (&json!("example/reviewer"), &json!(["example"])));
+    let tools: Vec<_> = review["tools"].as_array().unwrap().iter().map(|tool| &tool["function"]["name"]).collect();
+    assert_eq!(tools, ["bash", "read"]);
+    let messages = review["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "the reviewer does not see the builder's conversation");
+    assert!(text(&messages[1]).contains("Change the greeting") && text(&messages[1]).ends_with("Added the file."), "{messages:?}");
+
+    let seen = requests[4]["messages"].as_array().unwrap();
+    assert!(text(&seen[3]).contains("Goodbye") && text(&seen[3]).contains("new.txt | 1 +"), "{seen:?}");
+    assert!(text(&seen[5]).contains("There is no tool named write"), "{seen:?}");
+    let pid = text(&seen[3]).split("pid ").nth(1).unwrap().lines().next().unwrap();
+    assert!(gone(pid), "the reviewer's programs end with the review");
+    let findings = requests[5]["messages"].as_array().unwrap().last().unwrap();
+    assert!(text(findings).contains("The greeting must be goodbye"), "{findings}");
+    assert_eq!((project.read("checkout/new.txt"), project.read("checkout/other.txt")), ("Goodbye\n".into(), String::new()));
+    assert!(!project.run_dir().join("review-1").exists() && !project.run_dir().join("review-2").exists());
+}
+
+#[test]
+fn work_with_a_rejected_finding_finishes_but_does_not_count_as_reviewed() {
+    let (_root, project, provider) = setup_review(vec![
+        edit(),
+        Reply::Text("Changed the greeting."),
+        verdict(&["Say farewell instead"]),
+        Reply::Text("The spec names the word.\nRejected 1: Change the greeting to goodbye."),
+    ]);
+    let (code, result) = project.run(&provider, &[]).end();
+    assert_eq!((code, &result["reviewed"]), (0, &json!(false)), "{result}");
+    assert_eq!(result["findings"][0]["summary"], "Say farewell instead");
+    assert_eq!(result["rejected_findings"][0]["requirement"], "Change the greeting to goodbye.");
+}
+
+#[test]
+fn work_with_an_open_finding_is_not_finished() {
+    let (_root, project, provider) = setup_review(vec![
+        edit(),
+        Reply::Text("Changed the greeting."),
+        verdict(&["Say farewell instead"]),
+        Reply::Text("Done."),
+        Reply::Text("Done."),
+    ]);
+    let (code, result) = project.run(&provider, &[]).end();
+    assert_eq!((code, &result["reviewed"]), (3, &json!(false)), "{result}");
+    assert!(result["reason"].as_str().unwrap().contains("Say farewell instead"), "{result}");
+}
+
+#[test]
+fn an_interrupted_review_is_repeated_and_never_counts_as_a_pass() {
+    let (_root, project, provider) = setup_review(vec![
+        edit(),
+        Reply::Text("Changed the greeting."),
+        Reply::Hang,
+        bash("echo '!' >> greeting.txt"),
+        Reply::Text("Added the exclamation mark."),
+        Reply::Error(400, "No such model", None),
+        Reply::Text("The greeting is changed."),
+        verdict(&[]),
+    ]);
+    let mut run = project.run(&provider, &[]);
+    run.event("review_start");
+    while provider.requests().len() < 3 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    run.send(json!({ "type": "abort", "message": "Add an exclamation mark." }));
+    assert_eq!(run.event("review_end")["verdict"], "cancelled");
+    let (code, result) = run.end();
+    assert_eq!((code, &result["reviewed"]), (7, &json!(false)), "{result}");
+    assert_eq!(result["reason"], "During the review: OpenRouter error 400: No such model");
+    assert!(project.git(&project.checkout(), &["diff"]).contains("+!"));
+
+    let (code, result) = project.resume(&provider, &project.clone_checkout("clone"), &[]).end();
+    assert_eq!((code, &result["reviewed"], &result["reviews"]), (0, &json!(true), &json!(3)), "{result}");
+    assert!(provider.last_conversation().contains("Later instruction: Add an exclamation mark."));
+}
+
+#[test]
+fn a_review_does_not_cover_an_instruction_that_came_after_it_started() {
+    let (_root, project, provider) = setup_review(vec![
+        edit(),
+        Reply::Text("Changed the greeting."),
+        bash("until [ -e ../../go ]; do sleep 0.02; done"),
+        verdict(&[]),
+        Reply::Text("Nothing to change."),
+    ]);
+    let mut run = project.run(&provider, &[]);
+    run.until(|event| event["type"] == "review" && event["event"]["type"] == "tool_start");
+    run.send(json!({ "type": "steer", "message": "Also keep it polite." }));
+    run.event("response");
+    std::fs::write(project.root.join("go"), "").unwrap();
+    let (code, result) = run.end();
+    assert_eq!((code, &result["reviewed"]), (0, &json!(false)), "{result}");
+    assert!(provider.last_conversation().contains("[operator] Also keep it polite."));
+}

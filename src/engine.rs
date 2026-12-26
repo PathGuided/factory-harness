@@ -218,6 +218,16 @@ fn write(path: String, data: String, flag: String, mode: u32) -> std::io::Result
     options.open(path)?.write_all(data.as_bytes())
 }
 
+/// Git runs as the shell user. What the engine creates in a folder of that user, Git must be able to change.
+fn hand_over(path: &str, identity: Identity, always: bool) -> std::io::Result<()> {
+    let Some((uid, gid)) = identity.0 else { return Ok(()) };
+    let parent = Path::new(path).parent().ok_or_else(missing)?;
+    if always || fs::metadata(parent)?.uid() == uid {
+        std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
+    }
+    Ok(())
+}
+
 fn access(path: String, mode: i32) -> std::io::Result<()> {
     let path = std::ffi::CString::new(path)?;
     if unsafe { libc::access(path.as_ptr(), mode) } == 0 {
@@ -278,8 +288,22 @@ fn host<'js>(ctx: &Ctx<'js>, identity: Identity, cwd: &Path) -> rquickjs::Result
         reply(if bundled(&path).is_some() { Ok(path) } else { fs::canonicalize(path).map(path_text) })
     });
     provide!("readlink", move |path: String| reply(fs::read_link(path).map(path_text)));
-    provide!("mkdir", |path: String, recursive: bool, mode: u32| {
-        reply(fs::DirBuilder::new().recursive(recursive).mode(mode).create(path))
+    provide!("mkdir", move |path: String, recursive: bool, mode: u32| {
+        reply(fs::DirBuilder::new().recursive(recursive).mode(mode).create(&path).and_then(|()| hand_over(&path, identity, false)))
+    });
+    provide!("mkdirOwn", move |path: String| {
+        reply(fs::DirBuilder::new().mode(0o700).create(&path).and_then(|()| hand_over(&path, identity, true)))
+    });
+    provide!("copy", move |from: String, to: String| reply(fs::copy(from, &to).and_then(|_| hand_over(&to, identity, false))));
+    provide!("setTime", |path: String, seconds: f64| {
+        let time = std::time::UNIX_EPOCH + Duration::from_secs_f64(seconds.max(0.));
+        reply(fs::File::options().write(true).open(path).and_then(|file| file.set_modified(time)))
+    });
+    provide!("removeAll", |path: String, force: bool| {
+        reply(match fs::remove_dir_all(path) {
+            Err(error) if force && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        })
     });
     provide!("write", |path: String, data: Lossy, flag: String, mode: u32| reply(write(path, data.0, flag, mode)));
     provide!("rename", |from: String, to: String| reply(fs::rename(from, to)));
@@ -413,7 +437,7 @@ mod tests {
         let trace = match std::env::var("ENGINE_TRACE") {
             Ok(path) => fs::read_to_string(path).unwrap().replace("$ROOT", &root.to_string_lossy()),
             Err(_) => {
-                let start = json!({ "cwd": checkout, "repoPath": checkout, "stacks": ["go", "typescript-node"], "scratchDir": root.join("scratch"),
+                let start = json!({ "role": "build", "reviewDepth": 0, "cwd": checkout, "repoPath": checkout, "stacks": ["go", "typescript-node"], "scratchDir": root.join("scratch"),
                     "model": "openrouter/example/model", "sessionId": "s", "tools": ["bash", "read", "edit", "write"], "saved": null });
                 let mut trace = vec![json!(["start", start]), json!(["checkDecision", { "version": 1, "headline": "\u{1f600}" }])];
                 let edit = |i: usize| json!({ "path": "a.go", "edits": [{ "oldText": "x", "newText": i.to_string() }] });
@@ -450,11 +474,19 @@ mod tests {
                     step(&mut trace, i, "edit", edit(0), "", "Could not find the exact text in a.go.", 1);
                 }
                 step(&mut trace, 30, "bash", json!({ "command": "sed -i s/a/b/ a.go" }), "", "", 0);
-                let finish = json!(["finish", { "brief": "Done.", "requirements": "Change a.go" }]);
-                trace.extend([finish.clone(), finish.clone()]);
+                let finish = |report: &str| json!(["finish", { "report": report, "requirements": "Change a.go" }]);
+                trace.push(finish("Done."));
                 step(&mut trace, 31, "bash", json!({ "command": "go test ./..." }), "", "ok", 0);
-                step(&mut trace, 32, "bash", json!({ "command": "git diff" }), "", "diff --git a/a.go b/a.go", 0);
-                trace.extend([finish.clone(), finish, json!(["cancel", { "kind": "cancelled", "reason": "Stop" }])]);
+                step(&mut trace, 32, "bash", json!({ "command": "npm test" }), "", passing, 0);
+                step(&mut trace, 33, "bash", json!({ "command": "npx tsc --noEmit" }), "", "", 0);
+                let findings = json!([{ "severity": "blocking", "summary": "Wrong \u{1f600}", "path": "a.go", "line": 1 }]);
+                trace.extend([
+                    finish("Done."),
+                    json!(["reviewed", { "verdict": "needs-fix", "summary": "One problem", "findings": findings }]),
+                    finish("Done."),
+                    finish("Rejected 1: Change a.go"),
+                    json!(["cancel", { "kind": "cancelled", "reason": "Stop" }]),
+                ]);
                 json!(trace).to_string()
             }
         };

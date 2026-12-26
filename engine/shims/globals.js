@@ -81,8 +81,9 @@
   globalThis.console = { log: (...parts) => host.warn(parts.join(' ')) };
   console.warn = console.error = console.info = console.log;
 
-  // Nothing here runs on a timer. The harness enforces every time limit.
-  globalThis.setTimeout = () => { throw new Error('The embedded engine has no timers'); };
+  // A timer never fires, because the harness enforces every time limit. If code waits
+  // for one, the call into the engine fails instead of hanging.
+  globalThis.setTimeout = () => 0;
   globalThis.clearTimeout = () => {};
   globalThis.AbortController = class {
     constructor() { this.signal = { aborted: false, addEventListener() {}, removeEventListener() {}, throwIfAborted() {} }; }

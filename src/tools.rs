@@ -9,7 +9,6 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
-pub const FILE_TOOLS: [&str; 3] = ["read", "edit", "write"];
 const KEEP_BYTES: usize = 32 * 1024;
 const READ_LINES: usize = 2000;
 const READ_BYTES: usize = 50 * 1024;

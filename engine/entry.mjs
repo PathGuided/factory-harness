@@ -2,10 +2,21 @@
 // `scripts/update-engine.sh` bundles this file with Modulator and the decision-request checker.
 import { startModulator } from '@modulator/src/harness/modulator.mjs';
 import { changedFiles, compact, compactAt, isTooLong, noteRequest } from '@modulator/src/harness/compaction.mjs';
+import { REVIEW_PROMPT, splitReport } from '@modulator/src/harness/review.mjs';
 import { parseSession } from '@modulator/src/harness/saved-session.mjs';
+import { listFindings } from '@modulator/src/adapters/pi/isolated-review.mjs';
+import { captureGitObservation } from '@modulator/src/adapters/pi/observations.mjs';
+import { reviewFinishFields } from '@modulator/src/adapters/pi/spawn-review.mjs';
 import { checkRequest } from '@decision-requests/src/request.mjs';
 
 let session = null;
+let role = null;
+let sessionId = null;
+// The finish attempt that waits for a review, and how to answer it.
+let finishing = null;
+let askForReview = null;
+let answerReview = null;
+let lastReview = null;
 let deliveries = [];
 let warnings = [];
 
@@ -13,12 +24,23 @@ const signal = () => new AbortController().signal;
 
 /** `saved` is `{ startCommit, task, messages }` from an earlier process. */
 export async function start({ saved, tools, ...options }) {
+  ({ role, sessionId } = options);
   session = await startModulator({
-    role: 'build', mode: 'active', reviewDepth: 0, fileTools: true,
-    // The harness has no isolated review yet, and its result says `reviewed: false`.
-    // Rules that ask for one stay loaded, but with `selfReview` off none is started.
-    selfReview: false,
-    reviewRunner: () => { throw new Error('This harness has no isolated review yet'); },
+    mode: 'active', fileTools: true,
+    // The harness runs the review, and answers with `reviewed`.
+    reviewRunner: ({ reviewBrief }) => new Promise(resolve => {
+      answerReview = resolve;
+      askForReview({ review: { brief: reviewBrief ?? '' } });
+    }),
+    // It also makes the copy. This describes the work, so a change during the review is noticed.
+    createReviewWorkspace: ({ cwd }) => {
+      const { git } = captureGitObservation(cwd);
+      if (!git) throw new Error('Git cannot show the changes');
+      return {
+        kind: 'git_worktree', omittedLinks: [], gitDirty: git.dirty,
+        headSha: git.head_sha ?? null, diffSha256: git.diff_sha256 ?? null, cleanup() {},
+      };
+    },
     stateDir: process.env.MODULATOR_STATE_DIR,
     ...options,
     saved: saved ? parseSession({ version: 1, ...saved }, tools) : null,
@@ -27,7 +49,7 @@ export async function start({ saved, tools, ...options }) {
   });
   return {
     startText: session.startText, unrestoredChecks: session.unrestoredChecks, limits: session.parentLimits,
-    noteRequest: noteRequest('build'),
+    noteRequest: noteRequest(role), reviewPrompt: REVIEW_PROMPT,
   };
 }
 
@@ -45,14 +67,63 @@ export async function toolResult(event) {
   return { content: (await session.controller.onToolResult(event))?.content ?? event.content };
 }
 
-export async function finish({ brief, requirements }) {
-  const attempt = await session.controller.onFinishAttempt({
-    finish_kind: 'stop', signal: signal(), review_brief: brief, rejected_findings: [], requirements,
-  });
-  return {
-    refused: Boolean(attempt.refused), stopped: Boolean(attempt.stopped), reason: attempt.reason ?? null,
-    openGates: attempt.refused ? [] : session.openGates(),
-  };
+/**
+ * The builder wants to finish. Returns `{ review }` when Modulator wants a review first.
+ * Then the harness runs one and calls `reviewed`. Both end with the result of `settle`.
+ */
+export async function finish({ report, requirements }) {
+  const { brief, rejections } = splitReport(report);
+  const review = new Promise(resolve => { askForReview = resolve; });
+  finishing = session.controller.onFinishAttempt({
+    finish_kind: 'stop', signal: signal(), review_brief: brief, rejected_findings: rejections, requirements,
+  }).then(attempt => settle(attempt, requirements));
+  return Promise.race([review, finishing]);
+}
+
+export async function reviewed(result) {
+  answerReview(result);
+  return finishing;
+}
+
+/** Decide as Modulator's own harness does. An unattended run must not report open problems as success. */
+function settle(attempt, requirements) {
+  const { reviewResult: review } = attempt;
+  const decided = ['pass', 'needs-fix'].includes(review?.verdict);
+  if (decided) {
+    lastReview = { verdict: review.verdict, findings: review.verdict === 'pass' ? review.findings : listFindings(review), requirements };
+  }
+  if (!attempt.refused && attempt.rejectedFindings?.length && !attempt.changedSinceReview) {
+    lastReview = { ...lastReview, verdict: 'rejected', rejected: attempt.rejectedFindings };
+  }
+  const result = { reviewed: false, findings: lastReview?.findings ?? [], rejectedFindings: lastReview?.rejected ?? [] };
+  if (attempt.refused) {
+    if (attempt.reviewBlocked || (review && !decided)) {
+      return { ...result, blocked: `The review did not complete: ${review?.error ?? attempt.reason}` };
+    }
+    if (attempt.stopped) return { ...result, blocked: attempt.reason };
+    return { ...result, refused: attempt.reason, checks: Boolean(attempt.ruleIds?.length) };
+  }
+  const skipped = attempt.reviewSkipReason ? ` Review skipped: ${attempt.reviewSkipReason}.` : '';
+  const gates = session.openGates();
+  if (gates.length) return { ...result, blocked: `Finish checks still open: ${gates.join(', ')}.${skipped}` };
+  if (lastReview?.verdict === 'needs-fix') {
+    return { ...result, blocked: `The last review asked for fixes and no later review passed.${skipped}` };
+  }
+  const covered = decided || Boolean(attempt.alreadyReviewed);
+  if (session.reviewRequired && !covered) {
+    return { ...result, blocked: `The current changes did not get the required review.${skipped}` };
+  }
+  // A review from before an instruction did not check that instruction.
+  return { ...result, reviewed: covered && lastReview?.verdict === 'pass' && lastReview.requirements === requirements };
+}
+
+/** The reviewer wants to finish. Returns its verdict, or `{ refused }` with what to correct. */
+export async function verdict(message) {
+  const review = reviewFinishFields(message, sessionId);
+  if (!review) return { refused: 'Reply with only the JSON verdict described in your instructions.' };
+  const attempt = await session.controller.onFinishAttempt({ finish_kind: 'review_verdict', signal: signal(), ...review });
+  if (attempt.refused) return { refused: attempt.reason };
+  return { verdict: review.verdict, summary: review.review_result.summary, findings: review.review_result.findings };
 }
 
 /** The context size at which to shorten the conversation, or null without a known window. */
@@ -70,7 +141,7 @@ export async function shorten({ messages, window, note, cwd, startCommit }) {
   const decisions = messages.flatMap(message => message.role === 'assistant'
     ? message.content.filter(block => block.type === 'toolCall' && block.name === 'request_decision') : []);
   for (const call of decisions) call.name = 'ask';
-  const result = compact(messages, { window, note, changed: changedFiles(cwd, startCommit) });
+  const result = compact(messages, { window, role, note, changed: changedFiles(cwd, startCommit) });
   for (const call of decisions) call.name = 'request_decision';
   if (!result) return null;
   // The most recent results may have been cut to a per-tool allowance.

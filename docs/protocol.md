@@ -14,12 +14,15 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 
 | Type | Fields | When |
 | --- | --- | --- |
-| `run_start` | `format`, `run_id`, `version`, `engine`, `run_dir`, `cwd`, `start_commit`, `model`, `stacks`, `task` | Once, as the first event of a run. |
+| `run_start` | `format`, `run_id`, `version`, `engine`, `run_dir`, `cwd`, `start_commit`, `model`, `review_model`, `stacks`, `task` | Once, as the first event of a run. |
 | `resume` | `run_id`, `version`, `engine`, `restored` | A new process continues the run. `restored` is true in a new checkout. |
 | `message` | `message` | A message joined the conversation. It uses Pi's message format. For your messages, `command_id` is the `id` of your command. |
 | `tool_start` | `call_id`, `tool` | A tool begins. Its result is a `message` with the role `toolResult`. |
 | `rules` | `event`, `actions`, `outcomes` | Modulator acted. |
 | `snapshot` | `head`, `tree`, `commit`, `bundle`, `sha256` | The changed files were saved to `bundle`. |
+| `review_start` | `number`, `model` | A reviewer starts on a copy of the work. |
+| `review` | `number`, `event` | Something happened in the review. `event` is a `message`, `tool_start`, `rules`, `retry`, `compaction` or `warning` event of the reviewer, without `seq` and `time`. |
+| `review_end` | `number`, `verdict`, `summary`, `findings`, `error`, `cost_usd` | `verdict` is `pass`, `needs-fix`, `failed` or `cancelled`. `error` says why a review failed or was interrupted. |
 | `decision_request` | `request_id`, `call_id`, `request` | The agent needs a decision. |
 | `decision_wait` | `request_id`, `until` | Everything is saved. An answer on stdin is accepted until `until`. |
 | `decision_answer` | `request_id`, `answer` | An answer was accepted. |
@@ -30,7 +33,7 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 | `compaction` | `reason`, `shortened`, `tokens_before`, `tokens_after`, `steps`, `left_out`, `note`, `cost_usd`, `inserted`, `kept` | The conversation was shortened. `reason` is `threshold`, or `refused` when the provider said it was too long. The model now sees the first message, then `inserted`, then the last `kept` messages. The token counts are estimates. When nothing could go, `shortened` is false. |
 | `warning` | `message` | Something needs attention, but the run continues. |
 | `run_end` | `result` | The last event of a process. |
-| `delta` | `kind`, `text` | A piece of `text` or `reasoning` as the model writes it. Not saved. A slow listener misses some, but never misses other events. |
+| `delta` | `kind`, `text` | A piece of `text` or `reasoning` as the model writes it. Not saved. A slow listener misses some, but never misses other events. A reviewer's text appears only in `review` events. |
 
 ## Commands
 
@@ -43,6 +46,8 @@ Each command can have an `id` of any JSON type. The harness answers with a `resp
 | `abort` | `message` (optional) | Closes the model request or kills the running command. With `message`, the run continues from it. Without, the run ends as `cancelled`. |
 | `answer` | `request_id`, `choice`, `text`, `by` | Answers the open request. |
 | `get_state` | | The response has `state`: `status`, `request_id`, `turns`, `cost_usd`, `context_tokens` and `queued`. |
+
+During a review, `steer` waits until the review ends, and then goes to the agent. `abort` with a `message` stops the review, and the agent continues from the message. `status` is `working`, `reviewing` or `waiting-for-decision`.
 
 `steer`, `follow_up` and `abort` messages become part of the task, so finish checks see them as requirements.
 
@@ -71,8 +76,10 @@ The request itself follows [Decision Requests](https://github.com/PathGuided/dec
 | --- | --- |
 | `outcome`, `reason` | How the process ended. See the [exit codes](../README.md#exit-codes). |
 | `report` | The agent's last report. It is the agent's own claim. |
-| `reviewed` | Always `false` in this version. |
-| `turns`, `cost_usd`, `usage` | For this process only. The cost is what OpenRouter reported. An interrupted request can cost more than is shown. |
+| `reviewed` | `true` when the run finished and a reviewer passed exactly these changes against the full task. |
+| `reviews`, `review_model` | How many reviews the run started, and with which model. |
+| `findings`, `rejected_findings` | The findings of the last review in this process, and the ones that the agent rejected. A finding has `severity`, `summary`, `path`, `line` and `evidence`. A rejection has the `number` of the finding and the `requirement` that its fix would break. |
+| `turns`, `cost_usd`, `usage` | For this process only. The cost and usage include reviews, and `turns` does not. The cost is what OpenRouter reported. An interrupted request can cost more than is shown. |
 | `run_id`, `run_dir`, `model`, `start_commit` | Identify the run. |
 | `snapshot` | The commit that holds the saved files, on top of the checkout's `HEAD`. |
 | `resumable` | `false` when the files could not be saved. The checkout is then the only copy. |
@@ -88,6 +95,7 @@ If the process was killed, there is no `run_end`. The run can still be resumed.
 | --- | --- |
 | `events.jsonl` | The complete record. Resume reads nothing else except the bundle it names. |
 | `files-<commit>.bundle` | A Git bundle with the changed files. Only the newest is kept. |
+| `review-<number>/` | The reviewer's copy of the checkout, while a review runs. |
 | `scratch/` | Long outputs that Modulator stored for the agent. After a move to another machine, the agent may refer to a path that no longer exists. |
 
 The folder contains your source code, the task and everything the agent read. It never contains the API key, unless the agent printed it from somewhere else.

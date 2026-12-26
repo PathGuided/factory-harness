@@ -16,7 +16,7 @@ use openrouter::{Client, Model, Offer};
 use process::Identity;
 use saved::{check_answer, span, Saved};
 use serde_json::{json, Value};
-use session::{interrupted_results, system_prompt, Limits, Session};
+use session::{interrupted_results, system_prompt, Agent, Limits, Session};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -44,9 +44,15 @@ enum Task {
         /// OpenRouter provider slug that must serve the model. Repeat to allow several
         #[arg(long)]
         provider: Vec<String>,
-        /// Reasoning effort, such as low, medium or high
+        /// Reasoning effort of both models, such as low, medium or high
         #[arg(long)]
         reasoning: Option<String>,
+        /// Another model for the review of the finished work. The default is the same model
+        #[arg(long)]
+        review_model: Option<String>,
+        /// OpenRouter provider slug that must serve the review model. Repeat to allow several
+        #[arg(long, requires = "review_model")]
+        review_provider: Vec<String>,
         /// Modulator stack pack to turn on. Repeat for several
         #[arg(long)]
         stack: Vec<String>,
@@ -129,10 +135,14 @@ fn main() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("an async runtime");
     let result = runtime.block_on(async {
         match task {
-            Task::Run { spec, model, provider, reasoning, stack, run_dir, options } => {
+            Task::Run { spec, model, provider, reasoning, review_model, review_provider, stack, run_dir, options } => {
                 let pi = pi_dir();
-                let model = openrouter::resolve(&model, provider, reasoning, pi.as_deref())?;
-                start(&spec, model, stack, run_dir, options).await
+                let model = openrouter::resolve(&model, provider, reasoning.clone(), pi.as_deref())?;
+                let review_model = match review_model {
+                    Some(id) => openrouter::resolve(&id, review_provider, reasoning, pi.as_deref())?,
+                    None => model.clone(),
+                };
+                start(&spec, [model, review_model], stack, run_dir, options).await
             }
             Task::Resume { run_dir, answer, message, options } => resume(&run_dir, answer.as_deref(), message, options).await,
             Task::FileTool => unreachable!("handled above"),
@@ -178,17 +188,26 @@ fn limits(options: &Options) -> Result<(Limits, Identity), String> {
     Ok((limits, identity.unwrap_or_default()))
 }
 
-async fn connect(model: &Model) -> Result<(Client, Offer), String> {
+/// Check both models before spending anything.
+async fn connect(model: &Model, review_model: &Model) -> Result<(Client, [Offer; 2]), String> {
     let client = Client::new(openrouter::key(pi_dir().as_deref())?);
     let offer = client.offer(model).await.map_err(|failure| failure.reason)?;
-    Ok((client, offer))
+    let review_offer =
+        if review_model == model { offer.clone() } else { client.offer(review_model).await.map_err(|failure| failure.reason)? };
+    Ok((client, [offer, review_offer]))
 }
 
 fn cwd() -> Result<PathBuf, String> {
     std::env::current_dir().and_then(|cwd| cwd.canonicalize()).map_err(|error| format!("Cannot read the current directory: {error}"))
 }
 
-async fn start(spec: &Path, model: Model, stacks: Vec<String>, run_dir: Option<PathBuf>, options: Options) -> Result<Value, String> {
+async fn start(
+    spec: &Path,
+    [model, review_model]: [Model; 2],
+    stacks: Vec<String>,
+    run_dir: Option<PathBuf>,
+    options: Options,
+) -> Result<Value, String> {
     let (limits, identity) = limits(&options)?;
     let task = std::fs::read_to_string(spec).map_err(|error| format!("Cannot read {}: {error}", spec.display()))?;
     if task.trim().is_empty() {
@@ -201,7 +220,7 @@ async fn start(spec: &Path, model: Model, stacks: Vec<String>, run_dir: Option<P
     if !workspace.clean()? {
         return Err("The checkout has uncommitted changes. Commit them or use a clean clone.".into());
     }
-    let (client, offer) = connect(&model).await?;
+    let (client, offers) = connect(&model, &review_model).await?;
 
     let run_dir = match run_dir {
         Some(run_dir) => run_dir,
@@ -222,16 +241,18 @@ async fn start(spec: &Path, model: Model, stacks: Vec<String>, run_dir: Option<P
         return Err(format!("{} is not empty. Use `resume` to continue a saved run.", run_dir.display()));
     }
     let (log, _) = Log::open(&run_dir.join("events.jsonl"))?;
+    let name = |model: &Model| json!({ "id": model.id, "providers": model.pins, "reasoning": model.reasoning });
     let event = json!({
         "format": saved::FORMAT, "run_id": run_id, "version": env!("CARGO_PKG_VERSION"), "engine": engine::versions(),
         "run_dir": run_dir, "cwd": workspace.root, "start_commit": start_commit,
-        "model": { "id": model.id, "providers": model.pins, "reasoning": model.reasoning }, "stacks": stacks, "task": task,
+        "model": name(&model), "review_model": name(&review_model), "stacks": stacks, "task": task,
     });
     let started = format!("run {run_id} saves to {}", run_dir.display());
     let saved = Saved {
         run_id,
         task: task.clone(),
         model,
+        review_model,
         stacks,
         start_commit,
         messages: vec![],
@@ -240,6 +261,7 @@ async fn start(spec: &Path, model: Model, stacks: Vec<String>, run_dir: Option<P
         queue: vec![],
         pending: None,
         decisions: 0,
+        reviews: 0,
         snapshot: None,
         started_calls: vec![],
         turns: 0,
@@ -247,7 +269,7 @@ async fn start(spec: &Path, model: Model, stacks: Vec<String>, run_dir: Option<P
         last: now_ms(),
         outcome: None,
     };
-    let mut session = assemble(saved, log, workspace, client, offer, run_dir, limits, identity, None)?;
+    let mut session = assemble(saved, log, workspace, client, offers, run_dir, limits, identity, None)?;
     session.log.event("run_start", event)?;
     note(&started);
     session.open(&task)?;
@@ -277,7 +299,7 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         None => None,
     };
     let workspace = Workspace::open(&cwd()?, identity, &saved.run_id)?;
-    let (client, offer) = connect(&saved.model).await?;
+    let (client, offers) = connect(&saved.model, &saved.review_model).await?;
 
     let original = workspace.is_original();
     match &saved.snapshot {
@@ -296,6 +318,10 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
             }
             workspace.git(&["checkout", "-q", "--detach", &saved.start_commit])?;
         }
+    }
+    for number in 1..=saved.reviews {
+        // A killed process leaves its copy behind.
+        workspace.remove_copy(&run_dir.join(format!("review-{number}")))?;
     }
     let away = span(now_ms().saturating_sub(saved.last));
     log.event(
@@ -328,7 +354,7 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         saved.queue.push(saved::Queued { id: Value::Null, text, follow_up: false });
     }
     note(&format!("run {} resumed from {}", saved.run_id, run_dir.display()));
-    Ok(assemble(saved, log, workspace, client, offer, run_dir, limits, identity, Some(resume_note))?.run().await)
+    Ok(assemble(saved, log, workspace, client, offers, run_dir, limits, identity, Some(resume_note))?.run().await)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -337,7 +363,7 @@ fn assemble(
     log: Log,
     workspace: Workspace,
     client: Client,
-    offer: Offer,
+    [offer, review_offer]: [Offer; 2],
     run_dir: PathBuf,
     mut limits: Limits,
     identity: Identity,
@@ -371,7 +397,7 @@ fn assemble(
     let started = engine.call(
         "start",
         &json!({
-            "cwd": workspace.root, "repoPath": workspace.root, "stacks": saved.stacks, "scratchDir": scratch,
+            "role": "build", "reviewDepth": 0, "cwd": workspace.root, "repoPath": workspace.root, "stacks": saved.stacks, "scratchDir": scratch,
             "model": format!("openrouter/{}", saved.model.id), "sessionId": saved.run_id, "tools": names, "saved": state,
         }),
     )?;
@@ -387,43 +413,54 @@ fn assemble(
     let (snapshot, bundle) = saved.snapshot.map_or((None, None), |(snapshot, bundle, _)| (Some(snapshot), Some(bundle)));
     Ok(Session {
         log,
-        engine,
         client,
-        model: saved.model,
-        offer,
+        agent: Agent {
+            review: None,
+            engine,
+            model: saved.model,
+            offer,
+            root: workspace.root.clone(),
+            scratch,
+            system,
+            tools: declarations,
+            messages: saved.conversation,
+            call_ids,
+            note_request: started["noteRequest"].clone(),
+            shorten_at: None,
+            context: 0,
+            earlier_turns: saved.turns,
+            turns: 0,
+            refused: 0,
+            verdict: None,
+        },
+        review_model: saved.review_model,
+        review_offer,
+        stacks: saved.stacks,
         workspace,
         identity,
         limits,
         run_dir,
-        system,
-        tools: declarations,
         run_id: saved.run_id,
         task: saved.task,
         start_commit: saved.start_commit,
         commands: control::listen(),
         listening: true,
         signals: Signals::new()?,
-        messages: saved.conversation,
-        call_ids,
-        note_request: started["noteRequest"].clone(),
-        shorten_at: None,
         instructions: saved.instructions,
         queue: saved.queue,
         pending: saved.pending,
         decisions: saved.decisions,
         snapshot,
         bundle,
-        earlier_turns: saved.turns,
         unrestored_checks: started["unrestoredChecks"].clone(),
         resume_note,
-        turns: 0,
+        reviews: saved.reviews,
+        review: json!({ "findings": [], "rejectedFindings": [] }),
         cost: 0.,
         usage: [0; 4],
-        context: 0,
         started: Instant::now(),
         waited: Duration::ZERO,
         background: vec![],
-        refused: 0,
         report: String::new(),
     })
 }
