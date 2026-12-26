@@ -58,6 +58,49 @@ fn home_of(uid: u32) -> Option<String> {
     Some(unsafe { CStr::from_ptr((*entry).pw_dir) }.to_string_lossy().into_owned())
 }
 
+/// As process 1 of a container, the harness inherits every program that outlives its
+/// parent, and each one that ended keeps its process ID until someone collects it. So
+/// process 1 only does that and passes signals on. The run continues in its child, for
+/// which this function returns. Call it before any thread starts.
+pub fn serve_as_init() {
+    if std::process::id() != 1 {
+        return;
+    }
+    unsafe {
+        let mut awaited: libc::sigset_t = std::mem::zeroed();
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut awaited);
+        for signal in [libc::SIGCHLD, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut awaited, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &awaited, &mut before);
+        let harness = libc::fork();
+        if harness <= 0 {
+            // The child, or no second process was possible. Either way, this one runs the harness.
+            libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+            return;
+        }
+        loop {
+            let mut signal = 0;
+            libc::sigwait(&awaited, &mut signal);
+            if signal != libc::SIGCHLD {
+                libc::kill(harness, signal);
+                continue;
+            }
+            let mut status = 0;
+            loop {
+                match libc::waitpid(-1, &mut status, libc::WNOHANG) {
+                    ended if ended == harness => {
+                        std::process::exit(std::process::ExitStatus::from_raw(status).code().unwrap_or(128 + (status & 0x7f)))
+                    }
+                    ended if ended <= 0 => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// Kills a process group when dropped, so a cancelled command cannot survive.
 pub struct Group(pub i32);
 

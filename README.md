@@ -155,15 +155,37 @@ It holds the event log and the agent's changes. It does not hold files that Git 
 
 Put `factory-harness`, Git, `bash` and **the tools that check your project** in the image. Modulator skips a finish check when its tool is not installed: without `go`, for example, changed Go code can finish unchecked.
 
-The agent can run any command, so the container is the security boundary. Give it only the network access and files that the task needs.
+The agent can run any command, so the container is the security boundary. Give it only the network access and files that the task needs. A project with dependencies needs its package registry: a resumed run and each review install them again.
 
-**Protect the key and the event log.** Start the harness as root and let the agent work as another user:
+This `Containerfile` is for a Node.js project:
 
-```sh
-factory-harness run /work/spec.md --model ... --run-dir /mnt/runs/task-42 --shell-user 1000:1000
+```dockerfile
+FROM docker.io/library/rust:1-bookworm AS build
+RUN cargo install --locked --git https://github.com/PathGuided/factory-harness
+
+FROM docker.io/library/node:24-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /usr/local/cargo/bin/factory-harness /usr/local/bin/
 ```
 
-Commands, file tools and Git then run as that user, who must own the checkout. That user cannot read the harness's memory or environment, or the event log. Without `--shell-user`, the harness removes credentials from the environment of commands, but the agent can still read every file that you can.
+Build it and start a run. The commands are the same for Docker and Podman:
+
+```sh
+docker build -t factory -f Containerfile .
+git clone <your project> work && sudo chown -R 1000:1000 work
+mkdir -p runs
+
+docker run --name task-42 -e OPENROUTER_API_KEY -w /work \
+  -v "$PWD/work:/work" -v "$PWD/runs:/runs" -v "$PWD/spec.md:/spec.md:ro" \
+  factory factory-harness run /spec.md --model tencent/hy4.1-flash --provider tencent/fp8 \
+  --run-dir /runs/task-42 --shell-user 1000:1000
+```
+
+`-e` with only a name takes the key from your environment, so it is not in the command. Anyone who can inspect the container can still read it. Add `-i` to send [commands](#commands-stdin) or answer a decision while the run waits.
+
+`docker stop` saves the run. To continue it, or a run whose container was killed, make a fresh clone as above and mount it at `/work` in a new container with the same `/runs`. Then run `factory-harness resume /runs/task-42 --shell-user 1000:1000` in it. The spec is already in the run folder.
+
+**Protect the key and the event log.** The harness starts as root and lets the agent work as another user, here `1000:1000`. Commands, file tools and Git run as that user, who must own the checkout. That user cannot read the harness's memory or environment, or the event log. Without `--shell-user`, the harness removes credentials from the environment of commands, but the agent can still read every file that you can.
 
 **It uses little memory.** Measured on Linux (arm64, release build) with a scripted model and a checkout of 500 small files:
 

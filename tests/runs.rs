@@ -539,3 +539,22 @@ fn shell_user_reviews_with_a_private_run_parent() {
     assert_eq!((code, &result["reviewed"]), (0, &json!(true)), "{result}");
     assert!(provider.last_conversation().contains("+goodbye"));
 }
+
+// cargo test --test runs as_process_1_the_harness_collects_ended_programs_and_stops_on_a_signal -- --ignored
+#[test]
+#[ignore = "requires root on Linux"]
+fn as_process_1_the_harness_collects_ended_programs_and_stops_on_a_signal() {
+    let (_root, project, provider) = setup(vec![
+        bash("for i in 1 2 3; do sleep 0.1 >/dev/null 2>&1 & done"),
+        bash("sleep 0.5; echo \"left: $(cat /proc/[0-9]*/stat | grep -c ' Z ')\""),
+        bash("kill -TERM 1; sleep 30"),
+    ]);
+    let harness =
+        project.command(&provider, &project.checkout(), &["run", "../spec.md", "--model", "example/model", "--run-dir", "../run"]);
+    let mut command = std::process::Command::new("unshare");
+    command.args(["--pid", "--fork", "--mount-proc"]).arg(harness.get_program()).args(harness.get_args());
+    command.current_dir(project.checkout()).envs(harness.get_envs().filter_map(|(name, value)| Some((name, value?))));
+    let (code, result) = Run::spawn(command).end();
+    assert_eq!((code, &result["reason"]), (130, &json!("The run received SIGTERM.")), "{result}");
+    assert!(provider.last_conversation().contains("left: 0"), "{}", provider.last_conversation());
+}

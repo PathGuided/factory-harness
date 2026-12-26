@@ -12,3 +12,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A run that nearly fills the model's context window, or that the provider refuses as too long, is shortened and continues. The spec, your messages and your decisions stay word for word.
 - A fresh session reviews a copy of the finished work against the spec before a run can finish. `--review-model` and `--review-provider` choose another model for it. The result has `reviewed`, `reviews`, `review_model`, `findings` and `rejected_findings`.
 - `--shell-user` runs the agent's commands as a user who cannot read the API key or the event log.
+
+### Fixed
+- As the first process of a container, the harness left every ended background program behind as a zombie. A long run could reach the container's process limit. It now collects them, without `--init`.
