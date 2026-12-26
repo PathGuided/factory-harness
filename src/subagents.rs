@@ -242,14 +242,24 @@ impl Session {
 
     /// The result of an ended part. What it spent counts for this run.
     fn settle_part(&mut self, part: &Part, errors: String) -> Value {
-        let log = std::fs::read_to_string(part.run_dir.join("events.jsonl")).unwrap_or_default();
-        let events: Vec<Value> = log.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        let (events, may_have_worked) = match std::fs::read(part.run_dir.join("events.jsonl")) {
+            Ok(log) => {
+                // A kill can split a UTF-8 character in the last line. Keep the complete events.
+                let events: Vec<Value> = log
+                    .split_inclusive(|&byte| byte == b'\n')
+                    .filter(|line| line.ends_with(b"\n"))
+                    .filter_map(|line| serde_json::from_slice(line).ok())
+                    .collect();
+                (events, !log.is_empty())
+            }
+            // Only a missing or empty log tells us the part never started work.
+            Err(error) => (Vec::new(), error.kind() != std::io::ErrorKind::NotFound),
+        };
         let mut result = match events.last() {
             Some(last) if last["type"] == "run_end" => last["result"].clone(),
             // It was killed, or it could not start.
             _ => json!({
-                // With a log, it had started to work, and its last changes may not be in a snapshot.
-                "resumable": events.is_empty(), "outcome": "error", "reason": errors.trim().lines().last().unwrap_or("It stopped without a result."),
+                "resumable": !may_have_worked, "outcome": "error", "reason": errors.trim().lines().last().unwrap_or("It stopped without a result."),
                 "cost_usd": Saved::read(&events).map_or(0., |saved| saved.cost),
             }),
         };

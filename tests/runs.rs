@@ -745,16 +745,21 @@ fn an_unsaved_subagent_keeps_its_files_without_merging_an_earlier_checkpoint() {
     assert!(told.contains("could not be saved") && told.contains("1-unsaved"), "{told}");
 }
 
+// cargo test --test runs a_killed_subagent_keeps_its_files
 #[test]
-fn a_killed_subagent_keeps_its_files() {
+fn a_killed_subagent_keeps_its_files_and_cost_with_a_partial_log_entry() {
     let (_root, project, provider) = setup(vec![
         delegate(&["first"]),
-        part("first", bash("echo late > late.txt; kill -9 $PPID")),
+        // Simulate a kill halfway through a UTF-8 character in the next event.
+        part("first", bash(r#"echo late > late.txt; printf '{"text":"\342' >> ../1/events.jsonl; kill -9 $PPID"#)),
         bash("cp ../run/subagents/1-unsaved/late.txt ."),
         Reply::Text("Done."),
     ]);
-    let (code, result) = project.run(&provider, &SUBAGENTS).end();
+    let mut run = project.run(&provider, &SUBAGENTS);
+    let end = run.event("subagent_end");
+    let (code, result) = run.end();
     assert_eq!((code, project.read("checkout/late.txt").as_str()), (0, "late\n"), "{result}");
+    assert_eq!(end["cost_usd"], 0.01);
     let told = provider.last_conversation();
     assert!(told.contains("Recover the files in") && !told.contains("It changed no files"), "{told}");
 }
