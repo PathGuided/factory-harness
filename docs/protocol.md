@@ -27,6 +27,7 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 | `command` | `command`, `id`, `message`, `queued` | A `steer`, `follow_up` or `abort` was saved. |
 | `response` | `command`, `id`, `success`, `error` | The reply to a command. |
 | `retry` | `attempt`, `reason`, `wait_ms` | A model request failed and will be repeated. |
+| `compaction` | `reason`, `shortened`, `tokens_before`, `tokens_after`, `steps`, `left_out`, `note`, `cost_usd`, `inserted`, `kept` | The conversation was shortened. `reason` is `threshold`, or `refused` when the provider said it was too long. The model now sees the first message, then `inserted`, then the last `kept` messages. The token counts are estimates. When nothing could go, `shortened` is false. |
 | `warning` | `message` | Something needs attention, but the run continues. |
 | `run_end` | `result` | The last event of a process. |
 | `delta` | `kind`, `text` | A piece of `text` or `reasoning` as the model writes it. Not saved. A slow listener misses some, but never misses other events. |

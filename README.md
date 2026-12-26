@@ -14,7 +14,7 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 | OpenRouter is busy or fails | Retries with increasing waits, then saves the run and exits. |
 | A provider other than the pinned one answers | Ends the run instead of using the answer. |
 
-> **Status: first milestone.** The agent loop, tools, Modulator's rules, live control, decisions and resume work and are tested on Linux and macOS. **There is no isolated review yet**, so every result says `"reviewed": false`. Subagents, compaction and parallel workspaces are [not built yet](#what-is-not-built-yet). Options and formats can still change.
+> **Status: first milestone.** The agent loop, tools, Modulator's rules, live control, decisions, resume and long runs work and are tested on Linux and macOS. **There is no isolated review yet**, so every result says `"reviewed": false`. Subagents and parallel workspaces are [not built yet](#what-is-not-built-yet). Options and formats can still change.
 
 **Contents**
 - [Install and Quickstart](#install-and-quickstart)
@@ -23,6 +23,7 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 - [Run It in a Container](#run-it-in-a-container)
 - [Modulator's Rules](#modulators-rules)
 - [Options, Limits and Exit Codes](#options-limits-and-exit-codes)
+- [Long Runs](#long-runs)
 - [What Is Not Built Yet](#what-is-not-built-yet)
 - [Documentation Map](#documentation-map)
 
@@ -217,12 +218,26 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 
 ---
 
+## Long Runs
+
+A run can be much longer than the model's context window. At 80% of the window, or when the provider refuses a request as too long, the harness shortens the conversation and continues:
+
+- **Stays word for word:** the spec, your messages and your decisions.
+- **Read again from Git:** which files differ from the starting commit.
+- **Kept in the agent's own words:** what it said, the end of each long thought, every tool call in order and short results. Long results and the text of edits are removed.
+- **Written by the agent just before:** a note on which requirements are done and what shows it, decisions the spec left open, approaches it rejected, and the next step. This is one extra request, and it counts toward `--budget`.
+- **Not touched:** Modulator's open checks, the latest steps, and the full history in `events.jsonl`.
+
+The agent is told to check every requirement against the code before it reports. The code for this is part of Modulator, whose guide explains [what is kept and the research behind it](https://github.com/PathGuided/modulator/blob/main/docs/headless-harness.md#long-sessions).
+
+---
+
 ## What Is Not Built Yet
 
 In the order we plan to add them:
 
 1. **Isolated review.** A fresh session, and optionally other models, check a copy of the finished work.
-2. **Subagents and compaction.** Until then, a run cannot grow past the model's context window. The agent sees its context size after each step.
+2. **Subagents.** Separate sessions for parts of the work.
 3. **Parallel workspaces with OverlayFS.** Only if copying checkouts proves slow in practice. The harness already works on any file system that Git works on.
 
 ---

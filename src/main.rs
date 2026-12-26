@@ -235,6 +235,7 @@ async fn start(spec: &Path, model: Model, stacks: Vec<String>, run_dir: Option<P
         stacks,
         start_commit,
         messages: vec![],
+        conversation: vec![],
         instructions: vec![],
         queue: vec![],
         pending: None,
@@ -308,7 +309,7 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
     }
     for result in interrupted_results(&saved) {
         log.event("message", json!({ "message": result }))?;
-        saved.messages.push(result);
+        saved.push(result);
     }
     let mut resume_note = format!("[harness] The run stopped and has been resumed after {away}. ");
     if original {
@@ -381,6 +382,7 @@ fn assemble(
     if let Some(ms) = started["limits"]["max_elapsed_ms"].as_f64() {
         limits.time = limits.time.min(Duration::from_millis(ms as u64));
     }
+    let call_ids = saved.messages.iter().flat_map(saved::calls).filter_map(|call| call["id"].as_str().map(String::from)).collect();
     let system = system_prompt(&workspace.root.to_string_lossy(), started["startText"].as_str().unwrap_or(""));
     let (snapshot, bundle) = saved.snapshot.map_or((None, None), |(snapshot, bundle, _)| (Some(snapshot), Some(bundle)));
     Ok(Session {
@@ -401,7 +403,10 @@ fn assemble(
         commands: control::listen(),
         listening: true,
         signals: Signals::new()?,
-        messages: saved.messages,
+        messages: saved.conversation,
+        call_ids,
+        note_request: started["noteRequest"].clone(),
+        shorten_at: None,
         instructions: saved.instructions,
         queue: saved.queue,
         pending: saved.pending,

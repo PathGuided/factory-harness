@@ -40,6 +40,11 @@ pub struct Provider {
 
 impl Provider {
     pub fn new(script: Vec<Reply>) -> Self {
+        Self::with_window(script, 200_000)
+    }
+
+    /// A model that accepts `window` tokens.
+    pub fn with_window(script: Vec<Reply>, window: u64) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -49,7 +54,7 @@ impl Provider {
             for stream in listener.incoming() {
                 let (seen, script) = (seen.clone(), script.clone());
                 std::thread::spawn(move || {
-                    let _ = serve(stream.unwrap(), &seen, &script);
+                    let _ = serve(stream.unwrap(), window, &seen, &script);
                 });
             }
         });
@@ -72,7 +77,7 @@ impl Provider {
     }
 }
 
-fn serve(mut stream: TcpStream, seen: &Mutex<Vec<Value>>, script: &Mutex<VecDeque<Reply>>) -> std::io::Result<()> {
+fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &Mutex<VecDeque<Reply>>) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut first = String::new();
     reader.read_line(&mut first)?;
@@ -90,15 +95,10 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<Value>>, script: &Mutex<VecDequ
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
     if first.starts_with("GET") {
-        let endpoints =
-            json!({ "data": { "endpoints": [{ "tag": "example/fp8", "provider_name": PROVIDER, "context_length": 200_000 }] } });
+        let endpoints = json!({ "data": { "endpoints": [{ "tag": "example/fp8", "provider_name": PROVIDER, "context_length": window }] } });
         return respond(&mut stream, "200 OK", "", &endpoints.to_string());
     }
-    let number = {
-        let mut seen = seen.lock().unwrap();
-        seen.push(serde_json::from_slice(&body).unwrap());
-        seen.len()
-    };
+    seen.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
     let reply = script.lock().unwrap().pop_front().unwrap_or(Reply::Error(400, "The script has no more replies", None));
     let mut provider = PROVIDER;
     let (deltas, finish) = match reply {
@@ -117,10 +117,10 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<Value>>, script: &Mutex<VecDequ
                 json!({ "reasoning_details": [{ "type": "reasoning.text", "index": 0, "text": "step." }] }),
             ];
             for (index, (name, arguments)) in calls.into_iter().enumerate() {
-                // Real providers split the arguments over several events.
+                // Real providers split the arguments over several events. Some number the calls of each reply.
                 let arguments = arguments.to_string();
                 let cut = arguments.char_indices().nth(5).map_or(arguments.len(), |(at, _)| at);
-                deltas.push(json!({ "tool_calls": [{ "index": index, "id": format!("call-{number}-{index}"), "function": { "name": name, "arguments": &arguments[..cut] } }] }));
+                deltas.push(json!({ "tool_calls": [{ "index": index, "id": format!("call-{index}"), "function": { "name": name, "arguments": &arguments[..cut] } }] }));
                 deltas.push(json!({ "tool_calls": [{ "index": index, "function": { "arguments": &arguments[cut..] } }] }));
             }
             (deltas, Some("tool_calls"))
@@ -145,7 +145,8 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<Value>>, script: &Mutex<VecDequ
         // Returns when the harness closes the connection.
         return reader.read(&mut [0; 1]).map(|_| ());
     };
-    let usage = json!({ "prompt_tokens": 1000, "completion_tokens": 50, "total_tokens": 1050, "cost": 0.01, "prompt_tokens_details": { "cached_tokens": 400 } });
+    let size = body.len() * 10 / 36;
+    let usage = json!({ "prompt_tokens": size, "completion_tokens": 50, "total_tokens": size + 50, "cost": 0.01, "prompt_tokens_details": { "cached_tokens": 400 } });
     write!(
         stream,
         "data: {}\n\ndata: [DONE]\n\n",
