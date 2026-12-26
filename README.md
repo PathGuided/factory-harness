@@ -24,6 +24,7 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 - [Run It in a Container](#run-it-in-a-container)
 - [Isolated Review](#isolated-review)
 - [Witness Check](#witness-check)
+- [Second Look](#second-look)
 - [Subagents](#subagents)
 - [Modulator's Rules](#modulators-rules)
 - [Options, Limits and Exit Codes](#options-limits-and-exit-codes)
@@ -231,7 +232,7 @@ The reviewer is told to stay in its copy, but it runs as the same user as the ag
 With `--witness`, another model tries to **prove** that the finished work breaks the spec. It must write a small program, a probe, that fails. An opinion is not enough.
 
 ```sh
-factory-harness run ../spec.md --model tencent/hy4.1-flash --witness meta/muse-ember-1.1 --budget 2
+factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --witness meta/muse-ember-1.1 --budget 2
 ```
 
 It is off by default. This is what happens when the agent is done and its checks pass:
@@ -243,13 +244,32 @@ It is off by default. This is what happens when the agent is done and its checks
 
 - **It takes the place of the review.** Then `reviewed` is `false` and `review_model` is `null` in the result. To have both, also give `--review-model`. The review comes first, and repairs are reviewed again.
 - **Read `witness` in the result.** Its `outcome` is `none` (nothing found), `passed` (found and repaired), `failing` or `skipped` (not everything was checked). A run with a failing probe can still end as `finished`, because the probe can be wrong. `probes` says what each one expects.
-- **It cannot fail the run.** If it stops with an error or reaches a limit, `reason` says why. The outcome is then `skipped`, or `failing` if a probe had already failed.
+- **If the witness stops with an error or reaches a limit,** `reason` says why. The outcome is then `skipped`, or `failing` if a probe had already failed. If the agent investigates a failing probe, it can still hit the run's spending, time or turn limit.
 - **It costs money and time.** The search gets at most half of the money and half of the time that is left. A probe has 90 seconds, and one that does not end counts as failing.
 - **It searches once,** and again after a new message from you or a `resume`.
 
 Use a model from another family than the agent's: it is less likely to overlook the same things. Where [layers](#layers) are not possible, the harness copies `node_modules`, `.venv`, `venv`, `vendor`, `deps` and `_build`, so that probes can run. It copies no other files that Git ignores, such as `.env`.
 
 The witness and its probes run as the same user as the agent, with the same access to the network.
+
+---
+
+## Second Look
+
+With `--second-look`, another model reads the task and the change once, without tools, after the review passes and before the [witness check](#witness-check). It names up to three parts of the task that the change most likely still breaks. The agent then checks those parts again.
+
+```sh
+factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --second-look meta/muse-ember-1.1 --budget 2
+```
+
+- **It is off by default.** We have not measured yet whether it makes runs better.
+- **It happens once.** A `resume` or a new message from you does not start another, even if the first was skipped or failed. With `--witness` and no `--review-model` there is no review, and the second look still happens.
+- **The agent gets the picks.** It works on them as it does on any other instruction. If it changes files, the checks, review and witness apply to the new files as usual.
+- **If the second look fails or is skipped,** the run can still finish. A provider error, a timeout or an unusable reply ends the second look. To start it, the agent needs at least two turns, some money and more than a minute left.
+- **Checking the picks uses the run's remaining budget, time and turns.** Even if the agent changes no files, the run can end as `out-of-budget` or `turn-limit`.
+- **Read `second_look` in the result.** It is `null` without the option or if it did not happen in this process. Otherwise it has the `model`, `status` (`delivered`, `skipped` or `failed`), `reason`, `picks` and `cost_usd`. The event with the same name has the same fields.
+- **It costs money and time.** The request counts toward `--budget` and `--minutes`, but not toward `--turns`. It has at most three minutes, and leaves the last minute of the run to the agent.
+- **Use another model.** `--second-look-provider` pins the provider, as `--witness-provider` does. `resume` keeps the model of the run.
 
 ---
 
@@ -311,13 +331,15 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `--review-provider <slug>` | Pi's pin, or any | Provider that must serve the review model. Repeat to allow several. `run` only. |
 | `--witness <id>` | off | Model for the [witness check](#witness-check). `run` only. |
 | `--witness-provider <slug>` | Pi's pin, or any | Provider that must serve the witness. Repeat to allow several. `run` only. |
+| `--second-look <id>` | off | Model for the [second look](#second-look). `run` only. |
+| `--second-look-provider <slug>` | Pi's pin, or any | Provider that must serve the second look model. Repeat to allow several. `run` only. |
 | `--stack <name>` | detected | Modulator stack pack. Repeat for several. `run` only. |
 | `--run-dir <folder>` | `~/.local/state/factory-harness/runs/<id>` | Where the run is saved. `run` only. |
 | `--answer <file>` | | The answer to the open request. `resume` only. |
 | `--message <text>` | | An instruction to add. `resume` only. |
 | `--budget <dollars>` | `5` | Stop after this much spending. |
 | `--minutes <n>` | `60` | Stop after this time. Waiting for a decision does not count. |
-| `--turns <n>` | `200` | Stop after this many model replies. Each review has its own count with the same limit. The notes for [long runs](#long-runs) cost money but are not counted. |
+| `--turns <n>` | `200` | Stop after this many model replies. Each review has its own count with the same limit. The notes for [long runs](#long-runs) and the [second look](#second-look) cost money but are not counted. |
 | `--decision-wait <minutes>` | `30` | How long to wait for a decision before saving and exiting. |
 | `--subagents <n>` | `0` | Let the agent use up to this many [subagents](#subagents) at once. `resume` keeps the number of the run. |
 | `--shell-user <uid>:<gid>` | the current user | Run commands and file tools as this user. |
@@ -328,7 +350,7 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 
 | Code | Outcome | What to do |
 | --- | --- | --- |
-| `0` | `finished` | Look at `reviewed`, `rejected_findings` and `witness`, then at the changes. |
+| `0` | `finished` | Look at `reviewed`, `rejected_findings`, `witness` and `second_look`, then at the changes. |
 | `2` | `error` | Read the message on stderr. |
 | `3` | `blocked` | Read `reason`: a check still fails, a review finding is open, or nothing was changed. |
 | `4` | `out-of-budget` | Resume to give it more money or time. |

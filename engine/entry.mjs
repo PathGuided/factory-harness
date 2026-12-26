@@ -10,6 +10,7 @@ import { reviewFinishFields } from '@modulator/src/adapters/pi/spawn-review.mjs'
 import {
   classifyProbe, formatReplayMessage, formatWitnessMessage, parseWitnessReply, searchPrompt,
 } from '@modulator/src/adapters/pi/witness.mjs';
+import { buildSecondLookPrompt, formatSecondLookMessage, parseSecondLookPicks } from '@modulator/src/harness/second-look.mjs';
 import { checkRequest } from '@decision-requests/src/request.mjs';
 
 let session = null;
@@ -144,6 +145,17 @@ export async function judgeProbe(run) { return classifyProbe(run); }
 export async function witnessMessage({ total, ...found }) {
   return total ? formatReplayMessage(found, total) : formatWitnessMessage(found);
 }
+
+/** What to ask for a second look: `{ mode, prompt }`, or null for no change or one that is too large. */
+export async function secondLookRequest({ task, diff }) { return buildSecondLookPrompt({ task, diff }); }
+
+/** Up to three parts of the task to check again, from the reply to that prompt, or null. */
+export async function secondLookPicks({ text, mode }) {
+  return parseSecondLookPicks({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text }] }, mode);
+}
+
+/** Tell the builder which parts to check. */
+export async function secondLookMessage({ model, mode, picks }) { return formatSecondLookMessage({ model, mode, picks }); }
 
 /** The context size at which to shorten the conversation, or null without a known window. */
 export async function shortenAt({ window, tokens }) {

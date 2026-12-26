@@ -32,6 +32,7 @@ pub struct Saved {
     /// Whether the work is reviewed. A witness can take the place of the review.
     pub self_review: bool,
     pub witness_model: Option<Model>,
+    pub second_look_model: Option<Model>,
     pub stacks: Vec<String>,
     pub start_commit: String,
     /// Every message of the run. Modulator rebuilds its state from them.
@@ -51,6 +52,8 @@ pub struct Saved {
     pub snapshot: Option<(Snapshot, String, String)>,
     pub started_calls: Vec<String>,
     pub turns: u64,
+    /// Whether this run has already started a second look.
+    pub second_look_used: bool,
     /// What all processes of the run have spent so far.
     pub total_cost: f64,
     /// When the last event was written, and how the last process ended.
@@ -81,6 +84,7 @@ impl Saved {
             review_model: model(if start["review_model"].is_object() { &start["review_model"] } else { &start["model"] }),
             self_review: start.get("review_model").is_none_or(Value::is_object),
             witness_model: start["witness_model"].is_object().then(|| model(&start["witness_model"])),
+            second_look_model: start["second_look_model"].is_object().then(|| model(&start["second_look_model"])),
             messages: vec![],
             conversation: vec![],
             instructions: vec![],
@@ -93,6 +97,7 @@ impl Saved {
             snapshot: None,
             started_calls: vec![],
             turns: 0,
+            second_look_used: false,
             total_cost: 0.,
             last: 0,
             outcome: None,
@@ -140,6 +145,10 @@ impl Saved {
                     review_costs.remove(&event["number"].as_u64().unwrap_or(0));
                 }
                 "subagent_end" => saved.total_cost += event["cost_usd"].as_f64().unwrap_or(0.),
+                "second_look" => {
+                    saved.second_look_used = true;
+                    saved.total_cost += event["cost_usd"].as_f64().unwrap_or(0.);
+                }
                 "tool_start" => saved.started_calls.push(text(&event["call_id"])),
                 "snapshot" => {
                     let snapshot = Snapshot { head: text(&event["head"]), tree: text(&event["tree"]), commit: text(&event["commit"]) };

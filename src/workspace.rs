@@ -119,6 +119,15 @@ impl Workspace {
         Ok(Snapshot { head, tree, commit })
     }
 
+    /// The changes between two commits, as text. `diff-tree` ignores most of the user's settings for
+    /// diffs, so the text is the same for everyone.
+    pub fn diff(&self, from: &str, to: &str) -> Result<String, String> {
+        let quiet = ["-c", "core.quotePath=false", "-c", "diff.suppressBlankEmpty=false"];
+        let mut command = self.command(&quiet);
+        command.args(["diff-tree", "-p", "--full-index", "--no-ext-diff", "--no-textconv", from, to]);
+        Ok(String::from_utf8_lossy(&self.output(command)?).into_owned())
+    }
+
     /// Everything after `start` that a clone of the project needs to restore a snapshot.
     pub fn bundle(&self, start: &str) -> Result<Vec<u8>, String> {
         self.output(self.command(&["bundle", "create", "-q", "-", &self.reference(), &format!("^{start}")]))

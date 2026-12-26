@@ -14,7 +14,7 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 
 | Type | Fields | When |
 | --- | --- | --- |
-| `run_start` | `format`, `run_id`, `version`, `engine`, `run_dir`, `cwd`, `start_commit`, `model`, `review_model`, `witness_model`, `stacks`, `task`, `max_subagents` | Once, as the first event of a run. `max_subagents` is how many subagents the agent may use at once. |
+| `run_start` | `format`, `run_id`, `version`, `engine`, `run_dir`, `cwd`, `start_commit`, `model`, `review_model`, `witness_model`, `second_look_model`, `stacks`, `task`, `max_subagents` | Once, as the first event of a run. `max_subagents` is how many subagents the agent may use at once. |
 | `resume` | `run_id`, `version`, `engine`, `restored`, `max_subagents` | A new process continues the run. `restored` is true in a new checkout. |
 | `message` | `message` | A message joined the conversation. It uses Pi's message format. For your messages, `command_id` is the `id` of your command. |
 | `tool_start` | `call_id`, `tool` | A tool begins. Its result is a `message` with the role `toolResult`. |
@@ -24,6 +24,7 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 | `review` | `number`, `event` | Something happened in the review. `event` is a `message`, `tool_start`, `rules`, `retry`, `compaction` or `warning` event of the reviewer, without `seq` and `time`. |
 | `review_end` | `number`, `verdict`, `summary`, `findings`, `error`, `cost_usd` | `verdict` is `pass`, `needs-fix`, `failed` or `cancelled`. `error` says why a review failed or was interrupted. |
 | `witness` | `phase`, `model`, `outcome`, `reason`, `probes` | A [witness](../README.md#witness-check) ended its `search`, or its probes ran once more (`repeat`). `outcome` is `none`, `passed`, `failing` or `skipped`. A probe has its `code`, and `run` with the `status`, exit `code` and `output`. |
+| `second_look` | `model`, `status`, `reason`, `picks`, `cost_usd` | A [second look](../README.md#second-look) ended. `status` is `delivered`, `skipped` or `failed`. `reason` is `null` when delivered. |
 | `subagent_start` | `number`, `title`, `run_dir`, `files`, `budget_usd` | A subagent starts a part of the work. A witness has the title `Witness` and a `model`. `files` is `layer` or `copy`. Its events are in `events.jsonl` in its own `run_dir`. |
 | `subagent_end` | `number`, `outcome`, `reason`, `turns`, `cost_usd`, `changes` | A subagent ended. `changes` says in words what happened to its changes. |
 | `decision_request` | `request_id`, `call_id`, `request` | The agent needs a decision. |
@@ -50,7 +51,7 @@ Each command can have an `id` of any JSON type. The harness answers with a `resp
 | `answer` | `request_id`, `choice`, `text`, `by` | Answers the open request. |
 | `get_state` | | The response has `state`: `status`, `request_id`, `turns`, `cost_usd`, `context_tokens` and `queued`. |
 
-During a review, `steer` waits until the review ends, and then goes to the agent. `abort` with a `message` stops the review, and the agent continues from the message. `status` is `working`, `reviewing` or `waiting-for-decision`.
+During a review, `steer` waits until the review ends, and then goes to the agent. `abort` with a `message` stops the review, and the agent continues from the message. The same holds while a [second look](../README.md#second-look) is in flight. `status` is `working`, `reviewing` or `waiting-for-decision`.
 
 `steer`, `follow_up` and `abort` messages become part of the task, so finish checks see them as requirements.
 
@@ -83,9 +84,10 @@ The request itself follows [Decision Requests](https://github.com/PathGuided/dec
 | `subagents` | How many subagents the run started, including a witness. |
 | `reviews`, `review_model` | How many reviews the run started, and with which model. The model is `null` if a witness takes the place of the review. |
 | `witness` | `null` without `--witness`. Otherwise `model`, `outcome` (`none`, `passed`, `failing` or `skipped`), `reason` and `probes`. A probe has `summary`, `requirement`, `command` and the `status` of its last run: `passed`, `failed`, `timeout` or `probe-invalid`. `none` and `passed` are for exactly these files. A failed probe stays in the list until it passes, also after a later search. |
+| `second_look` | `null` without `--second-look` or if it did not happen in this process. Otherwise `model`, `status` (`delivered`, `skipped` or `failed`), `reason`, `picks` and `cost_usd`. |
 | `findings`, `rejected_findings` | The findings of the last review in this process, and the ones that the agent rejected. A finding has `severity`, `summary`, `path`, `line` and `evidence`. A rejection has the `number` of the finding and the `requirement` that its fix would break. |
 | `turns`, `cost_usd`, `usage` | For this process only. The cost and usage include reviews and subagents, and `turns` does not. `--budget` applies to this process alone. The cost is what OpenRouter reported. An interrupted request can cost more than is shown. |
-| `total_cost_usd` | The cost of all processes of this run so far, including reviews, notes for long runs and subagents. The cost of a killed process counts as far as the log knows it. On a run that was never resumed it equals `cost_usd`. |
+| `total_cost_usd` | The cost of all processes of this run so far, including reviews, notes for long runs, second looks and subagents. The cost of a killed process counts as far as the log knows it. On a run that was never resumed it equals `cost_usd`. |
 | `run_id`, `run_dir`, `model`, `start_commit` | Identify the run. |
 | `snapshot` | The commit that holds the saved files, on top of the checkout's `HEAD`. |
 | `resumable` | `false` when the files could not be saved. The checkout is then the only copy. |

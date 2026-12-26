@@ -6,6 +6,7 @@ mod log;
 mod openrouter;
 mod process;
 mod saved;
+mod second_look;
 mod session;
 mod subagents;
 mod tools;
@@ -18,6 +19,7 @@ use log::{now_ms, Log};
 use openrouter::{Client, Model, Offer};
 use process::Identity;
 use saved::{check_answer, span, Saved};
+use second_look::SecondLook;
 use serde_json::{json, Value};
 use session::{interrupted_results, system_prompt, Agent, Limits, Session};
 use sha2::{Digest, Sha256};
@@ -63,6 +65,12 @@ enum Task {
         /// OpenRouter provider slug that must serve the witness. Repeat to allow several
         #[arg(long, requires = "witness")]
         witness_provider: Vec<String>,
+        /// Another model that names parts of the spec to check again after the review. Off by default
+        #[arg(long)]
+        second_look: Option<String>,
+        /// OpenRouter provider slug that must serve the second look. Repeat to allow several
+        #[arg(long, requires = "second_look")]
+        second_look_provider: Vec<String>,
         /// Modulator stack pack to turn on. Repeat for several
         #[arg(long)]
         stack: Vec<String>,
@@ -70,7 +78,7 @@ enum Task {
         #[arg(long)]
         run_dir: Option<PathBuf>,
         #[command(flatten)]
-        options: Options,
+        options: Box<Options>,
     },
     /// Continue a saved run, in the same checkout or in a fresh clone
     Resume {
@@ -189,7 +197,7 @@ fn main() {
         problem.iter().for_each(|problem| note(problem));
         std::process::exit(problem.is_some() as i32);
     }
-    if let Task::Run { options: Options { part_of: Some(_), .. }, .. } = &task {
+    if matches!(&task, Task::Run { options, .. } if options.part_of.is_some()) {
         // It comes this way because others can read the environment of a program such as bubblewrap.
         let mut key = String::new();
         let _ = std::io::stdin().read_line(&mut key);
@@ -213,6 +221,8 @@ fn main() {
                 review_provider,
                 witness,
                 witness_provider,
+                second_look,
+                second_look_provider,
                 stack,
                 run_dir,
                 options,
@@ -223,8 +233,9 @@ fn main() {
                     model: resolve(&model, provider)?,
                     review: review_model.map(|id| resolve(&id, review_provider)).transpose()?,
                     witness: witness.map(|id| resolve(&id, witness_provider)).transpose()?,
+                    second_look: second_look.map(|id| resolve(&id, second_look_provider)).transpose()?,
                 };
-                start(&spec, models, stack, run_dir, options).await
+                start(&spec, models, stack, run_dir, *options).await
             }
             Task::Resume { run_dir, answer, message, options } => resume(&run_dir, answer.as_deref(), message, options).await,
             Task::FileTool | Task::InLayer { .. } | Task::InShell { .. } | Task::CheckLayer { .. } => unreachable!("handled above"),
@@ -277,16 +288,17 @@ struct Models {
     model: Model,
     review: Option<Model>,
     witness: Option<Model>,
+    second_look: Option<Model>,
 }
 
 /// Check all models before spending anything.
-async fn connect(model: &Model, review_model: &Model, witness: Option<&Model>) -> Result<(Client, [Offer; 2]), String> {
+async fn connect(model: &Model, review_model: &Model, others: [Option<&Model>; 2]) -> Result<(Client, [Offer; 2]), String> {
     let client = Client::new(openrouter::key(pi_dir().as_deref())?);
     let offer = client.offer(model).await.map_err(|failure| failure.reason)?;
     let review_offer =
         if review_model == model { offer.clone() } else { client.offer(review_model).await.map_err(|failure| failure.reason)? };
-    if let Some(witness) = witness.filter(|witness| *witness != model && *witness != review_model) {
-        client.offer(witness).await.map_err(|failure| failure.reason)?;
+    for other in others.into_iter().flatten().filter(|other| *other != model && *other != review_model) {
+        client.offer(other).await.map_err(|failure| failure.reason)?;
     }
     Ok((client, [offer, review_offer]))
 }
@@ -309,7 +321,7 @@ fn cwd() -> Result<PathBuf, String> {
 
 async fn start(
     spec: &Path,
-    Models { model, review, witness }: Models,
+    Models { model, review, witness, second_look }: Models,
     stacks: Vec<String>,
     run_dir: Option<PathBuf>,
     options: Options,
@@ -332,7 +344,7 @@ async fn start(
     // A part can lose its parent while the provider is still looking up the model.
     let mut commands = control::listen();
     let (client, offers) = tokio::select! {
-        result = connect(&model, &review_model, witness.as_ref()) => result?,
+        result = connect(&model, &review_model, [witness.as_ref(), second_look.as_ref()]) => result?,
         _ = commands.recv(), if limits.part_of.is_some() => return Err("The run that started this part ended.".into()),
     };
 
@@ -359,7 +371,8 @@ async fn start(
     let event = json!({
         "format": saved::FORMAT, "run_id": run_id, "version": env!("CARGO_PKG_VERSION"), "engine": engine::versions(),
         "run_dir": run_dir, "cwd": workspace.root, "start_commit": start_commit,
-        "model": name(&model), "review_model": self_review.then(|| name(&review_model)), "witness_model": witness.as_ref().map(name), "stacks": stacks, "task": task,
+        "model": name(&model), "review_model": self_review.then(|| name(&review_model)), "witness_model": witness.as_ref().map(name),
+        "second_look_model": second_look.as_ref().map(name), "stacks": stacks, "task": task,
         "max_subagents": limits.subagents,
     });
     let started = format!("run {run_id} saves to {}", run_dir.display());
@@ -370,6 +383,8 @@ async fn start(
         review_model,
         self_review,
         witness_model: witness,
+        second_look_model: second_look,
+        second_look_used: false,
         stacks,
         start_commit,
         messages: vec![],
@@ -420,8 +435,8 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         None => None,
     };
     let workspace = Workspace::open(&cwd()?, identity, &saved.run_id)?;
-    // A saved witness may no longer be available. Let its own process check when the search starts.
-    let (client, offers) = connect(&saved.model, &saved.review_model, None).await?;
+    // The witness and the second look are looked up when they start. Without them the work can still finish.
+    let (client, offers) = connect(&saved.model, &saved.review_model, [None, None]).await?;
 
     let original = workspace.is_original();
     match &saved.snapshot {
@@ -587,6 +602,7 @@ fn assemble(
         self_review: saved.self_review,
         review_offer,
         witness: saved.witness_model.map(witness::Witness::new),
+        second_look: saved.second_look_model.map(|model| SecondLook { model, used: saved.second_look_used, result: Value::Null }),
         stacks: saved.stacks,
         workspace,
         identity,

@@ -13104,6 +13104,136 @@ var launchMarkers = new WeakMap;
 // @modulator/src/hangup.mjs
 var hangupStopsRun = process.platform === "win32" || Boolean(process.stdout.isTTY || process.stderr.isTTY);
 
+// @modulator/src/harness/second-look.mjs
+var SECOND_LOOK_MAX_CHARS = 600000;
+var SECOND_LOOK_MARK = "[modulator second-look]";
+var MAX_PICKS = 3;
+function specSections(markdown) {
+  if (typeof markdown !== "string" || !markdown.trim())
+    return [];
+  const headings = [];
+  let fence = null;
+  for (const line of markdown.split(/\r?\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (marker && (!fence || marker[0] === fence[0] && marker.length >= fence.length)) {
+      fence = fence ? null : marker;
+    } else if (!fence) {
+      const heading2 = /^#{2,4} +(.+?)\s*$/.exec(line)?.[1];
+      if (heading2)
+        headings.push(heading2);
+    }
+  }
+  const numbered = headings.filter((heading2) => /^\d+(\.\d+)+\.? /.test(heading2));
+  return numbered.length >= 3 ? numbered : headings;
+}
+function buildSecondLookPrompt({ task, diff }) {
+  if (typeof diff !== "string" || !diff.trim())
+    return null;
+  task = typeof task === "string" ? task : "";
+  if (task.length + diff.length > SECOND_LOOK_MAX_CHARS)
+    return null;
+  const sections = specSections(task);
+  if (sections.length >= 3) {
+    return {
+      mode: "sections",
+      prompt: [
+        "Below are a specification and an engineer's change that implements it. The change has already passed initial checks, so focus only on subtle or combined requirements that may still be broken.",
+        "You have no tools and cannot open files. Everything you need is below, so answer in this one reply.",
+        "Choose the 3 sections of the specification whose rules this change most likely still breaks. Read the code carefully against the rules, including exact values, error paths, and how rules combine. Do not choose a section only because it is long or important. Copy each title exactly from this list:",
+        sections.map((section) => `- ${section}`).join(`
+`),
+        'Reply with JSON only, most likely first: {"sections":[{"title":"...","rule":"the rule most likely broken","why":"what in the code may break it"}]}',
+        task,
+        `<change>
+${diff}
+</change>`,
+        "Now reply once with the JSON described at the top, and nothing after it."
+      ].filter(Boolean).join(`
+
+`)
+    };
+  }
+  return {
+    mode: "requirements",
+    prompt: [
+      "Below are a task and an engineer's change that implements it. The change has already passed initial checks, so focus only on subtle or combined requirements that may still be broken.",
+      "You have no tools and cannot open files. Everything you need is below, so answer in this one reply.",
+      "Choose the 1 to 3 requirements or behaviors in the task that this change most likely still breaks. Read the code carefully against the task, including exact values, error paths, and how requirements combine. Do not choose a requirement only because it is long or important. Quote each requirement from the task as closely as you can.",
+      'Reply with JSON only, most likely first: {"requirements":[{"requirement":"...","why":"what in the code may break it"}]}',
+      `<task>
+${task}
+</task>`,
+      `<change>
+${diff}
+</change>`,
+      "Now reply once with the JSON described at the top, and nothing after it."
+    ].join(`
+
+`)
+  };
+}
+function firstJsonObject(text) {
+  const start = text.indexOf("{");
+  let depth = 0;
+  let quoted = false;
+  for (let i = start;i >= 0 && i < text.length; i += 1) {
+    const char = text[i];
+    if (quoted) {
+      if (char === "\\")
+        i += 1;
+      else if (char === '"')
+        quoted = false;
+    } else if (char === '"')
+      quoted = true;
+    else if (char === "{")
+      depth += 1;
+    else if (char === "}" && (depth -= 1) === 0)
+      return JSON.parse(text.slice(start, i + 1));
+  }
+  throw new Error("No complete JSON object");
+}
+var FIELDS = {
+  sections: { key: "sections", fields: { title: 240, rule: 600, why: 1200 } },
+  requirements: { key: "requirements", fields: { requirement: 600, why: 1200 } }
+};
+function parseSecondLookPicks(message, mode) {
+  const shape = FIELDS[mode];
+  if (!shape || message?.role !== "assistant" || message.stopReason !== "stop" || !Array.isArray(message.content))
+    return null;
+  const text = message.content.filter((block) => block?.type === "text").map((block) => block.text).join(`
+`);
+  let picks;
+  try {
+    picks = firstJsonObject(text)[shape.key];
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(picks))
+    return null;
+  const names = Object.keys(shape.fields);
+  const valid = picks.filter((pick) => names.every((name) => typeof pick?.[name] === "string" && pick[name].trim())).slice(0, MAX_PICKS).map((pick) => Object.fromEntries(names.map((name) => [name, clipText(pick[name].trim(), shape.fields[name])])));
+  return valid.length ? valid : null;
+}
+function formatSecondLookMessage({ model, mode, picks }) {
+  if (mode === "sections") {
+    return [
+      `${SECOND_LOOK_MARK} A separate reviewer${model ? ` (${model})` : ""} read the specification and your current changes without running code, and chose the parts most likely to hide a remaining defect:`,
+      ...picks.map((pick, i) => `${i + 1}. Section "${pick.title}"
+   Rule: ${pick.rule}
+   Why to check: ${pick.why}`),
+      "For each part above, re-read that section of the specification, check every rule against your code (including exact values, error cases, and how rules combine), and fix anything that breaks the specification. Leave code that already follows the specification as it is, then finish."
+    ].join(`
+`);
+  }
+  return [
+    `${SECOND_LOOK_MARK} A separate reviewer${model ? ` (${model})` : ""} read the task and your current changes without running code, and chose the requirements most likely to hide a remaining defect:`,
+    ...picks.map((pick, i) => `${i + 1}. Requirement: ${pick.requirement}
+   Why to check: ${pick.why}`),
+    "For each requirement above, re-read it in the task, check your code against it (including exact values, error cases, and how requirements combine), and fix anything that breaks it. Leave code that already follows the specification as it is, then finish."
+  ].join(`
+`);
+}
+
 // @modulator/src/adapters/pi/spawn-review.mjs
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 var extension = fileURLToPath3(new URL("../../../extensions/modulator.ts", import.meta.url));
@@ -23541,6 +23671,15 @@ async function judgeProbe(run) {
 async function witnessMessage({ total: total2, ...found }) {
   return total2 ? formatReplayMessage(found, total2) : formatWitnessMessage(found);
 }
+async function secondLookRequest({ task, diff }) {
+  return buildSecondLookPrompt({ task, diff });
+}
+async function secondLookPicks({ text, mode }) {
+  return parseSecondLookPicks({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] }, mode);
+}
+async function secondLookMessage({ model, mode, picks }) {
+  return formatSecondLookMessage({ model, mode, picks });
+}
 async function shortenAt({ window, tokens }) {
   const at = compactAt(window, tokens);
   return Number.isFinite(at) ? Math.floor(at) : null;
@@ -23595,6 +23734,9 @@ export {
   start,
   shortenAt,
   shorten,
+  secondLookRequest,
+  secondLookPicks,
+  secondLookMessage,
   reviewed,
   messageEnd,
   judgeProbe,
