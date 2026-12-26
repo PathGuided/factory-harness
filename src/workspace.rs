@@ -210,10 +210,17 @@ impl Workspace {
             args.extend(["merge-tree", "--write-tree", "-z", "--no-messages", &merged.commit, commit]);
             process::run(self.command(&args), None, GIT_TIMEOUT).map_err(|error| error.to_string())
         };
-        let mut run = merge(&self.mergiraf())?;
-        if run.code > 1 {
-            // Mergiraf may have crashed on a file.
-            run = merge(&[])?;
+        let first = |run: &process::Output| String::from_utf8_lossy(&run.stdout).split('\0').next().unwrap_or_default().to_string();
+        let driver = self.mergiraf();
+        let mut run = merge(&driver)?;
+        let mut marked = first(&run);
+        if run.code != 0 && !driver.is_empty() {
+            // Mergiraf may have crashed on a file, and then nothing marks the conflict.
+            let plain = merge(&[])?;
+            marked = first(&plain);
+            if run.code > 1 {
+                run = plain;
+            }
         }
         if run.code > 1 {
             return Err(run.stderr.trim().into());
@@ -230,7 +237,7 @@ impl Workspace {
             }
         }
         let conflicts: Vec<_> =
-            ours.keys().map(|path| Conflict { path: path.to_string(), text: self.conflict_text(&tree, path) }).collect();
+            ours.keys().map(|path| Conflict { path: path.to_string(), text: self.conflict_text(&marked, path) }).collect();
         if !conflicts.is_empty() {
             let gone = format!("0 {}", "0".repeat(tree.len()));
             let entries: String = ours.iter().map(|(path, file)| format!("{}\t{path}\0", file.unwrap_or(&gone))).collect();
