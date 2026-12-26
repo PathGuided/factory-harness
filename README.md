@@ -229,7 +229,7 @@ If the file `step-001-subspec.md` is beside the plan, it takes the place of the 
 - **Each step is checked when it is merged.** A gate in [`--checks`](#required-checks) belongs to a step if it has its number as `ownerStep`. It runs on the merged work, before any other step can build on it.
 - **Problems are repaired at once.** After a conflict or a failed check, another subagent continues with the merged files and is told what is wrong. After three failures, the main agent gets the step at the end, with the ones that need it.
 - **Steps in a row stay together.** If nothing else can run between two steps, one subagent does both. If the whole plan is one row, or what is left of it after a stop, the main agent does it without subagents.
-- **The main agent has the last word.** It gets the merged work and the reports, compares them with the spec, and finishes as usual, with the checks and the review.
+- **The main agent has the last word.** It gets the merged work with the text and the report of each step, compares the work with the spec and the steps, and finishes as usual, with the checks and the review.
 
 **Watch the steps.** Each change of a step is a `step` event. The run folder also has `status.json`, with the state of every step, the cost and the free places. It is written at least every 10 seconds, so an old `time` means that the run has stopped. See [the protocol](docs/protocol.md#status-of-the-steps).
 
