@@ -1381,16 +1381,18 @@ fn a_probe_is_never_saved_over_the_work() {
 }
 
 #[test]
-fn a_missing_witness_model_does_not_block_resume() {
+fn a_missing_witness_or_second_look_model_does_not_block_resume() {
     let (_root, project, provider) = setup(vec![edit(), Reply::Error(400, "Stopped", None)]);
-    assert_eq!(project.run(&provider, &WITNESS).end().0, 7);
+    assert_eq!(project.run(&provider, &[WITNESS, SECOND_LOOK].concat()).end().0, 7);
 
-    let provider = Provider::new(vec![Reply::MissingModel("example/other"), Reply::Text("Done.")]);
+    let provider = Provider::new(vec![Reply::MissingModel("example/other"), Reply::MissingModel("example/look"), Reply::Text("Done.")]);
     let clone = project.clone_checkout("clone");
     let (code, result) = project.resume(&provider, &clone, &[]).end();
     assert_eq!((code, &result["witness"]["outcome"]), (0, &json!("skipped")), "{result}");
     assert!(result["witness"]["reason"].as_str().unwrap().contains("does not offer example/other"), "{result}");
     assert_eq!(project.read("clone/greeting.txt"), "goodbye\n");
+    assert_eq!(result["second_look"]["status"], "failed");
+    assert!(result["second_look"]["reason"].as_str().unwrap().contains("does not offer example/look"), "{result}");
 }
 
 #[test]
@@ -1411,6 +1413,131 @@ fn a_witness_that_fails_does_not_fail_the_run_and_a_new_instruction_starts_anoth
     assert_eq!((code, &result["witness"]["outcome"]), (0, &json!("none")), "{result}");
     let task = provider.requests().last().unwrap()["messages"][1]["content"].to_string();
     assert!(task.contains("Later instruction: Add more."), "{task}");
+}
+
+const SECOND_LOOK: [&str; 4] = ["--second-look", "example/look", "--second-look-provider", "example"];
+
+#[test]
+fn a_second_look_is_delivered_once_and_not_again_after_a_resume() {
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        bash("mkdir -p ignored && echo secret > ignored/secret && echo new > new.txt"),
+        Reply::Text("Done."),
+        second_look(Reply::Text(
+            r#"{"requirements":[{"requirement":"Change the greeting to goodbye.","why":"Check that greeting.txt says goodbye."}]}"#,
+        )),
+        Reply::Text("Checked it."),
+        Reply::Text("Checked again."),
+    ]);
+    // The diff must not use the user's Git settings.
+    std::fs::write(project.checkout().join("greeting.txt"), "l1\nl2\nl3\n\nhello\nl6\nl7\nl8\nl9\n").unwrap();
+    project.git(&project.checkout(), &["add", "."]);
+    project.git(&project.checkout(), &["commit", "-q", "-m", "Lines"]);
+    project.git(&project.checkout(), &["config", "diff.external", "/bin/false"]);
+    project.git(&project.checkout(), &["config", "color.ui", "always"]);
+    project.git(&project.checkout(), &["config", "diff.context", "0"]);
+    let order = project.root.join("order");
+    std::fs::write(&order, "new.txt\ngreeting.txt\n").unwrap();
+    project.git(&project.checkout(), &["config", "diff.orderFile", order.to_str().unwrap()]);
+    project.git(&project.checkout(), &["config", "diff.suppressBlankEmpty", "true"]);
+    project.git(&project.checkout(), &["config", "core.abbrev", "4"]);
+    let (code, result) = project.run(&provider, &SECOND_LOOK).end();
+    assert_eq!((code, &result["report"], &result["turns"]), (0, &json!("Checked it."), &json!(4)), "{result}");
+    let look = &result["second_look"];
+    assert_eq!((&look["model"], &look["status"], &look["reason"]), (&json!("example/look"), &json!("delivered"), &Value::Null));
+    assert_eq!(look["picks"][0]["requirement"], "Change the greeting to goodbye.");
+    assert!((look["cost_usd"].as_f64().unwrap() - 0.01).abs() < 1e-9, "{look}");
+    assert_eq!(format!("{:.2}", result["cost_usd"].as_f64().unwrap()), "0.05");
+
+    let requests = provider.requests();
+    let looks: Vec<_> = requests.iter().filter(|request| is_second_look(request)).collect();
+    assert_eq!(looks.len(), 1, "{requests:?}");
+    assert_eq!(looks[0]["tools"], json!([]));
+    let prompt = looks[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(prompt.contains("Change the greeting to goodbye."), "{prompt}");
+    assert!(prompt.contains("diff --git a/new.txt b/new.txt") && prompt.contains("+new"), "{prompt}");
+    assert!(prompt.find("diff --git a/greeting.txt").unwrap() < prompt.find("diff --git a/new.txt").unwrap(), "{prompt}");
+    assert!(prompt.contains("\n l3\n") && prompt.contains("\n l7\n") && prompt.contains("+goodbye"), "{prompt}");
+    assert!(prompt.contains("\n \n"), "the blank context line lost its space: {prompt}");
+    assert!(!prompt.contains("secret"), "{prompt}");
+    let told = provider.last_conversation();
+    assert!(told.contains("[modulator second-look]") && told.contains("Check that greeting.txt says goodbye."), "{told}");
+
+    let (code, result) = project.resume(&provider, &project.checkout(), &["--message", "Add another line."]).end();
+    assert_eq!((code, &result["report"], &result["second_look"]), (0, &json!("Checked again."), &Value::Null), "{result}");
+    assert_eq!(format!("{:.2}", result["total_cost_usd"].as_f64().unwrap()), "0.06");
+    let looks = provider.requests().into_iter().filter(is_second_look).count();
+    assert_eq!(looks, 1);
+    let events = project.read("run/events.jsonl");
+    assert_eq!(events.lines().filter(|line| line.contains("\"type\":\"second_look\"")).count(), 1, "{events}");
+}
+
+#[test]
+fn a_second_look_comes_after_the_review_and_before_the_witness() {
+    let (_root, project, provider) = setup_review(vec![
+        edit(),
+        Reply::Text("Done."),
+        verdict(&[]),
+        second_look(Reply::Text("The change looks fine.")),
+        part("Witness", Reply::Text(r#"{"witnesses": []}"#)),
+    ]);
+    let mut args = vec!["--review-model", "example/reviewer", "--review-provider", "example"];
+    args.extend(WITNESS);
+    args.extend(SECOND_LOOK);
+    let (code, result) = project.run(&provider, &args).end();
+    assert_eq!((code, &result["reviewed"], &result["witness"]["outcome"]), (0, &json!(true), &json!("none")), "{result}");
+    assert_eq!(result["second_look"]["status"], "failed");
+    assert!(result["second_look"]["reason"].as_str().is_some(), "{result}");
+    let log = project.read("run/events.jsonl");
+    let events: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let at = |kind: &str| events.iter().position(|event| event["type"] == kind).unwrap_or_else(|| panic!("no {kind} in {log}"));
+    assert!(at("review_start") < at("review_end") && at("review_end") < at("second_look") && at("second_look") < at("subagent_start"));
+}
+
+#[test]
+fn a_second_look_that_fails_does_not_fail_the_run() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), second_look(Reply::Error(400, "No such model", None))]);
+    let (code, result) = project.run(&provider, &SECOND_LOOK).end();
+    assert_eq!((code, &result["outcome"], &result["turns"]), (0, &json!("finished"), &json!(2)), "{result}");
+    let look = &result["second_look"];
+    assert_eq!((&look["status"], &look["picks"]), (&json!("failed"), &json!([])));
+    assert!(look["reason"].as_str().unwrap().contains("No such model"), "{look}");
+    assert_eq!(look["cost_usd"].as_f64().unwrap(), 0., "{look}");
+}
+
+#[test]
+fn a_second_look_happens_when_a_witness_takes_the_place_of_the_review() {
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        Reply::Text("Done."),
+        second_look(Reply::Text("The change looks fine.")),
+        part("Witness", Reply::Text(r#"{"witnesses": []}"#)),
+    ]);
+    let mut args = WITNESS.to_vec();
+    args.extend(SECOND_LOOK);
+    let (code, result) = project.run(&provider, &args).end();
+    assert_eq!(
+        (code, &result["reviews"], &result["review_model"], &result["second_look"]["status"]),
+        (0, &json!(0), &Value::Null, &json!("failed")),
+        "{result}"
+    );
+    let log = project.read("run/events.jsonl");
+    let events: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let at = |kind: &str| events.iter().position(|event| event["type"] == kind).unwrap_or_else(|| panic!("no {kind} in {log}"));
+    assert!(at("second_look") < at("subagent_start"));
+}
+
+#[test]
+fn a_second_look_skipped_for_a_limit_is_not_repeated_after_a_resume() {
+    // The agent needs two turns and a minute to check what it is told.
+    for limit in [["--turns", "2"], ["--minutes", "1"]] {
+        let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), Reply::Text("Done again.")]);
+        let (code, result) = project.run(&provider, &[&SECOND_LOOK[..], &limit].concat()).end();
+        assert_eq!((code, &result["second_look"]["status"]), (0, &json!("skipped")), "{result}");
+        let (code, result) = project.resume(&provider, &project.checkout(), &["--message", "More."]).end();
+        assert_eq!((code, &result["second_look"]), (0, &Value::Null), "{result}");
+        assert!(!provider.requests().iter().any(is_second_look));
+    }
 }
 
 #[test]

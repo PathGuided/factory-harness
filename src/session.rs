@@ -6,6 +6,7 @@ use crate::log::{now_ms, Log};
 use crate::openrouter::{Client, Failure, Model, Offer};
 use crate::process::{Group, Identity};
 use crate::saved::{answer_text, calls, check_answer, shorten, span, Pending, Queued, Saved};
+use crate::second_look::SecondLook;
 use crate::tools::{self, failed, Outcome};
 use crate::witness::Witness;
 use crate::workspace::{Snapshot, Workspace};
@@ -122,6 +123,7 @@ pub struct Session {
     pub self_review: bool,
     pub review_offer: Offer,
     pub witness: Option<Witness>,
+    pub second_look: Option<SecondLook>,
     pub stacks: Vec<String>,
     pub workspace: Workspace,
     pub identity: Identity,
@@ -517,7 +519,7 @@ impl Session {
         }
     }
 
-    fn count(&mut self, reply: &Value) {
+    pub fn count(&mut self, reply: &Value) {
         let usage = &reply["usage"];
         for (total, key) in self.usage.iter_mut().zip(["input", "output", "cacheRead", "cacheWrite"]) {
             *total += usage[key].as_u64().unwrap_or(0);
@@ -872,6 +874,12 @@ impl Session {
             return end("blocked", reason);
         }
         if self.queue.is_empty() {
+            if let Some(message) = self.second_look_check().await? {
+                self.agent.refused = 0;
+                return self.say(&message);
+            }
+        }
+        if self.queue.is_empty() {
             if let Some(message) = self.witness_check().await? {
                 self.agent.refused = 0;
                 return self.say(&message);
@@ -1070,6 +1078,7 @@ impl Session {
             "reviewed": outcome == "finished" && self.review["reviewed"] == true,
             "subagents": self.subagents, "reviews": self.reviews, "review_model": self.self_review.then_some(&self.review_model.id),
             "witness": self.witness.as_ref().map(|witness| witness.result(self.snapshot.as_ref().filter(|_| unsaved.is_none()).map(|snapshot| snapshot.tree.as_str()), Some(&self.requirements()))),
+            "second_look": self.second_look.as_ref().map(|look| &look.result),
             "findings": self.review["findings"], "rejected_findings": self.review["rejectedFindings"],
             "turns": self.agent.turns, "cost_usd": self.cost, "total_cost_usd": self.earlier_cost + self.cost,
             "usage": { "input": input, "output": output, "cache_read": cache_read, "cache_write": cache_write },
@@ -1092,7 +1101,7 @@ impl Session {
     }
 }
 
-fn text_of(reply: &Value) -> String {
+pub fn text_of(reply: &Value) -> String {
     let blocks = reply["content"].as_array().into_iter().flatten().filter(|block| block["type"] == "text");
     blocks.filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n").trim().to_string()
 }

@@ -23,6 +23,7 @@ stdout <- events  <─┘        │                └─> Modulator's rule eng
 | `src/layer.rs` | Mounts a private layer over the checkout for a subagent |
 | `src/subagents.rs` | Starts subagents and merges their changes |
 | `src/witness.rs` | Lets another model look for failures, and runs its probes |
+| `src/second_look.rs` | Asks another model which parts of the task the change may still break |
 | `src/workspace.rs` | Saves, restores, copies and merges the files in the checkout |
 | `src/engine.rs`, `engine/` | Modulator and the decision-request checker |
 
@@ -65,6 +66,14 @@ The probes stay in memory and are written again before each run, so a changed or
 In a copy, the harness replaces the path of the checkout in the task and in the probes. It cannot tell a path from a route with the same text, such as `/app/users` with a checkout at `/app`. Layers do not have this problem, because the path stays the same. A Python package that is installed in editable mode still leads to the checkout, which has the same files at that time. So Python writes no bytecode there.
 
 The probes are not kept for a resume. A resumed run lets the witness search again, because the work has probably changed.
+
+## A second look
+
+When the review and the finish checks pass, and before the witness, another model can read the task and the change once. It gets no tools and one reply, so it cannot run anything or change the checkout. Modulator writes the request, reads the picks and words the message to the agent; the harness sends the request.
+
+The change is the starting commit against the saved working tree, which includes new files that Git does not ignore. It comes from `git diff-tree`, which ignores the settings that people use for `git diff`, such as colors, context and external tools.
+
+The request is not part of the agent's conversation and does not count as a turn. Its cost and tokens count like those of a compaction note. The event log records one `second_look` event with the outcome, so a resumed run does not ask again, also after a skipped or failed attempt. The request ends after three minutes, or earlier to leave the agent a minute. The operator's commands and signals still work meanwhile. The model is looked up only then, so a resumed run can finish without it. An error, timeout, unusable reply or limit ends only the second look.
 
 ## Subagents
 

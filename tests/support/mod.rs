@@ -32,10 +32,20 @@ pub enum Reply {
     /// A reply to the subagent whose part has this title, or to the "Witness". In a command
     /// of the witness, PROBES stands for the folder where it must save its probes.
     Part(&'static str, Box<Reply>),
+    /// A reply to the second look.
+    SecondLook(Box<Reply>),
+}
+
+pub fn is_second_look(request: &Value) -> bool {
+    request["messages"][0]["content"] == "You check a code change against its requirements. You have no tools. Answer in one reply."
 }
 
 pub fn part(title: &'static str, reply: Reply) -> Reply {
     Reply::Part(title, Box::new(reply))
+}
+
+pub fn second_look(reply: Reply) -> Reply {
+    Reply::SecondLook(Box::new(reply))
 }
 
 pub fn delegate(titles: &[&str]) -> Reply {
@@ -134,18 +144,24 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
     let request: Value = serde_json::from_slice(&body).unwrap();
     // Subagents ask at the same time, so each has replies of its own, found by the title of its part.
     let task = request["messages"][1]["content"].as_str().unwrap_or("").to_string();
+    let second_look = is_second_look(&request);
     seen.lock().unwrap().push(request);
     let mut script = script.lock().unwrap();
     let probes = task.split_once("Save it in \"").and_then(|(_, rest)| rest.split_once('"')).map(|(folder, _)| folder.to_string());
     let at = script.iter().position(|reply| match reply {
         Reply::MissingModel(_) => false,
+        Reply::SecondLook(_) => second_look,
+        _ if second_look => false,
         Reply::Part("Witness", _) => probes.is_some(),
         Reply::Part(title, _) => task.contains(&format!("# {title}\n")),
         _ => probes.is_none() && !task.starts_with("Do this part"),
     });
     let reply = at.and_then(|at| script.remove(at)).unwrap_or(Reply::Error(400, "The script has no more replies", None));
     drop(script);
-    let reply = if let Reply::Part(_, reply) = reply { *reply } else { reply };
+    let reply = match reply {
+        Reply::Part(_, reply) | Reply::SecondLook(reply) => *reply,
+        reply => reply,
+    };
     let mut provider = PROVIDER;
     let (deltas, finish) = match reply {
         Reply::Error(status, message, retry_after) => {
@@ -180,7 +196,7 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
             proceed.recv_timeout(PATIENCE).unwrap();
             (vec![json!({ "content": text })], Some("stop"))
         }
-        Reply::Part(..) | Reply::PauseDiscovery(..) | Reply::MissingModel(_) => unreachable!("handled above"),
+        Reply::Part(..) | Reply::SecondLook(_) | Reply::PauseDiscovery(..) | Reply::MissingModel(_) => unreachable!("handled above"),
         Reply::Hang => (vec![json!({ "content": "Thinking about it" })], None),
         Reply::From(name) => {
             provider = name;
