@@ -23,7 +23,7 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 | `review_start` | `number`, `model` | A reviewer starts on a copy of the work. |
 | `review` | `number`, `event` | Something happened in the review. `event` is a `message`, `tool_start`, `rules`, `retry`, `compaction` or `warning` event of the reviewer, without `seq` and `time`. |
 | `review_end` | `number`, `verdict`, `summary`, `findings`, `error`, `cost_usd` | `verdict` is `pass`, `needs-fix`, `failed` or `cancelled`. `error` says why a review failed or was interrupted. |
-| `subagent_start` | `number`, `title`, `run_dir`, `budget_usd` | A subagent starts a part of the work. Its events are in `events.jsonl` in its own `run_dir`. |
+| `subagent_start` | `number`, `title`, `run_dir`, `files`, `budget_usd` | A subagent starts a part of the work. `files` is `layer` or `copy`. Its events are in `events.jsonl` in its own `run_dir`. |
 | `subagent_end` | `number`, `outcome`, `reason`, `turns`, `cost_usd`, `changes` | A subagent ended. `changes` says in words what happened to its changes. |
 | `decision_request` | `request_id`, `call_id`, `request` | The agent needs a decision. |
 | `decision_wait` | `request_id`, `until` | Everything is saved. An answer on stdin is accepted until `until`. |
@@ -102,7 +102,7 @@ If the process was killed, there is no `run_end`. The run can still be resumed.
 | `subagents/<number>/` | The run folder of a subagent, with the same files as this one. `<number>.md` beside it has its instructions. |
 | `scratch/` | Long outputs that Modulator stored for the agent. After a move to another machine, the agent may refer to a path that no longer exists. |
 
-If a subagent cannot save its final files, or is killed, its changes are left out. The `subagent_end` event gives the location of the working copy in `changes`. Recover the files there before removing the copy. With `--shell-user` the copy is in the container’s temporary directory and lasts only as long as the container.
+If a subagent cannot save its final files, or is killed, its changes are left out. The `subagent_end` event gives the location of its files in `changes`. Recover them before removing that folder. From a layer, it holds only what the subagent changed, and a deleted file appears as a device file. If the shell user cannot reach the run folder, the files are in the container’s temporary directory and last only as long as the container.
 
 The folder contains your source code, the task and everything the agent read. It never contains the API key, unless the agent printed it from somewhere else.
 

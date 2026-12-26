@@ -585,7 +585,9 @@ fn subagents_work_at_the_same_time_and_their_changes_are_merged() {
     ]);
     let checkout = project.checkout().to_string_lossy().into_owned();
     std::fs::write(project.root.join("spec.md"), format!("Change the greeting in {checkout}/greeting.txt.")).unwrap();
-    let (code, result) = project.run(&provider, &SUBAGENTS).end();
+    let mut run = project.run(&provider, &SUBAGENTS);
+    let layer = run.event("subagent_start")["files"] == "layer";
+    let (code, result) = run.end();
     assert_eq!((code, &result["subagents"], &result["turns"]), (0, &json!(3), &json!(3)), "{result}");
     assert_eq!(format!("{:.2}", result["cost_usd"].as_f64().unwrap()), "0.08");
     assert_eq!(project.read("checkout/list.txt"), "ONE\ntwo\nthree\nfour\nFIVE\n");
@@ -607,9 +609,11 @@ fn subagents_work_at_the_same_time_and_their_changes_are_merged() {
     let tools: Vec<_> = first["tools"].as_array().unwrap().iter().map(|tool| &tool["function"]["name"]).collect();
     assert_eq!(tools, ["bash", "read", "edit", "write"]);
     assert!(text(&first["messages"][1]).contains("Do first."));
-    // Agents name their own checkout in instructions. A part that followed that would skip its copy.
-    assert!(text(&first["messages"][1]).contains("subagents/1-copy/greeting.txt"), "{first}");
-    assert!(!first.to_string().contains(&checkout), "{first}");
+    if !layer {
+        // Agents name their own checkout in instructions. A part that followed that would skip its copy.
+        assert!(text(&first["messages"][1]).contains("subagents/1-copy/greeting.txt"), "{first}");
+        assert!(!first.to_string().contains(&checkout), "{first}");
+    }
     assert!(!project.run_dir().join("subagents/1-copy").exists() && project.run_dir().join("subagents/1/events.jsonl").exists());
 }
 
@@ -692,11 +696,20 @@ fn subagents_end_with_an_interruption_or_with_the_run() {
 fn a_merge_never_overwrites_a_file_that_changed_meanwhile() {
     let (_root, project, provider) = setup(vec![
         delegate(&["first"]),
-        part("first", bash("echo part > new.txt; echo part > other.txt; echo mine > ../../../checkout/new.txt")),
+        part(
+            "first",
+            bash("echo part > new.txt; echo part > other.txt; touch $HOME/started; until [ -e $HOME/edited ]; do sleep 0.02; done"),
+        ),
         part("first", Reply::Text("Done.")),
         Reply::Text("Done."),
     ]);
-    let (code, result) = project.run(&provider, &SUBAGENTS).end();
+    let mut run = project.run(&provider, &SUBAGENTS);
+    while !project.root.join("home/started").exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::write(project.checkout().join("new.txt"), "mine\n").unwrap();
+    std::fs::write(project.root.join("home/edited"), "").unwrap();
+    let (code, result) = run.end();
     assert_eq!(code, 0, "{result}");
     assert_eq!((project.read("checkout/new.txt"), project.checkout().join("other.txt").exists()), ("mine\n".into(), false));
     let told = provider.last_conversation();
@@ -708,11 +721,20 @@ fn subagent_changes_are_withheld_even_when_a_concurrent_edit_is_outside_the_patc
     let (_root, project, provider) = setup(vec![
         bash("printf '1\\n2\\n3\\n4\\n5\\n6\\n' > list.txt"),
         delegate(&["first"]),
-        part("first", bash("sed -i.bak s/1/one/ list.txt && rm list.txt.bak; echo new > other.txt; echo 7 >> ../../../checkout/list.txt")),
+        part(
+            "first",
+            bash("sed -i.bak s/1/one/ list.txt && rm list.txt.bak; echo new > other.txt; touch $HOME/started; until [ -e $HOME/edited ]; do sleep 0.02; done"),
+        ),
         part("first", Reply::Text("Done.")),
         Reply::Text("Done."),
     ]);
-    let (code, result) = project.run(&provider, &SUBAGENTS).end();
+    let mut run = project.run(&provider, &SUBAGENTS);
+    while !project.root.join("home/started").exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::write(project.checkout().join("list.txt"), "1\n2\n3\n4\n5\n6\n7\n").unwrap();
+    std::fs::write(project.root.join("home/edited"), "").unwrap();
+    let (code, result) = run.end();
     assert_eq!(code, 0, "{result}");
     assert_eq!(project.read("checkout/list.txt"), "1\n2\n3\n4\n5\n6\n7\n");
     assert!(!project.checkout().join("other.txt").exists());
@@ -756,7 +778,7 @@ fn a_killed_subagent_keeps_its_files_and_cost_with_a_partial_log_entry() {
     let (_root, project, provider) = setup(vec![
         delegate(&["first"]),
         // Simulate a kill halfway through a UTF-8 character in the next event.
-        part("first", bash(r#"echo late > late.txt; printf '{"text":"\342' >> ../1/events.jsonl; kill -9 $PPID"#)),
+        part("first", bash(r#"echo late > late.txt; printf '{"text":"\342' >> $HOME/../run/subagents/1/events.jsonl; kill -9 $PPID"#)),
         bash("cp ../run/subagents/1-unsaved/late.txt ."),
         Reply::Text("Done."),
     ]);
@@ -857,4 +879,91 @@ fn a_conflict_over_a_deleted_file_or_a_folder_keeps_the_first_version() {
     assert_eq!(project.git(&project.checkout(), &["status", "--porcelain"]), "D greeting.txt\n?? second.txt\n?? thing");
     assert_eq!(project.read("checkout/thing"), "file\n");
     assert!(provider.last_conversation().contains("Its changes are NOT in your checkout"));
+}
+
+// cargo test --test runs a_layer_shows_ignored_files_and_protects_the_checkout -- --ignored
+#[test]
+#[ignore = "requires Linux that allows overlay mounts"]
+fn a_layer_shows_ignored_files_and_protects_the_checkout() {
+    // A linked worktree has its Git data outside the checkout.
+    for linked in [false, true] {
+        layer(linked);
+    }
+}
+
+fn layer(linked: bool) {
+    let commit = "git add . && git -c user.name=a -c user.email=a@example.com commit -qm part && git reset -q --soft HEAD~1";
+    let look = r#"for file in /proc/[0-9]*/environ; do tr '\0' '\n' < $file; done 2>/dev/null | grep -c OPENROUTER_API_KEY=sk"#;
+    let (_root, project, provider) = setup(vec![
+        bash("echo work > work.txt"),
+        delegate(&["first", "second"]),
+        part("first", bash(&format!("cat work.txt deps/lib; pwd; echo new > deps/new; rm greeting.txt; {commit}; echo keys: $({look})"))),
+        part("first", Reply::Text("Done.")),
+        part("second", bash("cat greeting.txt deps/lib && mkdir -p src && echo second > src/second.txt")),
+        part("second", Reply::Text("Done.")),
+        Reply::Text("Done."),
+    ]);
+    let mut main = project.checkout();
+    if linked {
+        main = project.root.join("main");
+        std::fs::rename(project.checkout(), &main).unwrap();
+        project.git(&main, &["worktree", "add", "-q", "--detach", "../checkout"]);
+    }
+    std::fs::write(main.join(".git/info/exclude"), "deps\nprivate.txt\n").unwrap();
+    std::fs::create_dir(project.checkout().join("deps")).unwrap();
+    std::fs::write(project.checkout().join("deps/lib"), "library\n").unwrap();
+    std::fs::write(project.checkout().join("private.txt"), "mine\n").unwrap();
+    let start = project.git(&project.checkout(), &["rev-parse", "HEAD"]);
+
+    let mut run = project.run(&provider, &SUBAGENTS);
+    assert_eq!(run.event("subagent_start")["files"], "layer");
+    let (code, result) = run.end();
+    assert_eq!(code, 0, "{result}");
+    let told = provider.requests().iter().map(|request| request.to_string()).collect::<String>();
+    let path = project.checkout().canonicalize().unwrap();
+    assert!(told.contains(&format!("work\\nlibrary\\n{}", path.display())), "{told}");
+    assert!(told.contains("keys: 0"), "{told}");
+    assert_eq!(project.git(&project.checkout(), &["rev-parse", "HEAD"]), start);
+    assert_eq!(project.git(&project.checkout(), &["status", "--porcelain"]), "D greeting.txt\n?? src/\n?? work.txt");
+    assert!(!project.checkout().join("deps/new").exists());
+    assert_eq!(
+        std::fs::read_dir(project.run_dir().join("subagents"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("copy"))
+            .count(),
+        0
+    );
+}
+
+// cargo test --test runs shell_user_subagents_in_a_layer -- --ignored
+#[test]
+#[ignore = "requires root on Linux that allows overlay mounts"]
+fn shell_user_subagents_in_a_layer() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let project = Project::new(root.path());
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    assert!(std::process::Command::new("chown").args(["-R", "1000:1000"]).arg(project.checkout()).status().unwrap().success());
+    let provider = Provider::new(vec![
+        delegate(&["first"]),
+        part(
+            "first",
+            bash(
+                r#"test "$(id -u)" = 1000 && test ! -r "$TEST_LOG" && test -z "$OPENROUTER_API_KEY" && ! umount "$PWD" 2>/dev/null && echo goodbye > greeting.txt && echo more > more.txt"#,
+            ),
+        ),
+        part("first", Reply::Text("Done.")),
+        Reply::Text("Done."),
+    ]);
+    let args = ["run", "../spec.md", "--model", "example/model", "--shell-user", "1000:1000", "--subagents", "1"];
+    let mut command = project.command(&provider, &project.checkout(), &args);
+    command.arg("--run-dir").arg(project.run_dir()).env("TEST_LOG", project.run_dir().join("subagents/1/events.jsonl"));
+    let mut run = Run::spawn(command);
+    assert_eq!(run.event("subagent_start")["files"], "layer");
+    let (code, result) = run.end();
+    assert_eq!(code, 0, "{result}");
+    assert_eq!((project.read("checkout/greeting.txt"), project.read("checkout/more.txt")), ("goodbye\n".into(), "more\n".into()));
+    let owner = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(project.checkout().join("more.txt")).unwrap());
+    assert_eq!(owner, 1000);
 }

@@ -236,14 +236,29 @@ factory-harness run ../spec.md --model tencent/hy4.1-flash --budget 2 --subagent
 The agent decides when to use it, for parts that change different files or for a broad search whose details it does not need.
 
 - **Each subagent starts fresh.** It gets its instructions and the spec, but not the agent's conversation. It uses the same model.
-- **Each works in its own copy** of the checkout, with the agent's changes so far. Files that Git ignores are not in it.
+- **Each has a private view of the checkout**, with the agent's changes so far. On Linux this is a [layer](#layers): installed dependencies and build output are there, nothing is copied, and what the subagent changes is kept apart. Where layers are not possible, each gets a copy without the files that Git ignores.
 - **Their changes are merged** into the checkout when all have ended. If two changed the same lines of a file, the first version stays and the agent is shown both. The work of a subagent that did not finish is left out, and the agent is told how to see it.
 - **[Mergiraf](https://mergiraf.org) helps if it is installed.** It understands the syntax of many languages, so it can merge some changes that Git reports as a conflict, such as two new entries in `package.json`. Put `mergiraf` on the `PATH` of the container to use it.
 - **The whole result is checked.** Checks that passed before the merge no longer count, and the [review](#isolated-review) covers the merged work.
 
 Subagents share the run's `--budget` and `--minutes`. When they start, each gets an equal part of the money that is left, and one part is kept for the agent. `--turns` applies to each one. They cannot start subagents or ask you for a decision. A command from you with `abort` stops them; `steer` waits until they have ended.
 
-Each subagent is another process of this program, with a run folder of its own under `subagents/` in the run folder. Expect about 15 MB of memory for each, and disk space for its copy of the files. This needs Git `>= 2.38`.
+Each subagent is another process of this program, with a run folder of its own under `subagents/` in the run folder. Expect about 15 MB of memory for each. This needs Git `>= 2.38`.
+
+### Layers
+
+A layer is an OverlayFS mount that only one subagent sees, at the same path as the checkout. Several subagents can change the same files at once, and changes to files that Git ignores are dropped at the end. With 20,000 files, the third subagent started to work after 0.15 seconds with layers and 2.7 seconds with copies.
+
+The harness tries this by itself, and `files` in the [`subagent_start` event](docs/protocol.md) says `layer` or `copy`. For a copy on Linux, a `warning` event says why.
+
+| Where it runs | What layers need |
+| --- | --- |
+| Podman, rootless | Nothing |
+| Docker | `--security-opt seccomp=unconfined`. This also lifts Docker's other limits on system calls, so decide if you want that. |
+| Linux without a container | Nothing if programs may create user namespaces. On systems that restrict this, such as Ubuntu 24.04, `bwrap` (bubblewrap) `>= 0.11` |
+| Other containers, such as `crun` | Permission to create a user namespace. If the harness runs as root, also the capabilities `SETUID`, `SETGID` and `SETFCAP`. `CAP_SYS_ADMIN` works too. |
+
+The run folder must be on a normal file system, such as a volume. The file system of the container itself is often an overlay, and cannot hold another one.
 
 ---
 
