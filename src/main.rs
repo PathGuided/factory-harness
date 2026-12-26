@@ -1,6 +1,7 @@
 //! factory-harness: a coding agent for unattended work, with Modulator built in.
 mod control;
 mod engine;
+mod layer;
 mod log;
 mod openrouter;
 mod process;
@@ -79,6 +80,22 @@ enum Task {
     /// Internal: run one file tool as the shell user
     #[command(hide = true)]
     FileTool,
+    /// Internal: run this program with a private layer over the checkout
+    #[command(hide = true)]
+    InLayer {
+        checkout: PathBuf,
+        git_objects: PathBuf,
+        upper: PathBuf,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Internal: check that a layer shows a clean checkout with its own Git data
+    #[command(hide = true)]
+    CheckLayer {
+        commit: String,
+        #[arg(long)]
+        shell_user: Option<String>,
+    },
 }
 
 #[derive(Args)]
@@ -134,6 +151,21 @@ fn main() {
     if let Task::FileTool = task {
         std::process::exit(tools::file_tool_main());
     }
+    if let Task::InLayer { checkout, git_objects, upper, args } = &task {
+        note(&layer::enter(checkout, git_objects, upper, args));
+        std::process::exit(1);
+    }
+    if let Task::CheckLayer { commit, shell_user } = &task {
+        let problem = check_layer(commit, shell_user.as_deref()).err();
+        problem.iter().for_each(|problem| note(problem));
+        std::process::exit(problem.is_some() as i32);
+    }
+    if let Task::Run { options: Options { part_of: Some(_), .. }, .. } = &task {
+        // It comes this way because others can read the environment of a program such as bubblewrap.
+        let mut key = String::new();
+        let _ = std::io::stdin().read_line(&mut key);
+        std::env::set_var("OPENROUTER_API_KEY", key.trim());
+    }
     // Keeps other processes of the same user from reading the API key out of /proc.
     #[cfg(target_os = "linux")]
     unsafe {
@@ -153,7 +185,7 @@ fn main() {
                 start(&spec, [model, review_model], stack, run_dir, options).await
             }
             Task::Resume { run_dir, answer, message, options } => resume(&run_dir, answer.as_deref(), message, options).await,
-            Task::FileTool => unreachable!("handled above"),
+            Task::FileTool | Task::InLayer { .. } | Task::CheckLayer { .. } => unreachable!("handled above"),
         }
     });
     let code = match result {
@@ -205,6 +237,18 @@ async fn connect(model: &Model, review_model: &Model) -> Result<(Client, [Offer;
     let review_offer =
         if review_model == model { offer.clone() } else { client.offer(review_model).await.map_err(|failure| failure.reason)? };
     Ok((client, [offer, review_offer]))
+}
+
+fn check_layer(commit: &str, shell_user: Option<&str>) -> Result<(), String> {
+    let identity = shell_user.map(Identity::parse).transpose()?.unwrap_or_default();
+    let workspace = Workspace::open(&cwd()?, identity, "check")?;
+    if workspace.head()? != commit {
+        return Err("The layer shows the Git data of the checkout.".into());
+    }
+    match workspace.git(&["status", "--porcelain"])?.lines().next() {
+        Some(first) => Err(format!("The layer shows other files than the last snapshot: {first}")),
+        None => Ok(()),
+    }
 }
 
 fn cwd() -> Result<PathBuf, String> {
@@ -340,7 +384,7 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         workspace.remove_copy(&run_dir.join(format!("review-{number}")))?;
     }
     for number in 1..=saved.subagents {
-        workspace.remove_copy(&run_dir.join(format!("subagents/{number}-copy")))?;
+        workspace.remove_layer(&run_dir.join(format!("subagents/{number}-copy")))?;
     }
     let away = span(now_ms().saturating_sub(saved.last));
     log.event(

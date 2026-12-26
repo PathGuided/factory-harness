@@ -1,7 +1,8 @@
 //! The Git checkout: what changed, and copies of it that survive the container.
+use crate::layer;
 use crate::process::{self, Identity};
 use serde_json::Value;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -87,7 +88,7 @@ impl Workspace {
     /// Save all files that Git does not ignore. The checkout and its index stay as they are.
     fn working_tree(&self) -> Result<String, String> {
         // A separate index, kept between snapshots so Git reads only changed files again.
-        let index = self.git_dir.join(format!("factory-{}.index", self.run_id));
+        let index = self.index();
         if !index.exists() {
             let mut copy = self.identity.command("cp");
             copy.arg("-p").arg(self.git_dir.join("index")).arg(&index);
@@ -101,6 +102,10 @@ impl Workspace {
         };
         with_index(&["add", "--all", "--", "."])?;
         with_index(&["write-tree"])
+    }
+
+    fn index(&self) -> PathBuf {
+        self.git_dir.join(format!("factory-{}.index", self.run_id))
     }
 
     pub fn snapshot(&self, last: Option<&Snapshot>) -> Result<Snapshot, String> {
@@ -171,6 +176,67 @@ impl Workspace {
             Ok(run) => Err(failed(run.stderr.trim().into())),
             Err(error) => Err(failed(error.to_string())),
         }
+    }
+
+    /// Give an empty layer over the checkout its own Git data. `snapshot` was just saved, and
+    /// is its starting commit. The files come from the checkout.
+    pub fn layer(&self, snapshot: &Snapshot, path: &Path) -> Result<(), String> {
+        const LAYER: &str = r#"set -e
+            at() { git rev-parse --path-format=absolute --git-path "$1"; }
+            objects=$(at objects) shallow=$(at shallow) exclude=$(at info/exclude)
+            git init -q --template= --object-format="$(git rev-parse --show-object-format)" "$1"
+            cd "$1"
+            # The first path is hidden inside the layer, and the second one is empty outside it.
+            printf '%s\n' "$objects" "$4" > .git/objects/info/alternates
+            if [ -s "$shallow" ]; then cp "$shallow" .git/shallow; fi
+            if [ -s "$exclude" ]; then mkdir -p .git/info; cp "$exclude" .git/info/exclude; fi
+            git update-ref --no-deref HEAD "$2"
+            # With the times of the files in it, Git need not read them all again.
+            cp -p "$3" .git/index
+            [ "$(git write-tree 2>/dev/null)" = "$(git rev-parse "$2^{tree}")" ] || git read-tree "$2""#;
+        let failed = |problem: String| format!("Cannot prepare the layer: {problem}");
+        let checkout = std::fs::metadata(&self.root).map_err(|error| failed(error.to_string()))?;
+        std::fs::create_dir(layer::work(path))
+            .and_then(|()| std::fs::create_dir(layer::objects(path)))
+            .and_then(|()| std::fs::create_dir(path))
+            .and_then(|()| std::fs::set_permissions(path, checkout.permissions()))
+            .and_then(|()| std::os::unix::fs::chown(path, Some(checkout.uid()), Some(checkout.gid())))
+            .map_err(|error| failed(error.to_string()))?;
+        let mut command = self.identity.command("sh");
+        command
+            .current_dir(&self.root)
+            .args(["-c", LAYER, "sh"])
+            .arg(path)
+            .arg(&snapshot.commit)
+            .arg(self.index())
+            .arg(layer::objects(path));
+        match process::run(command, None, GIT_TIMEOUT) {
+            Ok(run) if run.code == 0 => {}
+            Ok(run) => return Err(failed(run.stderr.trim().into())),
+            Err(error) => return Err(failed(error.to_string())),
+        }
+        // Without this mark, the Git data of the checkout would show through.
+        #[cfg(target_os = "linux")]
+        {
+            let git =
+                std::ffi::CString::new(path.join(".git").as_os_str().as_encoded_bytes()).map_err(|error| failed(error.to_string()))?;
+            if unsafe { libc::setxattr(git.as_ptr(), c"user.overlay.opaque".as_ptr(), c"y".as_ptr().cast(), 1, 0) } != 0 {
+                return Err(failed(std::io::Error::last_os_error().to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn objects(&self) -> Result<PathBuf, String> {
+        self.git(&["rev-parse", "--path-format=absolute", "--git-path", "objects"]).map(PathBuf::from)
+    }
+
+    /// Delete a layer or a copy.
+    pub fn remove_layer(&self, path: &Path) -> Result<(), String> {
+        // Always empty here. Only inside the layer does it show the objects of the checkout.
+        let _ = std::fs::remove_dir(layer::objects(path));
+        self.remove_copy(&layer::work(path))?;
+        self.remove_copy(path)
     }
 
     pub fn remove_copy(&self, path: &Path) -> Result<(), String> {

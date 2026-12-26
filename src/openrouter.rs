@@ -42,7 +42,7 @@ fn failure(reason: impl Into<String>, retry: bool) -> Failure {
 pub struct Client {
     http: reqwest::Client,
     url: String,
-    key: String,
+    pub key: String,
 }
 
 impl Client {

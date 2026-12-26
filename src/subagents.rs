@@ -1,5 +1,7 @@
 //! Subagents: parts of the work that run at the same time. Each one is another process
 //! of this program, with its own copy of the checkout, run folder and limits.
+use crate::layer::{self, Mount};
+use crate::process;
 use crate::saved::Saved;
 use crate::session::{broken, Session, Stop};
 use crate::tools::{failed, Outcome};
@@ -9,10 +11,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// How long an interrupted subagent may take to stop its programs and save its log.
 const GRACE: Duration = Duration::from_secs(10);
+/// How long a check of the machine may take. The first program of a new container can be slow to load.
+const CHECK: Duration = Duration::from_secs(60);
 
 struct Part {
     number: u64,
@@ -54,18 +58,23 @@ impl Session {
             return Ok(failed(format!("Not run. The files could not be saved. {problem}")));
         }
         let base = self.snapshot.clone().expect("the snapshot that was just saved");
-        let mut copies = self.place_for_copies()?;
         let parent = self.run_dir.join("subagents");
         std::fs::create_dir_all(&parent)
             .and_then(|()| std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o711)))
             .map_err(|error| broken(error.to_string()))?;
+        // The shell user must be able to reach the files.
+        let mut reach = self.identity.command("test");
+        reach.arg("-x").arg(&parent);
+        let reachable = process::run(reach, None, CHECK).is_ok_and(|run| run.code == 0);
+        let mut copies = if reachable { None } else { self.place_for_copies()? };
 
         // An equal share each, and one for the agent to finish with.
         let budget = (self.limits.budget_usd - self.cost) / (tasks.len() + 1) as f64;
         let mut parts = vec![];
         let mut inputs = vec![];
         let mut running = vec![];
-        for (title, instructions) in tasks {
+        let mut mount = None;
+        for (index, (title, instructions)) in tasks.into_iter().enumerate() {
             self.subagents += 1;
             let number = self.subagents;
             let part = Part {
@@ -74,13 +83,32 @@ impl Session {
                 copy: copies.as_ref().map_or(parent.as_path(), |dir| dir.path()).join(format!("{number}-copy")),
                 run_dir: parent.join(number.to_string()),
             };
+            if index == 0 && cfg!(target_os = "linux") {
+                match self.find_mount(&part, &base) {
+                    Ok(found) => mount = Some(found),
+                    Err(problem) => {
+                        let message = format!("Subagents get copies of the files instead of layers. {problem}");
+                        self.log.event("warning", json!({ "message": message })).map_err(broken)?;
+                        self.workspace.remove_layer(&part.copy).map_err(broken)?;
+                    }
+                }
+            }
+            let files = if mount.is_some() { "layer" } else { "copy" };
             self.log
-                .event("subagent_start", json!({ "number": number, "title": part.title, "run_dir": part.run_dir, "budget_usd": budget }))
+                .event(
+                    "subagent_start",
+                    json!({ "number": number, "title": part.title, "run_dir": part.run_dir, "files": files, "budget_usd": budget }),
+                )
                 .map_err(broken)?;
-            let child = self.start_part(&part, &instructions, &base, budget);
+            let mut child = self.start_part(&part, &instructions, &base, budget, mount);
             parts.push(part);
+            if let Ok(child) = &mut child {
+                let mut input = child.stdin.take().expect("piped stdin");
+                // If it has already ended, that shows below.
+                let _ = input.write_all(format!("{}\n", self.client.key).as_bytes()).await;
+                inputs.push(input);
+            }
             running.push(child.map(|mut child| {
-                inputs.push(child.stdin.take());
                 // Drain stderr concurrently, but keep ownership of the child until it is reaped.
                 let mut stderr = child.stderr.take().expect("piped stderr");
                 let errors = tokio::spawn(async move {
@@ -222,7 +250,7 @@ impl Session {
             if matches!(work, Work::Unsaved(_)) {
                 continue;
             }
-            if let Err(problem) = self.workspace.remove_copy(&part.copy) {
+            if let Err(problem) = self.workspace.remove_layer(&part.copy) {
                 self.log.event("warning", json!({ "message": problem })).map_err(broken)?;
             }
         }
@@ -233,9 +261,39 @@ impl Session {
         Ok(Outcome { text: reports.join("\n\n"), is_error: !finished })
     }
 
-    fn start_part(&self, part: &Part, instructions: &str, base: &Snapshot, budget: f64) -> Result<tokio::process::Child, String> {
+    /// How a layer can be mounted here, tried with the one for this part.
+    fn find_mount(&self, part: &Part, base: &Snapshot) -> Result<Mount, String> {
+        self.workspace.layer(base, &part.copy)?;
+        let mut args = vec!["check-layer".into(), base.commit.clone().into()];
+        args.extend(self.identity.0.map(|(uid, gid)| format!("--shell-user={uid}:{gid}").into()));
+        let mut problems = vec![];
+        for mount in [Mount::Own, Mount::Bubblewrap] {
+            let check = layer::command(mount, &self.workspace.root, &self.workspace.objects()?, &part.copy, &args)?;
+            match process::run(check, None, CHECK) {
+                Ok(run) if run.code == 0 => return Ok(mount),
+                Ok(run) => problems.push(run.stderr.trim().lines().last().unwrap_or("It failed.").to_string()),
+                Err(error) => problems.push(format!("{mount:?}: {error}")),
+            }
+        }
+        Err(problems.join(" "))
+    }
+
+    fn start_part(
+        &self,
+        part: &Part,
+        instructions: &str,
+        base: &Snapshot,
+        budget: f64,
+        mount: Option<Mount>,
+    ) -> Result<tokio::process::Child, String> {
+        let root = &self.workspace.root;
         // In the copy, the work so far is the starting commit. What differs from it is the part's own.
-        self.workspace.copy(&Snapshot { head: base.commit.clone(), ..base.clone() }, &part.copy)?;
+        match mount {
+            // The first one was already used to find out how to mount.
+            Some(_) if part.copy.exists() => {}
+            Some(_) => self.workspace.layer(base, &part.copy)?,
+            None => self.workspace.copy(&Snapshot { head: base.commit.clone(), ..base.clone() }, &part.copy)?,
+        }
         let task = format!(
             "Do this part of a larger task.\n\n# {}\n\n{instructions}\n\n# The complete task\n\nThis is here so that your part fits. Others do the rest, so change only what your part needs.\n\n{}",
             part.title,
@@ -243,13 +301,14 @@ impl Session {
         );
         // An agent that knows its own path uses it in instructions. Followed literally, they
         // would send every part to work in the main checkout instead of its copy.
-        let task = task.replace(&*self.workspace.root.to_string_lossy(), &part.copy.to_string_lossy());
+        // A layer is at the same path.
+        let task = if mount.is_some() { task } else { task.replace(&*root.to_string_lossy(), &part.copy.to_string_lossy()) };
         let spec = part.run_dir.with_extension("md");
         std::fs::write(&spec, task).map_err(|error| format!("Cannot write {}: {error}", spec.display()))?;
 
         let model = &self.agent.model;
-        let mut command = std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
-        command.arg("run").arg(&spec).arg("--run-dir").arg(&part.run_dir).arg("--part-of").arg(&self.workspace.root);
+        let mut command = std::process::Command::new("");
+        command.arg("run").arg(&spec).arg("--run-dir").arg(&part.run_dir).arg("--part-of").arg(root);
         command.args(["--model", &model.id]).args(model.pins.iter().flat_map(|pin| ["--provider", pin]));
         command.args(model.reasoning.iter().flat_map(|effort| ["--reasoning", effort]));
         command.args(self.stacks.iter().flat_map(|stack| ["--stack", stack]));
@@ -258,9 +317,18 @@ impl Session {
         if let Some((uid, gid)) = self.identity.0 {
             command.arg(format!("--shell-user={uid}:{gid}"));
         }
+        let args: Vec<_> = command.get_args().map(Into::into).collect();
+        let mut command = match mount {
+            Some(mount) => layer::command(mount, root, &self.workspace.objects()?, &part.copy, &args)?,
+            None => {
+                let mut command = std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+                command.args(&args).current_dir(&part.copy).env_remove("OPENROUTER_API_KEY");
+                command
+            }
+        };
         // Its events are in its own run folder. A signal from the terminal reaches only this process.
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        command.current_dir(&part.copy).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
         tokio::process::Command::from(command).kill_on_drop(true).spawn().map_err(|error| error.to_string())
     }
 
