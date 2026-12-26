@@ -18,6 +18,10 @@ pub struct Model {
     pub reasoning: Option<String>,
 }
 
+/// The most of a model's context window that a conversation uses. It is shortened at 80% of this.
+/// Every turn sends the whole conversation again, so a very long one is slow and expensive.
+const LARGEST_WINDOW: u64 = 250_000;
+
 /// What OpenRouter offers for that request.
 #[derive(Clone, Debug)]
 pub struct Offer {
@@ -75,7 +79,7 @@ impl Client {
         }
         let names = allowed.iter().filter_map(|endpoint| endpoint["provider_name"].as_str().map(String::from));
         Ok(Offer {
-            context: allowed.iter().filter_map(|endpoint| endpoint["context_length"].as_u64()).min().unwrap_or(0),
+            context: allowed.iter().filter_map(|endpoint| endpoint["context_length"].as_u64()).min().unwrap_or(0).min(LARGEST_WINDOW),
             providers: if model.pins.is_empty() { vec![] } else { names.collect() },
         })
     }
