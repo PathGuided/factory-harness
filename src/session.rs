@@ -453,7 +453,10 @@ impl Session {
             if pin_mismatch {
                 return end("provider-unavailable", reason);
             }
-            let wait = after.unwrap_or(Duration::from_secs(1 << attempt.min(6)));
+            // Some providers name the same short wait every time. After one such wait, the usual ones
+            // apply as well, so the attempts last for minutes and not for seconds.
+            let usual = Duration::from_secs(1 << attempt.min(6));
+            let wait = after.map_or(usual, |after| if attempt == 1 { after } else { after.max(usual) });
             if !retry || attempt >= MAX_ATTEMPTS || wait > MAX_RETRY_WAIT {
                 return Ok(Err(reason));
             }
