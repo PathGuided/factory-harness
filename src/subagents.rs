@@ -24,7 +24,6 @@ struct Part {
 /// What became of the files that a part changed.
 enum Work {
     Nothing,
-    Unreadable(String),
     Unsaved(PathBuf),
     /// This commit has them, but they were not merged.
     Left(String, String),
@@ -124,22 +123,25 @@ impl Session {
         let mut results = vec![];
         for (part, errors) in parts.iter().zip(ended) {
             let mut result = self.settle_part(part, errors.unwrap_or_default());
-            if result["resumable"] == false {
-                // The reported snapshot may be an earlier checkpoint. Keep the actual files,
-                // outside the path that resume cleans up after an interrupted run.
-                let recovered = part.copy.with_file_name(format!("{}-unsaved", part.number));
-                let path = if std::fs::rename(&part.copy, &recovered).is_ok() { &recovered } else { &part.copy };
-                if let Some(dir) = copies.take() {
-                    let _ = dir.keep();
-                }
-                result["outcome"] = json!("error");
-                result["reason"] = json!("The final files could not be saved.");
-                results.push((part, result, Work::Unsaved(path.clone())));
-                continue;
-            }
-            let work = match self.workspace.collect(&part.copy, &result, part.number) {
+            let collected = if result["resumable"] == false {
+                // The reported snapshot may be an earlier checkpoint.
+                Err("The final files could not be saved.".into())
+            } else {
+                self.workspace.collect(&part.copy, &result, part.number)
+            };
+            let work = match collected {
                 Ok(None) => Work::Nothing,
-                Err(problem) => Work::Unreadable(problem),
+                Err(problem) => {
+                    // Keep the actual files, outside the path that resume cleans up after an interrupted run.
+                    let recovered = part.copy.with_file_name(format!("{}-unsaved", part.number));
+                    let path = if std::fs::rename(&part.copy, &recovered).is_ok() { recovered } else { part.copy.clone() };
+                    if let Some(dir) = copies.take() {
+                        let _ = dir.keep();
+                    }
+                    result["outcome"] = json!("error");
+                    result["reason"] = json!(problem);
+                    Work::Unsaved(path)
+                }
                 Ok(Some(commit)) if result["outcome"] != "finished" => Work::Left(commit, "it did not finish".into()),
                 Ok(Some(commit)) => match self.workspace.merge(&base, &merged, &commit) {
                     Ok(Ok(both)) => {
@@ -171,7 +173,6 @@ impl Session {
             let changes = match (&work, &applied) {
                 (Work::Nothing, _) => "It changed no files.".into(),
                 (Work::Unsaved(path), _) => format!("Its changes were not merged. Recover the files in {}.", path.display()),
-                (Work::Unreadable(problem), _) => format!("Its changes could not be read: {problem}"),
                 (Work::Left(commit, why), _) => left(commit, why),
                 (Work::Merged(commit), Err(why)) => left(commit, why),
                 (Work::Merged(commit), Ok(())) => {
@@ -247,7 +248,8 @@ impl Session {
             Some(last) if last["type"] == "run_end" => last["result"].clone(),
             // It was killed, or it could not start.
             _ => json!({
-                "outcome": "error", "reason": errors.trim().lines().last().unwrap_or("It stopped without a result."),
+                // With a log, it had started to work, and its last changes may not be in a snapshot.
+                "resumable": events.is_empty(), "outcome": "error", "reason": errors.trim().lines().last().unwrap_or("It stopped without a result."),
                 "cost_usd": Saved::read(&events).map_or(0., |saved| saved.cost),
             }),
         };

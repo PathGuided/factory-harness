@@ -745,6 +745,20 @@ fn an_unsaved_subagent_keeps_its_files_without_merging_an_earlier_checkpoint() {
     assert!(told.contains("could not be saved") && told.contains("1-unsaved"), "{told}");
 }
 
+#[test]
+fn a_killed_subagent_keeps_its_files() {
+    let (_root, project, provider) = setup(vec![
+        delegate(&["first"]),
+        part("first", bash("echo late > late.txt; kill -9 $PPID")),
+        bash("cp ../run/subagents/1-unsaved/late.txt ."),
+        Reply::Text("Done."),
+    ]);
+    let (code, result) = project.run(&provider, &SUBAGENTS).end();
+    assert_eq!((code, project.read("checkout/late.txt").as_str()), (0, "late\n"), "{result}");
+    let told = provider.last_conversation();
+    assert!(told.contains("Recover the files in") && !told.contains("It changed no files"), "{told}");
+}
+
 // cargo test --test runs shell_user_subagents_with_a_private_run_parent -- --ignored
 #[test]
 #[ignore = "requires root on Linux"]
