@@ -371,7 +371,8 @@ impl Workspace {
         let mut tests = lines(&["ls-tree", "-r", "--name-only", start])?;
         // A new file can take the place of one that a test imports, such as `cart.js` beside `cart/index.js`.
         // Any other test with the name of a new file means another file.
-        let modules: HashSet<_> = tests.iter().flat_map(|path| Path::new(path).ancestors()).map(|path| path.with_extension("")).collect();
+        let mut modules: HashSet<_> = tests.iter().map(|path| Path::new(path).with_extension("")).collect();
+        modules.extend(tests.iter().flat_map(|path| Path::new(path).ancestors().skip(1)).map(PathBuf::from));
         changed.extend(added.into_iter().filter(|path| modules.contains(&Path::new(path).with_extension(""))));
         tests.retain(|path| tested(path).is_some());
 
@@ -586,7 +587,8 @@ mod tests {
             echo 'const prices_export = "exports or an export"; exports(prices)' > test/variable.test.js
             echo "import x from '../src/menu.aab'" > test/dots.test.ts
             echo "import x from '../src/unused.js'" > test/unchanged.test.js
-            mkdir -p src/payment; echo old > src/payment/index.js
+            mkdir -p src/payment src/refund.v2; echo old > src/payment/index.js; echo old > src/refund.v2/index.js
+            echo "require('../src/refund.v2')" > test/version.test.js
             echo "require('../src/payment')" > test/checkout.test.js
             echo "import x from './export'" > test/helper.js
             echo "import x from './export'" > test/deleted.test.js
@@ -598,7 +600,7 @@ mod tests {
             for n in 1 2 3; do echo "import x from './export'" > src/deep/more$n.test.ts; done
             git add .; git commit -qm start"#);
         run("for file in src/deep/export.mjs src/menu.a+b.ts src/list/index.ts app/shop/prices.py app/cart.ex app/stock/__init__.py .gitignore Makefile test/edited.test.js; do echo new > $file; done
-            echo new > src/payment.js; mkdir src/more; echo new > src/more/unused.js
+            echo new > src/payment.js; echo new > src/refund.v2.js; mkdir src/more; echo new > src/more/unused.js
             rm test/deleted.test.js; echo \"import x from './export'\" > test/added.test.js");
         let workspace = Workspace::open(root.path(), Identity(None), "id").unwrap();
         let start = workspace.head().unwrap();
@@ -624,6 +626,7 @@ mod tests {
             "test/test_module.py",
             "test/test_package.py",
             "test/test_total.py",
+            "test/version.test.js",
         ];
         assert_eq!(found, expected);
         let same = workspace.git(&["rev-parse", "HEAD^{tree}"]).unwrap();
