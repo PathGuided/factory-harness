@@ -166,7 +166,7 @@ pub struct Session {
     /// Time spent waiting for decisions, which the time limit leaves out.
     pub waited: Duration,
     pub background: Vec<Group>,
-    /// Commands of the agent and its reviewers that were killed at their time limit, which is in seconds.
+    /// The last five commands of the agent and its reviewers that were killed at their time limit, which is in seconds.
     /// A resumed run starts without them, so a reviewer may wait for one again.
     pub killed: Vec<(String, u64)>,
     pub report: String,
@@ -685,6 +685,10 @@ impl Session {
             if run.timed_out {
                 self.killed.retain(|(command, _)| *command != script);
                 self.killed.push((script, timeout));
+                // A reviewer is told about the last five only.
+                if self.killed.len() > 5 {
+                    self.killed.remove(0);
+                }
             }
             self.background.extend(run.background);
             self.background.retain(Group::alive);
@@ -1149,7 +1153,7 @@ fn killed_note(killed: &[(String, u64)]) -> String {
     if killed.is_empty() {
         return String::new();
     }
-    let commands = killed.iter().rev().take(5).map(|(command, seconds)| {
+    let commands = killed.iter().rev().map(|(command, seconds)| {
         let command: String = command.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
         format!("- after {seconds} s: {command}\n")
     });
