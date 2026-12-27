@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - The offline demo stopped with an error at the first reminder from Modulator, since 0.2.0. The program itself was not affected.
+- With `--test-command`, an abort, a signal or the time limit took effect only after the search for the existing tests, which can take long on a large change. Now it ends the search.
 
 ## [0.3.0] - 2026-12-27
 
