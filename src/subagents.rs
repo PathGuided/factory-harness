@@ -6,7 +6,7 @@ use crate::process;
 use crate::saved::{self, Saved};
 use crate::session::{broken, Session, Stop};
 use crate::tools::{failed, Outcome};
-use crate::workspace::{Conflict, Snapshot};
+use crate::workspace::{Conflict, Snapshot, Workspace};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -325,6 +325,7 @@ impl Session {
             None => {
                 let mut command = std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
                 command.args(&args).current_dir(&part.copy).env_remove("OPENROUTER_API_KEY");
+                Workspace::python_path(&mut command, &part.copy);
                 command
             }
         };

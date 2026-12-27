@@ -318,6 +318,21 @@ impl Workspace {
         command
     }
 
+    /// Put the copy's own folders first on `PYTHONPATH` when its virtual environment has an editable
+    /// install (see `editable_copy_paths`). Layers need nothing: there, the checkout's path is the copy.
+    pub fn python_path(command: &mut Command, copy: &Path) {
+        let paths = editable_copy_paths(copy);
+        if paths.is_empty() {
+            return;
+        }
+        let inherited = command.get_envs().find(|(name, _)| *name == "PYTHONPATH").map(|(_, value)| value.map(ToOwned::to_owned));
+        let inherited = inherited.unwrap_or_else(|| std::env::var_os("PYTHONPATH"));
+        let joined = std::env::join_paths(paths.into_iter().chain(inherited.iter().flat_map(std::env::split_paths)));
+        if let Ok(joined) = joined {
+            command.env("PYTHONPATH", joined);
+        }
+    }
+
     pub fn objects(&self) -> Result<PathBuf, String> {
         self.git(&["rev-parse", "--path-format=absolute", "--git-path", "objects"]).map(PathBuf::from)
     }
@@ -555,9 +570,82 @@ impl Workspace {
     }
 }
 
+/// Folders of `copy` that its copied virtual environment's editable installs name. The `.pth` files of
+/// an editable install name folders of the checkout the environment was created in, so Python in the
+/// copy would import the checkout's code. The top folder is left out: `PYTHONPATH` precedes the
+/// standard library, so a project file there could hide one of its modules, and Python already starts
+/// in that folder.
+pub fn editable_copy_paths(copy: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for venv in [".venv", "venv"] {
+        let dir = copy.join(venv);
+        let Ok(activate) = std::fs::read_to_string(dir.join("bin/activate")) else { continue };
+        let created = activate.lines().find_map(|line| {
+            let value = line.trim().strip_prefix("export ").unwrap_or(line.trim()).strip_prefix("VIRTUAL_ENV=")?;
+            let quote = value.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+            value[1..].strip_suffix(quote).map(PathBuf::from)
+        });
+        let Some(origin) = created.filter(|created| created.is_absolute()).and_then(|created| created.parent().map(Path::to_path_buf))
+        else {
+            continue;
+        };
+        if origin == copy {
+            continue;
+        }
+        let Ok(versions) = std::fs::read_dir(dir.join("lib")) else { continue };
+        for site in versions.flatten().map(|version| version.path().join("site-packages")) {
+            let Ok(entries) = std::fs::read_dir(&site) else { continue };
+            for entry in entries.flatten().filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pth")) {
+                let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+                for line in text.lines().map(str::trim).filter(|line| line.starts_with('/')) {
+                    let Ok(inside) = Path::new(line).strip_prefix(&origin) else { continue };
+                    if inside.as_os_str().is_empty() || inside.components().any(|part| part == std::path::Component::ParentDir) {
+                        continue;
+                    }
+                    let mapped = copy.join(inside);
+                    if mapped.exists() && !paths.contains(&mapped) {
+                        paths.push(mapped);
+                    }
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // cargo test editable_python_installs
+    #[test]
+    fn editable_python_installs_in_a_copied_venv_lead_to_the_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let (checkout, copy) = (root.path().join("checkout"), root.path().join("copy"));
+        let site = copy.join(".venv/lib/python3.12/site-packages");
+        for dir in [copy.join("src"), copy.join("packages/two/src"), copy.join(".venv/bin"), site.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            copy.join(".venv/bin/activate"),
+            format!("VIRTUAL_ENV='{}'\nexport VIRTUAL_ENV\n", checkout.join(".venv").display()),
+        )
+        .unwrap();
+        std::fs::write(site.join("_editable_impl_one.pth"), format!("{}\n", checkout.join("src").display())).unwrap();
+        // The top folder, a folder missing from the copy and a path outside the checkout are not named.
+        let other = [checkout.join("packages/two/src"), checkout.clone(), checkout.join("gone"), root.path().join("elsewhere")];
+        let other: Vec<_> = other.iter().map(|path| path.display().to_string()).chain(["import _virtualenv".into()]).collect();
+        std::fs::write(site.join("_editable_impl_two.pth"), other.join("\n")).unwrap();
+
+        let mut command = Command::new("true");
+        command.env("PYTHONPATH", "/kept");
+        Workspace::python_path(&mut command, &copy);
+        let set = command.get_envs().find(|(name, _)| *name == "PYTHONPATH").and_then(|(_, value)| value).unwrap();
+        let set: Vec<_> = std::env::split_paths(set).collect();
+        assert_eq!(set, [copy.join("packages/two/src"), copy.join("src"), PathBuf::from("/kept")]);
+        assert!(editable_copy_paths(&root.path().join("no-venv")).is_empty());
+    }
 
     #[test]
     fn tests_around_a_change_name_a_changed_file() {

@@ -7,7 +7,7 @@ use crate::process;
 use crate::session::{broken, Session, Stop};
 use crate::subagents::{move_path, Order, Part};
 use crate::tools;
-use crate::workspace::Snapshot;
+use crate::workspace::{Snapshot, Workspace};
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -451,6 +451,7 @@ impl Session {
             None => {
                 let mut command = self.identity.command("bash");
                 command.args(args).current_dir(copy);
+                Workspace::python_path(&mut command, copy);
                 command
             }
         };
