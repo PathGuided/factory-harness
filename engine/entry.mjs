@@ -5,6 +5,7 @@ import { changedFiles, compact, compactAt, isTooLong, noteRequest } from '@modul
 import { REVIEW_PROMPT, splitReport } from '@modulator/src/harness/review.mjs';
 import { parseSession } from '@modulator/src/harness/saved-session.mjs';
 import { listFindings } from '@modulator/src/adapters/pi/isolated-review.mjs';
+import { REMINDER_MESSAGE_TYPE } from '@modulator/src/adapters/pi/pi-hooks.mjs';
 import { captureGitObservation } from '@modulator/src/adapters/pi/observations.mjs';
 import { reviewFinishFields } from '@modulator/src/adapters/pi/spawn-review.mjs';
 import {
@@ -23,6 +24,7 @@ let answerReview = null;
 let lastReview = null;
 let deliveries = [];
 let warnings = [];
+let reminder = null;
 
 const signal = () => new AbortController().signal;
 
@@ -50,6 +52,7 @@ export async function start({ saved, tools, ...options }) {
     saved: saved ? parseSession({ version: 1, ...saved }, tools) : null,
     onDelivery: (event, actions, outcomes) => deliveries.push({ event: event.type, actions, outcomes }),
     onWarning: warning => warnings.push(String(warning)),
+    onUserSteer: (text, { call_ids: calls }) => { reminder = { text, calls }; },
   });
   return {
     startText: session.startText, unrestoredChecks: session.unrestoredChecks, limits: session.parentLimits,
@@ -58,7 +61,12 @@ export async function start({ saved, tools, ...options }) {
 }
 
 export async function turnStart() { await session.controller.onTurnStart(); }
-export async function turnEnd() { session.controller.onTurnEnd(); }
+/** Returns Modulator's reminders about the tool calls of this turn as `{ text, calls }`, or null. */
+export async function turnEnd() {
+  reminder = null;
+  session.controller.onTurnEnd();
+  return reminder;
+}
 export async function messageEnd(message) { session.controller.onMessageEnd({ message }); }
 
 /** Modulator can change `input` in place, so return it. */
@@ -172,7 +180,9 @@ export async function shorten({ messages, window, note, cwd, startCommit }) {
   const decisions = messages.flatMap(message => message.role === 'assistant'
     ? message.content.filter(block => block.type === 'toolCall' && block.name === 'request_decision') : []);
   for (const call of decisions) call.name = 'ask';
-  const result = compact(messages, { window, role, note, changed: changedFiles(cwd, startCommit) });
+  const reminders = new WeakMap(messages.filter(message => message.reminderCalls)
+    .map(message => [message, { call_ids: message.reminderCalls }]));
+  const result = compact(messages, { window, role, note, reminders, changed: changedFiles(cwd, startCommit) });
   for (const call of decisions) call.name = 'request_decision';
   if (!result) return null;
   // The most recent results may have been cut to a per-tool allowance.
@@ -185,7 +195,9 @@ export async function shorten({ messages, window, note, cwd, startCommit }) {
       message.content = answers.get(message.toolCallId);
     }
   }
-  const entries = list => () => list.map(message => ({ type: 'message', message }));
+  const entries = list => () => list.map(message => reminders.has(message)
+    ? { type: 'custom_message', customType: REMINDER_MESSAGE_TYPE, details: reminders.get(message), message }
+    : { type: 'message', message });
   // Rules may repeat the reminders that are gone.
   session.controller.onSessionCompact({}, {
     sessionManager: { getEntries: entries(messages), buildContextEntries: entries(result.messages) },

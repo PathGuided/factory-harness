@@ -251,6 +251,32 @@ fn print(text: &str) -> Reply {
 }
 
 #[test]
+fn a_reminder_is_a_message_of_its_own_and_can_come_back_after_it_was_shortened_away() {
+    let root = tempfile::tempdir().unwrap();
+    let project = Project::new(root.path());
+    let script = vec![
+        edit(),
+        print("FIRST"),
+        print("SECOND"),
+        print("THIRD"),
+        print("FOURTH"),
+        Reply::Text("Decision: keep the file name."),
+        bash("true"),
+        Reply::Text("Changed the greeting."),
+    ];
+    let provider = Provider::with_window(script, 12_000);
+    let (code, result) = project.run(&provider, &[]).end();
+    assert_eq!(code, 0, "{result}");
+
+    let last: Vec<_> = provider.requests().iter().map(|request| request["messages"].as_array().unwrap().last().unwrap().clone()).collect();
+    let reminded: Vec<_> =
+        (0..last.len()).filter(|at| text(&last[*at]).starts_with("[Modulator] You have been making one tool call")).collect();
+    // This rule waits six turns before it repeats itself, unless the model lost the reminder.
+    assert_eq!(reminded, [4, 7], "{last:?}");
+    assert_eq!(last[4]["role"], "user");
+}
+
+#[test]
 fn a_run_that_outgrows_the_window_is_shortened_and_resumes_as_the_model_saw_it() {
     let root = tempfile::tempdir().unwrap();
     let project = Project::new(root.path());

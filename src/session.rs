@@ -281,7 +281,15 @@ impl Session {
         } else {
             self.try_finish(&reply).await?;
         }
-        self.engine("turnEnd", json!(null))?;
+        let reminder = self.engine("turnEnd", json!(null))?;
+        if !reminder.is_null() {
+            // Not in a tool result, so that the model can tell guidance from output.
+            let content = json!([{ "type": "text", "text": reminder["text"] }]);
+            self.message(
+                json!({ "role": "user", "content": content, "timestamp": now_ms(), "reminderCalls": reminder["calls"] }),
+                json!({}),
+            )?;
+        }
         if self.agent.review.is_none() {
             self.save_files();
         }
