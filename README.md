@@ -166,7 +166,7 @@ This `Containerfile` is for a Node.js project:
 
 ```dockerfile
 FROM docker.io/library/rust:1-bookworm AS build
-RUN cargo install --locked --git https://github.com/PathGuided/factory-harness --tag v0.2.0
+RUN cargo install --locked --git https://github.com/PathGuided/factory-harness --tag v0.3.0
 
 FROM docker.io/library/node:24-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*

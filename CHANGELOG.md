@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
 ### Added
 - With `--test-command <command>`, the harness runs the existing test files that name a changed file. The run does not finish while one fails that passed on the starting commit. Off by default. The result has `existing_tests`.
 
