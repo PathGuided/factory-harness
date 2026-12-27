@@ -338,10 +338,12 @@ impl Project {
 }
 
 fn binary() -> PathBuf {
-    // An example runs from target/<profile>/examples, next to the binary's folder.
-    option_env!("CARGO_BIN_EXE_factory-harness")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("factory-harness"))
+    // An example, or its test, runs from a folder somewhere below that of the binary.
+    option_env!("CARGO_BIN_EXE_factory-harness").map(PathBuf::from).unwrap_or_else(|| {
+        let example = std::env::current_exe().unwrap();
+        let binary = example.ancestors().map(|folder| folder.join("factory-harness")).find(|path| path.is_file());
+        binary.expect("run `cargo build` first")
+    })
 }
 
 /// A harness process, its events and its command input.
