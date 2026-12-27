@@ -281,6 +281,14 @@ impl Session {
         } else {
             self.try_finish(&reply).await?;
         }
+        self.end_turn()?;
+        if self.agent.review.is_none() {
+            self.save_files();
+        }
+        Ok(())
+    }
+
+    fn end_turn(&mut self) -> Result<(), Stop> {
         let reminder = self.engine("turnEnd", json!(null))?;
         if !reminder.is_null() {
             // Not in a tool result, so that the model can tell guidance from output.
@@ -289,9 +297,6 @@ impl Session {
                 json!({ "role": "user", "content": content, "timestamp": now_ms(), "reminderCalls": reminder["calls"] }),
                 json!({}),
             )?;
-        }
-        if self.agent.review.is_none() {
-            self.save_files();
         }
         Ok(())
     }
@@ -723,6 +728,7 @@ impl Session {
     /// Give every call of an interrupted reply a result, as the API requires.
     fn close_calls(&mut self, why: &str) -> Result<(), Stop> {
         let Some(last) = self.agent.messages.iter().rposition(|message| message["role"] == "assistant") else { return Ok(()) };
+        let mut interrupted = false;
         for call in calls(&self.agent.messages[last]) {
             if self.agent.messages[last + 1..].iter().any(|message| message["toolCallId"] == call["id"]) {
                 continue;
@@ -734,6 +740,11 @@ impl Session {
                 "This call may have run partly or not at all. Check the current state before you repeat it."
             };
             self.result(&call, json!([{ "type": "text", "text": format!("{why} {state}") }]), true, None)?;
+            interrupted = true;
+        }
+        if interrupted {
+            // Deliver advice from completed calls before the operator redirects the agent.
+            self.end_turn()?;
         }
         Ok(())
     }
