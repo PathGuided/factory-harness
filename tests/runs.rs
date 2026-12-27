@@ -178,6 +178,29 @@ fn an_operator_interrupts_steers_and_queues_work() {
 }
 
 #[test]
+fn an_interrupted_batch_delivers_its_reminder_before_the_operator_message() {
+    let batch = Reply::Calls(vec![
+        ("edit", json!({ "path": "greeting.txt", "edits": [{ "oldText": "missing", "newText": "goodbye" }] })),
+        ("bash", json!({ "command": "sleep 60" })),
+    ]);
+    let (_root, project, provider) = setup(vec![batch, edit(), Reply::Text("Changed the greeting.")]);
+    let mut run = project.run(&provider, &[]);
+    run.until(|event| event["type"] == "tool_start" && event["tool"] == "bash");
+    run.send(json!({ "type": "abort", "id": "a", "message": "Retry the edit." }));
+    let (code, result) = run.end();
+    assert_eq!(code, 0, "{result}");
+
+    let requests = provider.requests();
+    let next = requests[1]["messages"].as_array().unwrap();
+    let [stopped, reminder, redirect] = next.last_chunk::<3>().unwrap();
+    assert!(text(stopped).contains("Stopped by the operator."), "{stopped}");
+    assert!(text(reminder).starts_with("[Modulator]"), "{reminder}");
+    assert_eq!(text(redirect), "[operator] Retry the edit.");
+    let reminders: Vec<_> = run.seen.iter().filter_map(|event| event["message"].get("reminderCalls")).collect();
+    assert_eq!(reminders, [&json!(["call-0"])]);
+}
+
+#[test]
 fn an_abort_without_a_message_ends_a_run_that_can_resume() {
     let (_root, project, provider) = setup(vec![edit(), Reply::Hang, Reply::Text("Changed the greeting.")]);
     let mut run = project.run(&provider, &[]);
@@ -248,6 +271,32 @@ fn commands_and_their_children_stop_on_time() {
 
 fn print(text: &str) -> Reply {
     bash(&format!("printf '{text}'; head -c 7000 /dev/zero | tr '\\0' x"))
+}
+
+#[test]
+fn a_reminder_is_a_message_of_its_own_and_can_come_back_after_it_was_shortened_away() {
+    let root = tempfile::tempdir().unwrap();
+    let project = Project::new(root.path());
+    let script = vec![
+        edit(),
+        print("FIRST"),
+        print("SECOND"),
+        print("THIRD"),
+        print("FOURTH"),
+        Reply::Text("Decision: keep the file name."),
+        bash("true"),
+        Reply::Text("Changed the greeting."),
+    ];
+    let provider = Provider::with_window(script, 12_000);
+    let (code, result) = project.run(&provider, &[]).end();
+    assert_eq!(code, 0, "{result}");
+
+    let last: Vec<_> = provider.requests().iter().map(|request| request["messages"].as_array().unwrap().last().unwrap().clone()).collect();
+    let reminded: Vec<_> =
+        (0..last.len()).filter(|at| text(&last[*at]).starts_with("[Modulator] You have been making one tool call")).collect();
+    // This rule waits six turns before it repeats itself, unless the model lost the reminder.
+    assert_eq!(reminded, [4, 7], "{last:?}");
+    assert_eq!(last[4]["role"], "user");
 }
 
 #[test]

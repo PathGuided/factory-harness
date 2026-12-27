@@ -13236,6 +13236,77 @@ function formatSecondLookMessage({ model, mode, picks }) {
 
 // @modulator/src/adapters/pi/spawn-review.mjs
 import { fileURLToPath as fileURLToPath3 } from "node:url";
+
+// @modulator/src/config/model-family.mjs
+var PROVIDER_FAMILIES = Object.freeze({
+  anthropic: "Claude",
+  openai: "GPT",
+  "openai-codex": "GPT",
+  google: "Gemini",
+  deepseek: "DeepSeek",
+  moonshotai: "Kimi",
+  "moonshotai-cn": "Kimi",
+  "kimi-coding": "Kimi",
+  zai: "GLM",
+  "zai-coding-cn": "GLM",
+  "qwen-token-plan": "Qwen",
+  mistral: "Mistral",
+  minimax: "MiniMax",
+  "minimax-cn": "MiniMax",
+  xai: "Grok",
+  meta: "Meta",
+  xiaomi: "MiMo"
+});
+
+// @modulator/src/config/family-policy.mjs
+var OFF_VALUES = new Set(["0", "false", "no", "off", "disable", "disabled"]);
+var ON_VALUES = new Set(["1", "true", "yes", "on", "enable", "enabled"]);
+var THINKING_LEVELS = Object.freeze(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+var WORKLOADS = Object.freeze(["build", "review", "witness", "second_look", "repair"]);
+var WORKLOAD_ENV_VARS = Object.freeze({
+  build: ["PI_MODULATOR_BUILD_THINKING", "MODULATOR_BUILD_THINKING"],
+  review: ["PI_MODULATOR_REVIEW_THINKING", "MODULATOR_REVIEW_THINKING"],
+  witness: ["PI_MODULATOR_WITNESS_THINKING", "MODULATOR_WITNESS_THINKING"],
+  second_look: ["PI_MODULATOR_SECOND_LOOK_THINKING", "MODULATOR_SECOND_LOOK_THINKING"],
+  repair: ["PI_MODULATOR_REPAIR_THINKING", "MODULATOR_REPAIR_THINKING"]
+});
+var DEFAULT_FAMILY_POLICIES = Object.freeze([]);
+var DEFAULT_WORKLOAD_THINKING_POLICIES = Object.freeze([
+  {
+    id: "deepseek-review-min-low",
+    families: ["DeepSeek"],
+    workloads: ["review", "second_look"],
+    min: "low",
+    summary: "Keep DeepSeek isolated review and second-look reasoning at least low.",
+    evidence: "PR #445 (12/12 at low vs 1/12 at none) & PR #448 (18/18 at low vs 2/18 at none)"
+  },
+  {
+    id: "deepseek-build-min-low",
+    families: ["DeepSeek"],
+    workloads: ["build"],
+    min: "low",
+    summary: "Keep DeepSeek build reasoning at least low to avoid no-thinking turn churn and pass-rate drops.",
+    evidence: "M39 6-repo Pi build curve on deepseek-v4.1-flash-1214 (low 4/6, $0.0691/pass, 33.7 turns vs off 3/6, $0.1169/pass, 110.0 turns; high 4/6, $0.0847/pass)"
+  },
+  {
+    id: "hy-review-min-low",
+    families: ["Hy"],
+    workloads: ["review", "second_look"],
+    min: "low",
+    summary: "Keep Hy isolated review and second-look reasoning at least low.",
+    evidence: "PR #445 (11/12 at low vs 5/12 at none) & PR #448 (18/18 at low vs 3/18 at none)"
+  },
+  {
+    id: "hy-build-min-high",
+    families: ["Hy"],
+    workloads: ["build"],
+    min: "high",
+    summary: "Keep Hy build reasoning at least high so default medium/low settings do not clamp into low.",
+    evidence: "M36 6-repo Pi build curve on hy4.1-flash (high 4/6 & 76/78 checks vs low 1/6 & 69/78, off 2/6 & 70/78)"
+  }
+]);
+
+// @modulator/src/adapters/pi/spawn-review.mjs
 var extension = fileURLToPath3(new URL("../../../extensions/modulator.ts", import.meta.url));
 function mapReviewFindingSeverity(finding) {
   if (finding?.actionable === false)
@@ -13805,10 +13876,23 @@ function describeUnresolvedChecks(gaps, revision) {
   };
 }
 
+// @modulator/src/adapters/reminder-format.mjs
+function formatModulatorNotes(notes) {
+  const list = Array.isArray(notes) ? notes : [notes];
+  return list.filter((text) => typeof text === "string" && text.length > 0).map((text) => {
+    const quoted = text.replace(/\r\n|[\r\n\u2028\u2029]/g, `
+> `);
+    return /^\[modulator\b/i.test(quoted.trimStart()) ? quoted : `[Modulator] ${quoted}`;
+  }).join(`
+
+`);
+}
+
 // @modulator/src/adapters/pi/pi-hooks.mjs
 var RE_SESSION_ID2 = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 var RE_PHASE2 = /^[a-z0-9][a-z0-9._:-]{0,63}$/;
 var CUT_OFF_ENTRY = "modulator-cut-off-reply";
+var REMINDER_MESSAGE_TYPE = "modulator-reminder";
 var MAX_CUT_OFF_CONTINUATIONS = 2;
 var RE_COMMAND_TIMED_OUT = /(?:^|\n)Command timed out after [\d.]+ seconds(?:\. The shell exited with code [^\n]*)?$/;
 var START_MESSAGE_TYPE = "modulator-start";
@@ -13818,7 +13902,12 @@ function startMessages(entries2 = []) {
 function reminderCarriers(entries2) {
   return new Set([
     ...startMessages(entries2).map(({ role }) => `start:${role}`),
-    ...entries2.flatMap(({ type, message }) => type === "message" && message.role === "toolResult" ? [`call:${boundedCallId(message.toolCallId)}`] : [])
+    ...entries2.flatMap(({ type, customType, details, message }) => {
+      if (type === "custom_message" && customType === REMINDER_MESSAGE_TYPE && Array.isArray(details?.call_ids)) {
+        return details.call_ids.map((id) => `steer:${boundedCallId(id)}`);
+      }
+      return type === "message" && message.role === "toolResult" ? [`call:${boundedCallId(message.toolCallId)}`] : [];
+    })
   ]);
 }
 function boundedCallId(id) {
@@ -13965,6 +14054,7 @@ function createPiHookController({
   onEvent = null,
   onDelivery = null,
   onFinishResult = null,
+  onUserSteer = null,
   rejectionHelp = 'Call modulator_complete_build with rejected_findings. For a requirement conflict, use { "finding": <number>, "requirement": "<exact words from the spec or the user>" }. For a factual error, use { "finding": <number>, "evidence": "<path>:<line>: <exact source text, 8+ characters>" }. The user must verify your interpretation.',
   fixHelp = "If you had several findings to answer, list the numbers of the ones you fixed in fixed_findings when you call modulator_complete_build.",
   secondLookRunner = null,
@@ -14007,6 +14097,7 @@ function createPiHookController({
   let turnCallIndex = 0;
   let plannedTurnCallCount = 1;
   let pendingTurnTailMessages = [];
+  let pendingUserSteerMessages = [];
   let systemPromptRules = new Map;
   let inheritedStart = null;
   let startedRoles = new Set;
@@ -14426,7 +14517,8 @@ function createPiHookController({
     const lost = engine.getRecords().filter(({ session_id, role: from, opportunity, delivery }) => {
       if (session_id !== sessionId || opportunity.action_type !== "tell" || delivery.prompt_position === "start_prefix" || !["proposed", "delivered"].includes(delivery.status))
         return false;
-      return isLost(opportunity.event_type === "start" ? `start:${from}` : `call:${opportunity.call_id}`);
+      const callCarrier = typeof onUserSteer === "function" ? `steer:${opportunity.call_id}` : `call:${opportunity.call_id}`;
+      return isLost(opportunity.event_type === "start" ? `start:${from}` : callCarrier);
     });
     const seqs = lost.map(({ opportunity }) => opportunity.seq);
     if (inheritedStart && isLost(`start:${inheritedStart.role}`))
@@ -14630,6 +14722,14 @@ function createPiHookController({
   }
   function onTurnEnd() {
     plannedTurnCallCount = 1;
+    if (pendingUserSteerMessages.length > 0 && adapter.getMode() === "active" && typeof onUserSteer === "function") {
+      const queued = pendingUserSteerMessages.splice(0);
+      const content = formatModulatorNotes(queued.map((item) => item.text));
+      const callIds = [...new Set(queued.map((item) => item.callId).filter(Boolean))];
+      onUserSteer(content, { call_ids: callIds });
+    } else {
+      pendingUserSteerMessages.length = 0;
+    }
   }
   function blockCall(call, reason) {
     const { call_id, tool, call_index, turn_call_count } = call;
@@ -14863,13 +14963,20 @@ function createPiHookController({
     const pendingCallNotes = settleTells(callId);
     const allNotes = [...pendingCallNotes, ...deliveryCtx.appendedToolNotes];
     const wasTransformed = Boolean(deliveryCtx.toolResult?.transformed);
-    if (!wasTransformed && allNotes.length === 0) {
+    const deliverViaSteer = typeof onUserSteer === "function";
+    const toolNotes = deliverViaSteer ? [] : allNotes;
+    if (deliverViaSteer && allNotes.length > 0) {
+      for (const text of allNotes) {
+        pendingUserSteerMessages.push({ text, callId });
+      }
+    }
+    if (!wasTransformed && toolNotes.length === 0) {
       return;
     }
     const baseContent = wasTransformed ? deliveryCtx.toolResult.content : originalContent;
     const finalContent = [
       ...baseContent,
-      ...allNotes.map((text) => ({ type: "text", text }))
+      ...toolNotes.map((text) => ({ type: "text", text }))
     ];
     const existingDetails = event.details && typeof event.details === "object" ? { ...event.details } : {};
     if (deliveryCtx.toolResult?.storedArtifactPath) {
@@ -15535,6 +15642,7 @@ Then give your complete verdict again: call modulator_complete_review, or reply 
     pi.on("session_shutdown", () => {
       abandonPending("Session ended before delivery");
       endExtraChecks();
+      pendingUserSteerMessages.length = 0;
       openCalls.clear();
       started = false;
     });
@@ -22887,6 +22995,7 @@ async function startModulator({
   reviewRunner,
   onDelivery,
   onWarning,
+  onUserSteer = null,
   fileTools = false,
   saved = null,
   selfReview = true,
@@ -22940,6 +23049,7 @@ async function startModulator({
     reviewDepth,
     onDelivery,
     onWarning,
+    onUserSteer,
     retainEvents: false,
     fixHelp: null,
     rejectionHelp: 'Write one line per rejection in your final reply. For a requirement conflict use Rejected <number>: "<exact words from the task>". For a factual error use Rejected <number> evidence: <path>:<line>: <exact source text, 8+ characters>. The user must verify your interpretation.',
@@ -23078,10 +23188,10 @@ function describeResult(result) {
   return output ? `${state}:
 ${output}` : state;
 }
-function stepsOf(messages) {
+function stepsOf(messages, reminders) {
   const results = new Map(messages.filter(({ role }) => role === "toolResult").map((message) => [message.toolCallId, message]));
   return messages.flatMap((message) => {
-    if (message.role === "toolResult")
+    if (message.role === "toolResult" || reminders?.has(message))
       return [];
     if (isRecord(message))
       return blocksOf(message).slice(1, -1).map(({ text }) => text);
@@ -23129,7 +23239,7 @@ function cutResults(messages, max) {
   const cut = (block) => block.type === "text" && block.text.length > share ? { ...block, text: cutMiddle(block.text, share - 100) } : block;
   return messages.map((message) => message.role !== "toolResult" || sizeOf(message) <= share ? message : { ...message, content: message.content.map(cut) });
 }
-function compact(messages, { window, role = "build", note = "", changed = null }) {
+function compact(messages, { window, role = "build", note = "", changed = null, reminders }) {
   const chars = (window || ASSUMED_WINDOW) * CHARS_PER_TOKEN;
   const replies = messages.flatMap(({ role: from }, index) => from === "assistant" ? [index] : []);
   if (!replies.length)
@@ -23142,7 +23252,7 @@ function compact(messages, { window, role = "build", note = "", changed = null }
   const shortened = recent.some((message, index) => message !== messages[cut + index]);
   if (old.every(isRecord) && !shortened)
     return null;
-  const all = stepsOf(old);
+  const all = stepsOf(old, reminders);
   if (note.trim())
     all.push(`[you] Note before the steps above were shortened:
 ${note.trim()}`);
@@ -23201,6 +23311,29 @@ var isObject = (value) => value !== null && typeof value === "object" && !Array.
 var isText = (value) => typeof value === "string";
 var pick = (from, keys, accepts) => Object.fromEntries(keys.filter((key) => accepts(from?.[key])).map((key) => [key, from[key]]));
 var callsOf = (message) => message.role === "assistant" ? message.content.filter((block) => block.type === "toolCall") : [];
+function reminderKey(message, previous) {
+  if (message.role !== "user" || previous?.role !== "toolResult" || !Array.isArray(message.content))
+    return null;
+  return sha256Prefixed(JSON.stringify([previous.toolCallId, message.timestamp, message.content]));
+}
+function readReminderCalls(messages, saved) {
+  const reminders = {};
+  if (!isObject(saved))
+    return reminders;
+  for (const [index, message] of messages.entries()) {
+    const key = reminderKey(message, messages[index - 1]);
+    if (!key || !Array.isArray(saved[key]))
+      continue;
+    const batch = new Set;
+    for (let i = index - 1;messages[i]?.role === "toolResult"; i--) {
+      batch.add(boundedCallId(messages[i].toolCallId));
+    }
+    const ids = saved[key].filter((id) => batch.has(id));
+    if (ids.length)
+      reminders[key] = ids;
+  }
+  return reminders;
+}
 var BLOCKS = {
   text: { roles: ["user", "assistant", "toolResult"], required: ["text"], optional: ["textSignature"] },
   image: { roles: ["user", "toolResult"], required: ["data", "mimeType"], optional: [] },
@@ -23410,6 +23543,7 @@ function parseSession(session, tools2) {
     throw new Error('"startCommit" must be the full ID of the commit where the session started.');
   }
   const messages = readMessages(session.messages, tools2);
+  const reminderCalls = readReminderCalls(messages, session.reminderCalls);
   const [{ content }] = messages;
   const task = isText(session.task) ? session.task : isText(content) ? content : content.filter((block) => block.type === "text").map((block) => block.text).join(`
 `);
@@ -23425,6 +23559,7 @@ function parseSession(session, tools2) {
     task,
     messages,
     observed,
+    ...Object.keys(reminderCalls).length && { reminderCalls },
     ...compactedTurns && { compactedTurns },
     ...observed ? readEvents(session.events, messages, compactedTurns) : eventsFromMessages(messages)
   };
@@ -23548,6 +23683,7 @@ var answerReview = null;
 var lastReview = null;
 var deliveries = [];
 var warnings = [];
+var reminder = null;
 var signal = () => new AbortController().signal;
 async function start({ saved, tools: tools2, ...options }) {
   ({ role, sessionId } = options);
@@ -23575,7 +23711,10 @@ async function start({ saved, tools: tools2, ...options }) {
     ...options,
     saved: saved ? parseSession({ version: 1, ...saved }, tools2) : null,
     onDelivery: (event, actions, outcomes) => deliveries.push({ event: event.type, actions, outcomes }),
-    onWarning: (warning) => warnings.push(String(warning))
+    onWarning: (warning) => warnings.push(String(warning)),
+    onUserSteer: (text, { call_ids: calls }) => {
+      reminder = { text, calls };
+    }
   });
   return {
     startText: session.startText,
@@ -23589,7 +23728,9 @@ async function turnStart() {
   await session.controller.onTurnStart();
 }
 async function turnEnd() {
+  reminder = null;
   session.controller.onTurnEnd();
+  return reminder;
 }
 async function messageEnd(message) {
   session.controller.onMessageEnd({ message });
@@ -23691,7 +23832,8 @@ async function shorten({ messages, window, note, cwd, startCommit }) {
   const decisions = messages.flatMap((message) => message.role === "assistant" ? message.content.filter((block) => block.type === "toolCall" && block.name === "request_decision") : []);
   for (const call of decisions)
     call.name = "ask";
-  const result = compact(messages, { window, role, note, changed: changedFiles(cwd, startCommit) });
+  const reminders = new WeakMap(messages.filter((message) => message.reminderCalls).map((message) => [message, { call_ids: message.reminderCalls }]));
+  const result = compact(messages, { window, role, note, reminders, changed: changedFiles(cwd, startCommit) });
   for (const call of decisions)
     call.name = "request_decision";
   if (!result)
@@ -23702,7 +23844,7 @@ async function shorten({ messages, window, note, cwd, startCommit }) {
       message.content = answers.get(message.toolCallId);
     }
   }
-  const entries2 = (list) => () => list.map((message) => ({ type: "message", message }));
+  const entries2 = (list) => () => list.map((message) => reminders.has(message) ? { type: "custom_message", customType: REMINDER_MESSAGE_TYPE, details: reminders.get(message), message } : { type: "message", message });
   session.controller.onSessionCompact({}, {
     sessionManager: { getEntries: entries2(messages), buildContextEntries: entries2(result.messages) }
   });

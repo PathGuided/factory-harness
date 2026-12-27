@@ -380,6 +380,8 @@ The run folder must be on a normal file system, such as a volume. The file syste
 
 The rule engine from Modulator runs unchanged inside the program, in the `build` role. The harness uses the [universal pack](https://github.com/PathGuided/modulator/blob/main/packs/universal/README.md) and the stack packs that fit the project's files. To choose them yourself, name them with `--stack go --stack react`.
 
+When a rule has advice about a tool call, the agent gets it after the results of that turn, in a separate message that starts with `[Modulator]`. So advice does not look like command output.
+
 Rules from your repository's `.modulator/` folder work too. Approve them first with [`modulator trust approve`](https://github.com/PathGuided/modulator/blob/main/docs/cli-and-configuration.md), and set `MODULATOR_STATE_DIR` to the folder that holds the approval. An approval is for one checkout path, so use the same path in every container. Rules without approval are skipped, and a `warning` event says so. The limits in `.modulator/config.json` can lower the spending and time limits of a run.
 
 [`engine/versions.json`](engine/versions.json) names the Modulator commit that is built in.
