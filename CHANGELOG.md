@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - With `--test-command <command>`, the harness runs the existing test files that name a changed file. The run does not finish while one fails that passed on the starting commit. Off by default. The result has `existing_tests`.
 
+### Fixed
+- In a copy of the checkout, Python imported a package that is installed in editable mode from the checkout, not from the copy. So a probe, a check or a subagent could test the wrong files.
+
 ## [0.2.0] - 2026-12-26
 
 ### Changed

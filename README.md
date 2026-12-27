@@ -287,6 +287,7 @@ Give the command that runs **one** test file. The harness adds the path of the f
 - **Only new failures count.** If a file fails, the harness runs it on the starting commit too. One that failed there already is left out, also if more of its tests fail now. One that passed there runs once more on the new files, because some tests fail now and then.
 - **The agent must repair what it broke.** It gets the output of up to five files, and the run finishes only when they pass. It can also change or delete a test, because the spec may ask for new behavior, so look at those changes.
 - **It costs time, not money.** Four files run at the same time, each in its own copy or layer, and each has 60 seconds. After 10 minutes no other file starts, but the ones that failed until then still run again. The files that changed take turns, so each one has some of its tests run early.
+- **Python packages in editable mode may need `PYTHONPATH=.`** This matters if the package is in the top folder of the project and the run uses copies, not [layers](#layers). Without it, tests on the starting commit can import your finished files, and a broken test is listed in `failed_before`. For example, use `--test-command "env PYTHONPATH=. .venv/bin/pytest"`.
 
 **Read `existing_tests` in the result.** It lists the files that `passed`, are `broken`, `failed_before` the change too, were `not_run`, or were `deleted` by the agent. If all of them failed before, the command is probably wrong.
 

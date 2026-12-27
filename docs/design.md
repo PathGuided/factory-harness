@@ -77,7 +77,9 @@ Modulator writes the task of the witness, reads its reply, decides what one run 
 
 The probes stay in memory and are written again before each run, so a changed or deleted file cannot make one pass. A failure stays in the result until that probe has passed. If it can no longer run, for example because the agent deleted a script that it calls, the outcome is `skipped` and not `passed`.
 
-In a copy, the harness replaces the path of the checkout in the task and in the probes. It cannot tell a path from a route with the same text, such as `/app/users` with a checkout at `/app`. Layers do not have this problem, because the path stays the same. A Python package that is installed in editable mode still leads to the checkout, which has the same files at that time. So Python writes no bytecode there.
+In a copy, the harness replaces the path of the checkout in the task and in the probes. It cannot tell a path from a route with the same text, such as `/app/users` with a checkout at `/app`. Layers do not have this problem, because the path stays the same.
+
+A Python package that is installed in editable mode can also lead out of a copy, because the copied environment names folders of the checkout. The harness puts the same folders of the copy first on `PYTHONPATH`, for subagents, probes and checks. It finds them in the `.pth` files of `.venv` and `venv`. Two cases still lead to the checkout: a package in the top folder of the project, and an install that uses an import finder in place of a folder. Existing tests on the starting commit then see the finished files, so a test that the change breaks can count as one that failed before. For a package in the top folder, `PYTHONPATH=.` in the test command prevents that. Python writes no bytecode for probes, so they leave no files in the checkout.
 
 The probes are not kept for a resume. A resumed run lets the witness search again, because the work has probably changed.
 
