@@ -1763,6 +1763,32 @@ fn a_check_does_not_pass_on_files_that_were_there_only_for_a_moment() {
     assert_eq!((code, checks_of(&result)), (3, vec![("EV-1", "failed", Some("failed"))]), "{result}");
 }
 
+// cargo test --test runs a_check_uses_its_own_editable_python_package
+#[test]
+fn a_check_uses_its_own_editable_python_package() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done.")]);
+    let checkout = project.checkout();
+    let site = checkout.join(".venv/lib/python3.14/site-packages");
+    std::fs::write(checkout.join(".git/info/exclude"), ".venv/\n").unwrap();
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::create_dir_all(checkout.join(".venv/bin")).unwrap();
+    std::fs::create_dir(checkout.join("src")).unwrap();
+    std::fs::write(checkout.join("src/greeting.py"), "word = 'hello'\n").unwrap();
+    project.git(&checkout, &["add", "src"]);
+    project.git(&checkout, &["commit", "-q", "-m", "Add the Python package"]);
+    let activate = format!("VIRTUAL_ENV=$(cygpath {0}/.venv)\nexport VIRTUAL_ENV={0}/.venv\n", checkout.display());
+    std::fs::write(checkout.join(".venv/bin/activate"), activate).unwrap();
+    std::fs::write(site.join("pkg.pth"), format!("{}/src\n", checkout.display())).unwrap();
+    // A pipe beside the real entry must not stall discovery or prevent the check from starting.
+    assert!(std::process::Command::new("mkfifo").arg(site.join("pipe.pth")).status().unwrap().success());
+
+    // A layer already sits at the original path. A copy needs its own src first.
+    let command = r#"test "$(cat .venv/lib/python3.14/site-packages/pkg.pth)" = "$PWD/src" || test "${PYTHONPATH%%:*}" = "$PWD/src""#;
+    let plan = plan(&project, json!([{ "id": "editable", "command": command }]));
+    let (code, result) = project.run(&provider, &plan.each_ref().map(String::as_str)).end();
+    assert_eq!((code, checks_of(&result)), (0, vec![("editable", "passed", Some("passed"))]), "{result}");
+}
+
 #[test]
 fn after_a_resume_in_a_clone_a_check_does_not_use_the_first_checkout() {
     let (_root, project, provider) = setup(vec![edit(), Reply::Error(400, "Gone", None), Reply::Text("Done.")]);

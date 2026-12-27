@@ -451,6 +451,7 @@ impl Session {
             None => {
                 let mut command = self.identity.command("bash");
                 command.args(args).current_dir(copy);
+                self.workspace.python_path(&mut command, copy);
                 command
             }
         };

@@ -325,6 +325,7 @@ impl Session {
             None => {
                 let mut command = std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
                 command.args(&args).current_dir(&part.copy).env_remove("OPENROUTER_API_KEY");
+                self.workspace.python_path(&mut command, &part.copy);
                 command
             }
         };
