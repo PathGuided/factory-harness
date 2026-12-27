@@ -27,6 +27,9 @@ const MAX_REFUSED_FINISHES: u32 = 8;
 const MAX_ATTEMPTS: u32 = 8;
 /// Modulator starts a new session on resume. Keep its three-review limit across processes.
 const MAX_REVIEWS: u64 = 3;
+/// Why Modulator skips a review after the third one in the same process.
+const NO_REVIEW_LEFT: [&str; 2] =
+    ["the limit on automatic reviews for this session was reached", "the last review attempt did not complete"];
 /// Longer waits end the process, which can be resumed later.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(300);
 const CHECK_HINT: &str =
@@ -924,6 +927,9 @@ impl Session {
             return Ok(());
         }
         if let Some(reason) = attempt["blocked"].as_str() {
+            if self.reviews >= MAX_REVIEWS && NO_REVIEW_LEFT.iter().any(|why| reason.contains(why)) {
+                return end("blocked", self.no_review_left());
+            }
             return end("blocked", reason);
         }
         if self.queue.is_empty() {
@@ -959,7 +965,7 @@ impl Session {
     /// what Modulator makes of the finish attempt with that verdict.
     async fn review(&mut self, task: &str) -> Result<Value, Stop> {
         if self.reviews >= MAX_REVIEWS {
-            return end("blocked", "The run has already started three reviews.");
+            return end("blocked", self.no_review_left());
         }
         self.reviews += 1;
         let number = self.reviews;
@@ -993,6 +999,17 @@ impl Session {
         });
         let attempt = self.engine("reviewed", result)?;
         verdict.map(|_| attempt)
+    }
+
+    /// After a resume, Modulator can want a review of files that already passed one. So without
+    /// findings from this process, the text does not say that the files changed.
+    fn no_review_left(&self) -> String {
+        let what = if self.review["findings"].as_array().is_some_and(|findings| !findings.is_empty()) {
+            "The agent changed files after the last review findings, but the run has used its three reviews, so no review covers those changes."
+        } else {
+            "The work needs another review, but the run has used its three reviews."
+        };
+        format!("{what} Resuming the run does not add reviews. Check the changes yourself.")
     }
 
     fn reviewer(&mut self, number: u64, copy: &Path, scratch: PathBuf) -> Result<Agent, String> {

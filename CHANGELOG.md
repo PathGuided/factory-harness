@@ -4,6 +4,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- When a run has used its three reviews and needs another, `reason` now says so, and that a resume does not add reviews. The outcome is still `blocked`.
+
 ### Fixed
 - The offline demo stopped with an error at the first reminder from Modulator, since 0.2.0. The program itself was not affected.
 
