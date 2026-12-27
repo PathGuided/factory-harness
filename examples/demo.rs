@@ -5,12 +5,19 @@
 mod support;
 
 use serde_json::{json, Value};
+use std::path::Path;
 use support::*;
 
 fn main() {
     let root = std::env::temp_dir().join(format!("factory-harness-demo-{}", std::process::id()));
     std::fs::create_dir(&root).expect("a new folder");
-    let mut project = Project::new(&root);
+    demo(&root);
+    println!("\nThe clone, the event log and the answer are in {}", root.display());
+}
+
+/// Returns the result of the last run.
+fn demo(root: &Path) -> Value {
+    let mut project = Project::new(root);
     project.review = true;
     project.use_go();
 
@@ -34,9 +41,14 @@ fn main() {
     let clone = project.clone_checkout("clone");
     std::fs::write(root.join("answer.json"), json!({ "request_id": id, "choice": 1, "by": "Sam" }).to_string()).unwrap();
     let mut run = project.resume(&provider, &clone, &["--answer", root.join("answer.json").to_str().unwrap()]);
-    follow(&mut run);
+    follow(&mut run)
+}
 
-    println!("\nThe clone, the event log and the answer are in {}", root.display());
+// cargo test --example demo
+#[test]
+fn the_demo_reads_every_event_until_the_run_finishes() {
+    let root = tempfile::tempdir().unwrap();
+    assert_eq!(demo(root.path())["outcome"], "finished");
 }
 
 /// Print the events of one process as lines for a person.
@@ -70,7 +82,9 @@ fn message(message: &Value) -> Option<String> {
     let first = |text: &str| text.lines().next().unwrap_or("").chars().take(150).collect::<String>();
     match message["role"].as_str().unwrap() {
         "user" => {
-            let text = message["content"].as_str().unwrap();
+            // A reminder from Modulator is a list of text blocks.
+            let content = &message["content"];
+            let text = content.as_str().or(content[0]["text"].as_str()).unwrap();
             Some(format!("to agent  {}", first(text)))
         }
         "assistant" => message["content"].as_array().unwrap().iter().find_map(|block| match block["type"].as_str().unwrap() {
