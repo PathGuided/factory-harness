@@ -166,6 +166,9 @@ pub struct Session {
     /// Time spent waiting for decisions, which the time limit leaves out.
     pub waited: Duration,
     pub background: Vec<Group>,
+    /// Commands of the agent and its reviewers that were killed at their time limit, which is in seconds.
+    /// A resumed run starts without them, so a reviewer may wait for one again.
+    pub killed: Vec<(String, u64)>,
     pub report: String,
 }
 
@@ -678,7 +681,11 @@ impl Session {
         let (text, is_error) = if name == "bash" {
             let script = input["command"].as_str().unwrap_or("").to_string();
             let timeout = input["timeout_s"].as_f64().map_or(120, |seconds| seconds.clamp(1., 86400.) as u64);
-            let run = self.attend(tools::bash(self.identity, self.agent.root.clone(), script, timeout)).await?;
+            let run = self.attend(tools::bash(self.identity, self.agent.root.clone(), script.clone(), timeout)).await?;
+            if run.timed_out {
+                self.killed.retain(|(command, _)| *command != script);
+                self.killed.push((script, timeout));
+            }
             self.background.extend(run.background);
             self.background.retain(Group::alive);
             exit_code = run.exit_code;
@@ -935,7 +942,7 @@ impl Session {
         let copy = parent.join(format!("review-{number}"));
         let scratch = if temporary.is_some() { parent.join("scratch") } else { parent.join(format!("scratch/review-{number}")) };
         let verdict = match self.reviewer(number, &copy, scratch) {
-            Ok(reviewer) => self.with_reviewer(reviewer, task).await,
+            Ok(reviewer) => self.with_reviewer(reviewer, &format!("{task}{}", killed_note(&self.killed))).await,
             Err(problem) => Ok(json!({ "verdict": "failed", "error": problem })),
         };
         if let Err(problem) = self.workspace.remove_copy(&copy) {
@@ -1135,6 +1142,23 @@ impl Session {
 pub fn text_of(reply: &Value) -> String {
     let blocks = reply["content"].as_array().into_iter().flatten().filter(|block| block["type"] == "text");
     blocks.filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
+/// A reviewer starts fresh, so it would wait for the same commands again.
+fn killed_note(killed: &[(String, u64)]) -> String {
+    if killed.is_empty() {
+        return String::new();
+    }
+    let commands = killed.iter().rev().take(5).map(|(command, seconds)| {
+        let command: String = command.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+        format!("- after {seconds} s: {command}\n")
+    });
+    format!(
+        "\n\n[harness] These commands were killed at their time limit earlier in this run:\n{}\
+        Do not run one again as it is, also not with a longer limit. Run the single files or cases that you need. \
+        If the change may be the reason that one does not end, find the case.",
+        commands.collect::<String>()
+    )
 }
 
 /// Tokens, from the size of the text. Too many rather than too few.
