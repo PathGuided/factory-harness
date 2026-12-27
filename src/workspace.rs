@@ -320,8 +320,21 @@ impl Workspace {
 
     /// Put the copy's own folders first on `PYTHONPATH` when its virtual environment has an editable
     /// install (see `editable_copy_paths`). Layers need nothing: there, the checkout's path is the copy.
-    pub fn python_path(command: &mut Command, copy: &Path) {
-        let paths = editable_copy_paths(copy);
+    pub fn python_path(&self, command: &mut Command, copy: &Path) {
+        // The checkout controls the files we inspect. Give the scan the shell user's permissions
+        // and its own deadline, since the command's timeout has not started yet.
+        let Ok(program) = std::env::current_exe() else { return };
+        let mut scan = self.identity.command(&program.to_string_lossy());
+        scan.arg("editable-paths").arg(copy);
+        let Ok(run) = process::run(scan, None, Duration::from_secs(2)) else { return };
+        if run.code == 0 {
+            if let Ok(paths) = serde_json::from_slice(&run.stdout) {
+                Self::prepend_python_path(command, paths);
+            }
+        }
+    }
+
+    fn prepend_python_path(command: &mut Command, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
@@ -570,6 +583,22 @@ impl Workspace {
     }
 }
 
+/// Read only small, regular files. Opening a pipe must not wait for a writer, even if the file
+/// changes between discovery and opening it.
+fn venv_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const LIMIT: u64 = 64 * 1024;
+    let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY).open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    let size = file.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+    (size <= LIMIT as usize).then_some(text)
+}
+
 /// Folders of `copy` that its copied virtual environment's editable installs name. The `.pth` files of
 /// an editable install name folders of the checkout the environment was created in, so Python in the
 /// copy would import the checkout's code. The top folder is left out: `PYTHONPATH` precedes the
@@ -577,18 +606,20 @@ impl Workspace {
 /// in that folder.
 pub fn editable_copy_paths(copy: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    let mut remaining = 64 * 1024;
     for venv in [".venv", "venv"] {
         let dir = copy.join(venv);
-        let Ok(activate) = std::fs::read_to_string(dir.join("bin/activate")) else { continue };
+        let Some(activate) = venv_text(&dir.join("bin/activate")) else { continue };
         let created = activate.lines().find_map(|line| {
             let value = line.trim().strip_prefix("export ").unwrap_or(line.trim()).strip_prefix("VIRTUAL_ENV=")?;
-            let quote = value.chars().next().filter(|c| *c == '\'' || *c == '"')?;
-            value[1..].strip_suffix(quote).map(PathBuf::from)
+            // Python's venv leaves plain paths unquoted. Skip expressions such as $(cygpath ...).
+            let path = match value.chars().next()? {
+                quote @ ('\'' | '"') => value[1..].strip_suffix(quote)?,
+                _ => value,
+            };
+            Path::new(path).is_absolute().then(|| PathBuf::from(path))
         });
-        let Some(origin) = created.filter(|created| created.is_absolute()).and_then(|created| created.parent().map(Path::to_path_buf))
-        else {
-            continue;
-        };
+        let Some(origin) = created.as_deref().and_then(Path::parent) else { continue };
         if origin == copy {
             continue;
         }
@@ -596,14 +627,20 @@ pub fn editable_copy_paths(copy: &Path) -> Vec<PathBuf> {
         for site in versions.flatten().map(|version| version.path().join("site-packages")) {
             let Ok(entries) = std::fs::read_dir(&site) else { continue };
             for entry in entries.flatten().filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pth")) {
-                let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+                let Some(text) = venv_text(&entry.path()) else { continue };
                 for line in text.lines().map(str::trim).filter(|line| line.starts_with('/')) {
-                    let Ok(inside) = Path::new(line).strip_prefix(&origin) else { continue };
+                    let Ok(inside) = Path::new(line).strip_prefix(origin) else { continue };
                     if inside.as_os_str().is_empty() || inside.components().any(|part| part == std::path::Component::ParentDir) {
                         continue;
                     }
                     let mapped = copy.join(inside);
                     if mapped.exists() && !paths.contains(&mapped) {
+                        // Keep the helper's reply and the resulting environment variable bounded.
+                        let size = mapped.as_os_str().len() + 1;
+                        if size > remaining {
+                            return Vec::new();
+                        }
+                        remaining -= size;
                         paths.push(mapped);
                     }
                 }
@@ -640,7 +677,7 @@ mod tests {
 
         let mut command = Command::new("true");
         command.env("PYTHONPATH", "/kept");
-        Workspace::python_path(&mut command, &copy);
+        Workspace::prepend_python_path(&mut command, editable_copy_paths(&copy));
         let set = command.get_envs().find(|(name, _)| *name == "PYTHONPATH").and_then(|(_, value)| value).unwrap();
         let set: Vec<_> = std::env::split_paths(set).collect();
         assert_eq!(set, [copy.join("packages/two/src"), copy.join("src"), PathBuf::from("/kept")]);

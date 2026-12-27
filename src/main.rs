@@ -109,6 +109,9 @@ enum Task {
     /// Internal: run one file tool as the shell user
     #[command(hide = true)]
     FileTool,
+    /// Internal: find a copy's editable Python packages as the shell user
+    #[command(hide = true)]
+    EditablePaths { copy: PathBuf },
     /// Internal: run this program with a private layer over the checkout
     #[command(hide = true)]
     InLayer {
@@ -197,6 +200,10 @@ fn main() {
     if let Task::FileTool = task {
         std::process::exit(tools::file_tool_main());
     }
+    if let Task::EditablePaths { copy } = &task {
+        let paths = workspace::editable_copy_paths(copy);
+        std::process::exit(serde_json::to_writer(std::io::stdout(), &paths).is_err() as i32);
+    }
     if let Task::InLayer { checkout, git_objects, upper, args } = &task {
         note(&layer::enter(checkout, git_objects, upper, args));
         std::process::exit(1);
@@ -260,7 +267,9 @@ fn main() {
                 start(&spec, models, [checks.as_deref(), steps.as_deref()], test_command, stack, run_dir, *options).await
             }
             Task::Resume { run_dir, answer, message, options } => resume(&run_dir, answer.as_deref(), message, options).await,
-            Task::FileTool | Task::InLayer { .. } | Task::InShell { .. } | Task::CheckLayer { .. } => unreachable!("handled above"),
+            Task::FileTool | Task::EditablePaths { .. } | Task::InLayer { .. } | Task::InShell { .. } | Task::CheckLayer { .. } => {
+                unreachable!("handled above")
+            }
         }
     });
     let code = match result {
