@@ -1907,6 +1907,21 @@ fn files_that_change_during_an_existing_test_do_not_hide_that_it_is_broken() {
     assert!(result["reason"].as_str().unwrap().starts_with("[existing tests]"), "{result}");
 }
 
+// cargo test --test runs resume_keeps_a_required_check_separate_from_an_existing_test
+#[test]
+fn resume_keeps_a_required_check_separate_from_an_existing_test_with_the_same_id() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), Reply::Text("Still done.")]);
+    commit(&project, &[("greeting.test.js", "exit 1\n")]);
+    let plan = plan(&project, json!([{ "id": "greeting.test.js", "command": "echo ran >> $HOME/gate" }]));
+    let (code, result) = project.run(&provider, &["--checks", &plan[1], "--test-command", "sh"]).end();
+    assert_eq!((code, &result["existing_tests"]["failed_before"]), (0, &json!(["greeting.test.js"])), "{result}");
+
+    let (code, result) = project.resume(&provider, &project.checkout(), &["--message", "Look again."]).end();
+    assert_eq!((code, checks_of(&result)), (0, vec![("greeting.test.js", "passed", Some("passed"))]), "{result}");
+    // The gate ran on the starting and final files. Neither changed on resume.
+    assert_eq!(project.read("home/gate"), "ran\nran\n");
+}
+
 #[test]
 fn a_broken_existing_test_blocks_the_run_also_after_a_resume() {
     let mut script = vec![edit(), Reply::Error(400, "Gone", None)];

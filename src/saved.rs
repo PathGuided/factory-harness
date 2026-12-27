@@ -178,7 +178,8 @@ impl Saved {
                     saved.second_look_used = true;
                     saved.total_cost += event["cost_usd"].as_f64().unwrap_or(0.);
                 }
-                "check" => {
+                // Existing tests use file paths as IDs, which can also be gate IDs in the plan.
+                "check" if matches!(event["when"].as_str(), Some("before" | "step" | "finish")) => {
                     let results = saved.check_results.entry(text(&event["id"])).or_default();
                     *(if event["when"] == "before" { &mut results.before } else { &mut results.last }) = Some(event.clone());
                 }

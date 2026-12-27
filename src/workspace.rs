@@ -365,7 +365,7 @@ impl Workspace {
     pub fn tests_around(&self, start: &str, tree: &str) -> Result<(Vec<String>, Vec<String>), String> {
         const QUIET: [&str; 2] = ["-c", "core.quotePath=false"];
         let lines = |args: &[&str]| self.git(&[&QUIET, args].concat()).map(|text| text.lines().map(String::from).collect::<Vec<_>>());
-        let changed = lines(&["diff-tree", "-r", "--no-renames", "--name-only", "--diff-filter=MDT", start, tree])?;
+        let changed = lines(&["diff-tree", "-r", "--no-renames", "--name-only", "--diff-filter=AMDT", start, tree])?;
         let left: HashSet<_> = lines(&["ls-tree", "-r", "--name-only", tree])?.into_iter().collect();
         let mut tests = lines(&["ls-tree", "-r", "--name-only", start])?;
         tests.retain(|path| tested(path).is_some());
@@ -581,6 +581,8 @@ mod tests {
             echo 'const prices_export = "exports or an export"; exports(prices)' > test/variable.test.js
             echo "import x from '../src/menu.aab'" > test/dots.test.ts
             echo "import x from '../src/unused.js'" > test/unchanged.test.js
+            mkdir -p src/payment; echo old > src/payment/index.js
+            echo "require('../src/payment')" > test/checkout.test.js
             echo "import x from './export'" > test/helper.js
             echo "import x from './export'" > test/deleted.test.js
             echo 'from app.stock import count' > test/test_package.py
@@ -591,6 +593,7 @@ mod tests {
             for n in 1 2 3; do echo "import x from './export'" > src/deep/more$n.test.ts; done
             git add .; git commit -qm start"#);
         run("for file in src/deep/export.mjs src/menu.a+b.ts src/list/index.ts app/shop/prices.py app/cart.ex app/stock/__init__.py .gitignore Makefile test/edited.test.js; do echo new > $file; done
+            echo new > src/payment.js
             rm test/deleted.test.js; echo \"import x from './export'\" > test/added.test.js");
         let workspace = Workspace::open(root.path(), Identity(None), "id").unwrap();
         let start = workspace.head().unwrap();
@@ -608,6 +611,7 @@ mod tests {
             "src/deep/short.spec.ts",
             "src/list/escaped.test.ts",
             "test/cart_test.exs",
+            "test/checkout.test.js",
             "test/edited.test.js",
             "test/folder.test.ts",
             "test/path.test.mjs",
