@@ -214,10 +214,10 @@ If your spec is already divided into steps, the harness can do the independent o
 - **Plans of 5 to 8 steps:** it was not faster than one agent, and it usually cost more. Most of the work was in one row of steps that need each other.
 - **One plan of 26 steps, run once:** it took about as long as one agent and cost almost three times as much. Its work passed the review, while the third and last review of the other still found problems. But it also broke existing tests that neither the plan nor the reviewer ran.
 
-So give `--checks` commands that also run the existing tests around the change.
+So use it together with [`--test-command`](#existing-tests), which runs the existing tests around the change.
 
 ```sh
-factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --steps ../spec-steps.json --checks ../plan.json
+factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --steps ../spec-steps.json --checks ../plan.json --test-command "node --test"
 ```
 
 ```json
@@ -272,6 +272,23 @@ This is part of the format of [Verification Planning](https://github.com/PathGui
 - **After a `resume`,** a result of the plan still counts if the files are the same. This is different for the commands that the agent ran on its own: it must run those again.
 
 **Read `checks` in the result.** It has the `status`, exit code and time of every check. The events also have the output, and the ID of the files that it ran on.
+
+### Existing tests
+
+A change can break something that no check in the plan covers. With `--test-command`, the harness also runs the existing tests around the change:
+
+```sh
+factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --test-command "node --test"
+```
+
+Give the command that runs **one** test file. The harness adds the path of the file to it.
+
+- **It picks test files that name a changed file,** for example in an import, or have its name, such as `cart_test.exs` for `cart.ex`. This works for JavaScript, TypeScript, Python, Ruby and Elixir. A test that reaches the change only through other files is not found, so keep running the full test suite elsewhere.
+- **Only new failures count.** If a file fails, the harness runs it on the starting commit too. One that failed there already is left out, also if more of its tests fail now. One that passed there runs once more on the new files, because some tests fail now and then.
+- **The agent must repair what it broke.** It gets the output of up to five files, and the run finishes only when they pass. It can also change or delete a test, because the spec may ask for new behavior, so look at those changes.
+- **It costs time, not money.** Four files run at the same time, each in its own copy or layer, and each has 60 seconds. After 10 minutes no other file starts, but the ones that failed until then still run again. The files that changed take turns, so each one has some of its tests run early.
+
+**Read `existing_tests` in the result.** It lists the files that `passed`, are `broken`, `failed_before` the change too, were `not_run`, or were `deleted` by the agent. If all of them failed before, the command is probably wrong.
 
 ---
 
@@ -407,6 +424,7 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `--second-look <id>` | off | Model for the [second look](#second-look). `run` only. |
 | `--second-look-provider <slug>` | Pi's pin, or any | Provider that must serve the second look model. Repeat to allow several. `run` only. |
 | `--checks <file>` | off | Plan with [required checks](#required-checks). `run` only. |
+| `--test-command <command>` | off | Runs one test file, for the [existing tests](#existing-tests) around the change. `run` only. |
 | `--steps <file>` | off | Plan with [steps](#steps) to do at the same time where possible. `run` only. |
 | `--stack <name>` | detected | Modulator stack pack. Repeat for several. `run` only. |
 | `--run-dir <folder>` | `~/.local/state/factory-harness/runs/<id>` | Where the run is saved. `run` only. |

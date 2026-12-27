@@ -2,6 +2,7 @@
 use crate::layer;
 use crate::process::{self, Identity};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,49 @@ pub struct Snapshot {
     pub head: String,
     pub tree: String,
     pub commit: String,
+}
+
+/// The name of a file without its folder and its last extension.
+fn stem(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    // `.gitignore` has no extension.
+    name.rsplit_once('.').map(|(stem, _)| stem).filter(|stem| !stem.is_empty()).unwrap_or(name)
+}
+
+/// What a test file tests, going by its name. `None` if it is not a test that can run on its own.
+fn tested(path: &str) -> Option<&str> {
+    let known = ["js", "cjs", "mjs", "jsx", "ts", "cts", "mts", "tsx", "py", "rb", "exs"];
+    let (_, extension) = path.rsplit_once('.')?;
+    let stem = stem(path);
+    let name = [".test", ".spec", "_test", "_spec"].iter().find_map(|end| stem.strip_suffix(end)).or_else(|| stem.strip_prefix("test_"));
+    name.filter(|_| known.contains(&extension))
+}
+
+/// Patterns for `git grep` that find the files which name this one: at the end of a text such as
+/// `"../src/export.mjs"`, or in an import of Python. The names of variables do not count.
+fn mentions(path: &str) -> Vec<String> {
+    let escape =
+        |name: &str| name.chars().flat_map(|c| (r".[]()*+?{}|^$\".contains(c)).then_some('\\').into_iter().chain([c])).collect::<String>();
+    let folder = path.rsplit('/').nth(1);
+    let extension = path.rsplit('/').next().and_then(|name| name[stem(path).len()..].strip_prefix('.')).unwrap_or("");
+    // TypeScript is imported under the name of the JavaScript that it becomes.
+    let others = if ["ts", "tsx", "mts", "cts"].contains(&extension) { "|[cm]?jsx?" } else { "" };
+    let end = if extension.is_empty() { r#"["'`]"#.into() } else { format!(r#"(\.({}{others}))?["'`]"#, escape(extension)) };
+    let name = escape(stem(path));
+    let mut patterns = vec![format!(r#"["'`/.]{name}{end}"#)];
+    if ["index", "__init__"].contains(&stem(path)) {
+        // Many files have this name, so the folder must be there too, or the test is in it.
+        patterns = vec![format!(r#"["'`]\./{name}{end}"#)];
+        if let Some(folder) = folder {
+            patterns.push(format!(r#"["'`/.]{}(/{name})?{end}"#, escape(folder)));
+        }
+    }
+    if extension == "py" {
+        // Python imports a package by the name of its folder.
+        let name = folder.filter(|_| stem(path) == "__init__").map_or(name, escape);
+        patterns.push(format!(r"^[[:space:]]*(from|import)[[:space:]](.*[^[:alnum:]_])?{name}([^[:alnum:]_]|$)"));
+    }
+    patterns
 }
 
 pub struct Conflict {
@@ -315,6 +359,45 @@ impl Workspace {
         names.lines().map(String::from).collect()
     }
 
+    /// The test files of the commit `start` that name a file which `tree` changed, or are one or have
+    /// its name. The files that changed take turns, so one that many tests name does not push the
+    /// tests of another to the end. The second list has the ones that the change deleted.
+    pub fn tests_around(&self, start: &str, tree: &str) -> Result<(Vec<String>, Vec<String>), String> {
+        const QUIET: [&str; 2] = ["-c", "core.quotePath=false"];
+        let lines = |args: &[&str]| self.git(&[&QUIET, args].concat()).map(|text| text.lines().map(String::from).collect::<Vec<_>>());
+        let changed = lines(&["diff-tree", "-r", "--no-renames", "--name-only", "--diff-filter=AMDT", start, tree])?;
+        let left: HashSet<_> = lines(&["ls-tree", "-r", "--name-only", tree])?.into_iter().collect();
+        let mut tests = lines(&["ls-tree", "-r", "--name-only", start])?;
+        tests.retain(|path| tested(path).is_some());
+
+        let mut turns: HashMap<&String, usize> = HashMap::new();
+        for path in &changed {
+            let mut search = self.command(&QUIET);
+            search.args(["grep", "--no-color", "-l", "-I", "-E"]);
+            for pattern in mentions(path) {
+                search.args(["-e", &pattern]);
+            }
+            search.arg(start);
+            let run = process::run(search, None, GIT_TIMEOUT).map_err(|error| error.to_string())?;
+            // Exit code 1 means that nothing was found.
+            if run.code > 1 {
+                return Err(format!("git grep failed: {}", run.stderr.trim()));
+            }
+            let found = String::from_utf8_lossy(&run.stdout);
+            let found: HashSet<_> = found.lines().filter_map(|line| line.split_once(':')).map(|(_, path)| path).collect();
+            let is_near = |test: &&String| *test == path || tested(test) == Some(stem(path)) || found.contains(test.as_str());
+            let mut near: Vec<_> = tests.iter().filter(is_near).collect();
+            near.sort_by_key(|test| std::cmp::Reverse(test.split('/').zip(path.split('/')).take_while(|(a, b)| a == b).count()));
+            for (turn, test) in near.into_iter().enumerate() {
+                let first = turns.entry(test).or_insert(turn);
+                *first = turn.min(*first);
+            }
+        }
+        let mut found: Vec<_> = turns.into_iter().map(|(test, turn)| (turn, test.clone())).collect();
+        found.sort();
+        Ok(found.into_iter().map(|(_, test)| test).partition(|test| left.contains(test)))
+    }
+
     /// Add `commit`, which was made on `base`, to `merged`. Files that conflict stay as they are in `merged`.
     pub fn merge(&self, base: &Snapshot, merged: &Snapshot, commit: &str) -> Result<(Snapshot, Vec<Conflict>), String> {
         let merge = |driver: &[String]| {
@@ -469,5 +552,76 @@ impl Workspace {
     /// Commits on the remote's default branch that the run does not have.
     pub fn commits_behind(&self) -> Option<u64> {
         self.git(&["rev-list", "--count", "HEAD..refs/remotes/origin/HEAD"]).ok()?.parse().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tests_around_a_change_name_a_changed_file() {
+        let root = tempfile::tempdir().unwrap();
+        let run = |script: &str| {
+            let run = Command::new("sh").current_dir(root.path()).args(["-ec", script]).output().unwrap();
+            assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        };
+        run(r#"git init -q; git config user.name t; git config user.email t@example.com; git config commit.gpgSign false
+            git config color.ui always; mkdir -p app/stock; echo old > app/stock/__init__.py; echo old > .gitignore; echo old > Makefile
+            mkdir -p src/deep app/shop test
+            for file in src/deep/export.mjs src/menu.a+b.ts src/list/index.ts app/shop/prices.py app/cart.ex src/unused.js; do
+                mkdir -p "$(dirname $file)"; echo old > $file; done
+            echo "import { x } from '../src/deep/export.mjs';" > test/path.test.mjs
+            echo 'import x from "./export"' > src/deep/short.spec.ts
+            echo "import x from '../menu.a+b'" > src/list/escaped.test.ts
+            echo "import x from '../src/list';" > test/folder.test.ts
+            echo 'from app.shop.prices import total' > test/test_total.py
+            echo 'from app.shop import prices' > test/test_module.py
+            echo 'defmodule CartTest do' > test/cart_test.exs
+            echo 'const prices_export = "exports or an export"; exports(prices)' > test/variable.test.js
+            echo "import x from '../src/menu.aab'" > test/dots.test.ts
+            echo "import x from '../src/unused.js'" > test/unchanged.test.js
+            mkdir -p src/payment; echo old > src/payment/index.js
+            echo "require('../src/payment')" > test/checkout.test.js
+            echo "import x from './export'" > test/helper.js
+            echo "import x from './export'" > test/deleted.test.js
+            echo 'from app.stock import count' > test/test_package.py
+            echo "x = ''; y = 'Hello.'" > test/empty.test.js
+            echo "read('../Makefile')" > test/plain.test.js
+            echo 'nothing' > test/edited.test.js
+            echo "import x from '../other/index.ts'; read('export.json')" > test/namesakes.test.ts
+            for n in 1 2 3; do echo "import x from './export'" > src/deep/more$n.test.ts; done
+            git add .; git commit -qm start"#);
+        run("for file in src/deep/export.mjs src/menu.a+b.ts src/list/index.ts app/shop/prices.py app/cart.ex app/stock/__init__.py .gitignore Makefile test/edited.test.js; do echo new > $file; done
+            echo new > src/payment.js
+            rm test/deleted.test.js; echo \"import x from './export'\" > test/added.test.js");
+        let workspace = Workspace::open(root.path(), Identity(None), "id").unwrap();
+        let start = workspace.head().unwrap();
+        let tree = workspace.working_tree().unwrap();
+        let (mut found, deleted) = workspace.tests_around(&start, &tree).unwrap();
+        assert_eq!(deleted, ["test/deleted.test.js"]);
+        let place = |name: &str| found.iter().position(|path| path == name).unwrap();
+        assert!(place("src/list/escaped.test.ts") < place("src/deep/more3.test.ts"), "{found:?}");
+        assert!(place("src/deep/more3.test.ts") < place("test/path.test.mjs"), "{found:?}");
+        found.sort();
+        let expected = [
+            "src/deep/more1.test.ts",
+            "src/deep/more2.test.ts",
+            "src/deep/more3.test.ts",
+            "src/deep/short.spec.ts",
+            "src/list/escaped.test.ts",
+            "test/cart_test.exs",
+            "test/checkout.test.js",
+            "test/edited.test.js",
+            "test/folder.test.ts",
+            "test/path.test.mjs",
+            "test/plain.test.js",
+            "test/test_module.py",
+            "test/test_package.py",
+            "test/test_total.py",
+        ];
+        assert_eq!(found, expected);
+        let same = workspace.git(&["rev-parse", "HEAD^{tree}"]).unwrap();
+        assert_eq!(workspace.tests_around(&start, &same).unwrap(), (vec![], vec![]));
     }
 }

@@ -3,6 +3,7 @@
 use crate::checks::Checks;
 use crate::control::{Action, Command};
 use crate::engine::{hex, Engine};
+use crate::existing_tests::ExistingTests;
 use crate::log::{now_ms, Log};
 use crate::openrouter::{Client, Failure, Model, Offer};
 use crate::process::{Group, Identity};
@@ -127,6 +128,7 @@ pub struct Session {
     pub witness: Option<Witness>,
     pub second_look: Option<SecondLook>,
     pub checks: Option<Checks>,
+    pub existing_tests: Option<ExistingTests>,
     pub steps: Option<Steps>,
     pub stacks: Vec<String>,
     pub workspace: Workspace,
@@ -902,6 +904,9 @@ impl Session {
         if let Some(failing) = self.required_checks().await? {
             return if self.next_steer().is_some() { Ok(()) } else { self.refuse(&failing) };
         }
+        if let Some(failing) = self.existing_tests().await? {
+            return if self.next_steer().is_some() { Ok(()) } else { self.refuse(&failing) };
+        }
         let requirements = self.requirements();
         let mut attempt = self.engine("finish", json!({ "report": self.report, "requirements": requirements }))?;
         if let Some(brief) = attempt["review"]["brief"].as_str() {
@@ -1129,6 +1134,10 @@ impl Session {
             outcome = "blocked";
             reason = Some("The files changed after the required checks.".into());
         }
+        if outcome == "finished" && self.existing_tests.as_ref().is_some_and(|tests| !tests.none_broken(tree)) {
+            outcome = "blocked";
+            reason = Some("The files changed after the existing tests.".into());
+        }
         self.end_steps(outcome);
         let tree = self.snapshot.as_ref().filter(|_| unsaved.is_none()).map(|snapshot| snapshot.tree.as_str());
         let [input, output, cache_read, cache_write] = self.usage;
@@ -1139,6 +1148,7 @@ impl Session {
             "witness": self.witness.as_ref().map(|witness| witness.result(tree, Some(&self.requirements()))),
             "second_look": self.second_look.as_ref().map(|look| &look.result),
             "checks": self.checks.as_ref().map(|checks| checks.result(tree)),
+            "existing_tests": self.existing_tests.as_ref().map(ExistingTests::result),
             "steps": self.steps.as_ref().map(Steps::result),
             "findings": self.review["findings"], "rejected_findings": self.review["rejectedFindings"],
             "turns": self.agent.turns, "cost_usd": self.cost, "total_cost_usd": self.earlier_cost + self.cost,

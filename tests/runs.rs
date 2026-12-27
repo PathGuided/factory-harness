@@ -1785,6 +1785,155 @@ fn a_check_that_the_agent_cannot_repair_blocks_the_run() {
     assert!(result["reason"].as_str().unwrap().contains("EV-1"), "{result}");
 }
 
+/// Add these files to the starting commit.
+fn commit(project: &Project, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = project.checkout().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    project.git(&project.checkout(), &["add", "."]);
+    project.git(&project.checkout(), &["commit", "-q", "-m", "Add files"]);
+}
+
+#[test]
+fn an_existing_test_that_the_change_breaks_must_pass_again() {
+    let fixed = "grep -q goodbye './greeting.txt'\n";
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        Reply::Text("Done."),
+        call("write", json!({ "path": "it's.test.js", "content": fixed })),
+        Reply::Text("Repaired."),
+    ]);
+    commit(
+        &project,
+        &[
+            ("it's.test.js", "echo ran >> $HOME/broken; cat greeting.txt; grep -q hello './greeting.txt'\n"),
+            ("old.test.js", "echo ran >> $HOME/old; grep -q welcome './greeting.txt'\n"),
+            ("flaky.test.js", "echo ran >> $HOME/flaky; grep -q hello './greeting.txt' || [ $(wc -l < $HOME/flaky) -ge 3 ]\n"),
+            ("other.test.js", "touch $HOME/other; exit 1\n"),
+        ],
+    );
+    let (code, result) = project.run(&provider, &["--test-command", "sh"]).end();
+    assert_eq!((code, &result["report"]), (0, &json!("Repaired.")), "{result}");
+    let tests = &result["existing_tests"];
+    let mut passed: Vec<_> = tests["passed"].as_array().unwrap().iter().map(|file| file.as_str().unwrap()).collect();
+    passed.sort();
+    assert_eq!(passed, ["flaky.test.js", "it's.test.js"], "{result}");
+    assert_eq!((&tests["broken"], &tests["failed_before"]), (&json!([]), &json!(["old.test.js"])), "{result}");
+    let told = provider.requests()[2]["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(told.contains("it's.test.js") && told.contains("goodbye") && told.contains("passed before your changes"), "{told}");
+    assert!(!told.contains("old.test.js") && !told.contains("flaky.test.js"), "{told}");
+    // One that is broken runs now, on the starting commit, and now again to be sure. One that failed
+    // before runs there twice, and never again.
+    let ran = |name: &str| project.read(&format!("home/{name}")).lines().count();
+    assert_eq!((ran("broken"), ran("old")), (3, 3));
+    assert!(!project.root.join("home/other").exists());
+}
+
+fn lines_of(project: &Project, path: &str, at_least: usize) -> Vec<String> {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let lines: Vec<_> = project.read(path).lines().map(String::from).collect();
+        if lines.len() >= at_least || Instant::now() > until {
+            return lines;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn copies_for_checks(project: &Project) -> Vec<String> {
+    let left = std::fs::read_dir(project.run_dir().join("subagents")).unwrap();
+    left.map(|entry| entry.unwrap().file_name().into_string().unwrap()).filter(|name| name.starts_with("check-")).collect()
+}
+
+#[test]
+fn interrupted_checks_end_with_their_programs_and_run_again() {
+    let mut script = vec![edit()];
+    script.extend((0..9).map(|_| Reply::Text("Done.")));
+    let (_root, project, provider) = setup(script);
+    let test = "grep -q hello './greeting.txt' && exit; echo $$ >> $HOME/pids; [ -e $HOME/go ] || exec sleep 60; exit 1\n";
+    commit(&project, &[("a.test.js", test), ("b.test.js", test)]);
+    let mut run = project.run(&provider, &["--test-command", "sh"]);
+    let pids = lines_of(&project, "home/pids", 2);
+    std::fs::write(project.root.join("home/go"), "").unwrap();
+    run.send(json!({ "type": "abort", "message": "Mention the comma in your report." }));
+    // The files are the same as before the message, but nothing is known about them.
+    let (code, result) = run.end();
+    assert_eq!((code, &result["existing_tests"]["broken"]), (3, &json!(["a.test.js", "b.test.js"])), "{result}");
+    assert!(pids.len() == 2 && pids.iter().all(|pid| gone(pid)), "{pids:?}");
+    assert_eq!(copies_for_checks(&project), [""; 0]);
+}
+
+#[test]
+fn a_cancelled_run_leaves_no_check_behind() {
+    for option in ["--test-command", "--checks"] {
+        let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done.")]);
+        let test = "grep -q hello './greeting.txt' && exit; echo $$ >> $HOME/pids; exec sleep 60\n";
+        commit(&project, &[("a.test.js", test)]);
+        let plan = plan(&project, json!([{ "id": "EV-1", "command": "sh a.test.js" }]));
+        let value = if option == "--checks" { &plan[1] } else { "sh" };
+        let mut run = project.run(&provider, &[option, value]);
+        let pids = lines_of(&project, "home/pids", 1);
+        run.send(json!({ "type": "abort" }));
+        assert_eq!(run.end().0, 130);
+        assert!(pids.len() == 1 && gone(&pids[0]), "{option}: {pids:?}");
+        assert_eq!(copies_for_checks(&project), [""; 0], "{option}");
+    }
+}
+
+#[test]
+fn existing_tests_that_cannot_run_together_are_still_compared() {
+    let mut script = vec![edit()];
+    script.extend((0..8).map(|_| Reply::Text("Done.")));
+    let (_root, project, provider) = setup(script);
+    // A folder stands in for a port that both use.
+    let test = "mkdir $HOME/port || exit 1; trap 'rmdir $HOME/port' EXIT; sleep 1; grep -q hello './greeting.txt'\n";
+    commit(&project, &[("a.test.js", test), ("b.test.js", test)]);
+    let (code, result) = project.run(&provider, &["--test-command", "sh"]).end();
+    let tests = &result["existing_tests"];
+    assert_eq!((code, &tests["broken"], &tests["failed_before"]), (3, &json!(["a.test.js", "b.test.js"]), &json!([])), "{result}");
+}
+
+#[test]
+fn files_that_change_during_an_existing_test_do_not_hide_that_it_is_broken() {
+    let mut script = vec![edit(), bash("(while [ -d . ] && [ ! -e $HOME/stop ]; do touch busy; sleep 0.1; done) > /dev/null 2>&1 &")];
+    script.extend((0..8).map(|_| Reply::Text("Done.")));
+    let (_root, project, provider) = setup(script);
+    commit(&project, &[("a.test.js", "sleep 0.5; grep -q hello './greeting.txt'\n")]);
+    let (code, result) = project.run(&provider, &["--test-command", "sh"]).end();
+    std::fs::write(project.root.join("home/stop"), "").unwrap();
+    assert_eq!((code, &result["existing_tests"]["failed_before"]), (3, &json!([])), "{result}");
+    assert!(result["reason"].as_str().unwrap().starts_with("[existing tests]"), "{result}");
+}
+
+// cargo test --test runs resume_keeps_a_required_check_separate_from_an_existing_test
+#[test]
+fn resume_keeps_a_required_check_separate_from_an_existing_test_with_the_same_id() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), Reply::Text("Still done.")]);
+    commit(&project, &[("greeting.test.js", "exit 1\n")]);
+    let plan = plan(&project, json!([{ "id": "greeting.test.js", "command": "echo ran >> $HOME/gate" }]));
+    let (code, result) = project.run(&provider, &["--checks", &plan[1], "--test-command", "sh"]).end();
+    assert_eq!((code, &result["existing_tests"]["failed_before"]), (0, &json!(["greeting.test.js"])), "{result}");
+
+    let (code, result) = project.resume(&provider, &project.checkout(), &["--message", "Look again."]).end();
+    assert_eq!((code, checks_of(&result)), (0, vec![("greeting.test.js", "passed", Some("passed"))]), "{result}");
+    // The gate ran on the starting and final files. Neither changed on resume.
+    assert_eq!(project.read("home/gate"), "ran\nran\n");
+}
+
+#[test]
+fn a_broken_existing_test_blocks_the_run_also_after_a_resume() {
+    let mut script = vec![edit(), Reply::Error(400, "Gone", None)];
+    script.extend((0..8).map(|_| Reply::Text("Done.")));
+    let (_root, project, provider) = setup(script);
+    commit(&project, &[("greeting.test.js", "grep -q hello './greeting.txt'\n")]);
+    assert_eq!(project.run(&provider, &["--test-command", "sh"]).end().0, 7);
+    let (code, result) = project.resume(&provider, &project.checkout(), &[]).end();
+    assert_eq!((code, &result["existing_tests"]["broken"]), (3, &json!(["greeting.test.js"])), "{result}");
+    assert!(result["reason"].as_str().unwrap().contains("greeting.test.js"), "{result}");
+}
+
 #[test]
 fn a_plan_that_cannot_be_used_stops_the_run_before_it_costs_anything() {
     let (_root, project, provider) = setup(vec![edit()]);

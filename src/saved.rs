@@ -39,6 +39,7 @@ pub struct Saved {
     /// The required checks of the plan, and what is known about them.
     pub checks: Vec<Value>,
     pub check_results: HashMap<String, Results>,
+    pub test_command: Option<String>,
     /// The steps of the plan, the last event of each, and how many can run at once.
     pub steps: Vec<Value>,
     pub step_events: HashMap<u64, Value>,
@@ -102,6 +103,7 @@ impl Saved {
             second_look_model: start["second_look_model"].is_object().then(|| model(&start["second_look_model"])),
             checks: start["checks"].as_array().cloned().unwrap_or_default(),
             check_results: HashMap::new(),
+            test_command: start["test_command"].as_str().map(String::from),
             steps: start["steps"].as_array().cloned().unwrap_or_default(),
             step_events: HashMap::new(),
             parallel: start["parallel"].as_u64().unwrap_or(1) as usize,
@@ -176,7 +178,8 @@ impl Saved {
                     saved.second_look_used = true;
                     saved.total_cost += event["cost_usd"].as_f64().unwrap_or(0.);
                 }
-                "check" => {
+                // Existing tests use file paths as IDs, which can also be gate IDs in the plan.
+                "check" if matches!(event["when"].as_str(), Some("before" | "step" | "finish")) => {
                     let results = saved.check_results.entry(text(&event["id"])).or_default();
                     *(if event["when"] == "before" { &mut results.before } else { &mut results.last }) = Some(event.clone());
                 }

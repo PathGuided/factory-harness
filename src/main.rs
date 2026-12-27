@@ -2,6 +2,7 @@
 mod checks;
 mod control;
 mod engine;
+mod existing_tests;
 mod layer;
 mod log;
 mod openrouter;
@@ -76,6 +77,10 @@ enum Task {
         /// A verification plan. The harness runs its checks itself, and they must pass
         #[arg(long)]
         checks: Option<PathBuf>,
+        /// Runs one test file, such as "node --test". The harness runs the existing tests that name a
+        /// changed file with it, and none may fail that passed before. Off by default
+        #[arg(long)]
+        test_command: Option<String>,
         /// The steps of a prepared plan. Subagents do independent ones at the same time
         #[arg(long)]
         steps: Option<PathBuf>,
@@ -238,6 +243,7 @@ fn main() {
                 second_look,
                 second_look_provider,
                 checks,
+                test_command,
                 steps,
                 stack,
                 run_dir,
@@ -251,7 +257,7 @@ fn main() {
                     witness: witness.map(|id| resolve(&id, witness_provider)).transpose()?,
                     second_look: second_look.map(|id| resolve(&id, second_look_provider)).transpose()?,
                 };
-                start(&spec, models, [checks.as_deref(), steps.as_deref()], stack, run_dir, *options).await
+                start(&spec, models, [checks.as_deref(), steps.as_deref()], test_command, stack, run_dir, *options).await
             }
             Task::Resume { run_dir, answer, message, options } => resume(&run_dir, answer.as_deref(), message, options).await,
             Task::FileTool | Task::InLayer { .. } | Task::InShell { .. } | Task::CheckLayer { .. } => unreachable!("handled above"),
@@ -348,6 +354,7 @@ async fn start(
     spec: &Path,
     Models { model, review, witness, second_look }: Models,
     [checks, steps]: [Option<&Path>; 2],
+    test_command: Option<String>,
     stacks: Vec<String>,
     run_dir: Option<PathBuf>,
     options: Options,
@@ -401,7 +408,7 @@ async fn start(
         "format": saved::FORMAT, "run_id": run_id, "version": env!("CARGO_PKG_VERSION"), "engine": engine::versions(),
         "run_dir": run_dir, "cwd": workspace.root, "start_commit": start_commit,
         "model": name(&model), "review_model": self_review.then(|| name(&review_model)), "witness_model": witness.as_ref().map(name),
-        "second_look_model": second_look.as_ref().map(name), "checks": checks, "stacks": stacks, "task": task,
+        "second_look_model": second_look.as_ref().map(name), "checks": checks, "test_command": test_command, "stacks": stacks, "task": task,
         "max_subagents": limits.subagents, "steps": steps, "parallel": parallel,
     });
     let started = format!("run {run_id} saves to {}", run_dir.display());
@@ -417,6 +424,7 @@ async fn start(
         second_look_used: false,
         checks,
         check_results: Default::default(),
+        test_command,
         steps,
         step_events: Default::default(),
         parallel,
@@ -480,6 +488,7 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         // A command must not reach the first checkout from a new clone.
         check["command"] = json!(subagents::move_path(check["command"].as_str().unwrap_or(""), &saved.cwd, &workspace.root));
     }
+    saved.test_command = saved.test_command.map(|command| subagents::move_path(&command, &saved.cwd, &workspace.root));
     // The witness and the second look are looked up when they start. Without them the work can still finish.
     let (client, offers) = connect(&saved.model, &saved.review_model, [None, None]).await?;
 
@@ -515,7 +524,8 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
     }
     for entry in std::fs::read_dir(run_dir.join("subagents")).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        if ["-copy", "-probes"].iter().any(|end| name.to_string_lossy().ends_with(end)) {
+        let name = name.to_string_lossy();
+        if name.starts_with("check-") || ["-copy", "-probes"].iter().any(|end| name.ends_with(end)) {
             // New ones have other names, so this only wastes space.
             if let Err(problem) = workspace.remove_layer(&entry.path()) {
                 log.event("warning", json!({ "message": problem }))?;
@@ -663,6 +673,7 @@ fn assemble(
         witness: saved.witness_model.map(witness::Witness::new),
         second_look: saved.second_look_model.map(|model| SecondLook { model, used: saved.second_look_used, result: Value::Null }),
         checks: (!saved.checks.is_empty()).then(|| checks::Checks::new(saved.checks, saved.check_results)),
+        existing_tests: saved.test_command.map(existing_tests::ExistingTests::new),
         steps: steps::Steps::new(&saved.steps, &saved.step_events, saved.parallel, saved.steps_over),
         stacks: saved.stacks,
         workspace,

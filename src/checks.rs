@@ -7,6 +7,7 @@ use crate::tools;
 use crate::workspace::{ChangeTimes, Snapshot};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -233,19 +234,37 @@ impl Session {
     }
 
     /// Run one check on the saved files, or on the `merged` ones, in a layer or copy that nothing has used before.
-    async fn run_check(
+    pub async fn run_check(
         &mut self,
         checks: &mut Checks,
         check: &Value,
-        Files { saved, times }: &Files,
+        files: &Files,
         merged: Option<&Snapshot>,
         when: &str,
     ) -> Result<Value, Stop> {
-        let cannot = |problem: String| end("blocked", format!("The check {} could not run: {problem}", id(check)));
+        let (copy, running) = self.start_check(checks, check, files, merged).await?;
+        let ran = match self.attend(running).await {
+            Ok(ran) => ran,
+            Err(stop) => {
+                self.clear(&copy)?;
+                return Err(stop);
+            }
+        };
+        self.end_check(checks, check, files, merged, when, &copy, ran)
+    }
+
+    /// Prepare a check. It starts when the result is awaited.
+    pub async fn start_check(
+        &mut self,
+        checks: &mut Checks,
+        check: &Value,
+        Files { saved, .. }: &Files,
+        merged: Option<&Snapshot>,
+    ) -> Result<(PathBuf, impl Future<Output = (tools::BashRun, f64)> + Send + 'static), Stop> {
         if checks.place.is_none() {
             let (folder, temporary) = match self.places() {
                 Ok(places) => places,
-                Err(problem) => return cannot(problem),
+                Err(problem) => return cannot(check, &problem),
             };
             let mount = self.find_mount(&folder.join("check-copy"), saved)?;
             checks.place = Some((folder, temporary, mount));
@@ -255,15 +274,48 @@ impl Session {
         checks.runs += 1;
         // Also new after a resume, because an old program can still write to the old files.
         let copy = folder.join(format!("check-{}-{}", crate::log::now_ms(), checks.runs));
-        let ran = self.run_check_at(&copy, check, saved, merged, mount).await;
-        self.clear(&copy)?;
-        let (run, seconds) = match ran? {
-            Ok((run, seconds)) if run.started => (run, seconds),
-            Ok((run, _)) => return cannot(run.text),
-            Err(problem) => return cannot(problem),
+        let command = match self.prepare_check(&copy, check, saved, merged, mount).await {
+            Ok(Ok(command)) => command,
+            Ok(Err(problem)) => {
+                self.clear(&copy)?;
+                return cannot(check, &problem);
+            }
+            Err(stop) => {
+                self.clear(&copy)?;
+                return Err(stop);
+            }
         };
+        // Without a timeout of its own, a check ends with the run at the latest.
+        let timeout = check["timeout"].as_u64().unwrap_or(self.time_left().as_secs() + 1);
+        let running = async move {
+            let started = Instant::now();
+            let mut run = tools::capture(command, timeout).await;
+            let seconds = (started.elapsed().as_secs_f64() * 10.).round() / 10.;
+            // Ends what the check left running, because it could still write to these files.
+            run.background = None;
+            (run, seconds)
+        };
+        Ok((copy, running))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn end_check(
+        &mut self,
+        checks: &Checks,
+        check: &Value,
+        Files { saved, times }: &Files,
+        merged: Option<&Snapshot>,
+        when: &str,
+        copy: &Path,
+        (run, seconds): (tools::BashRun, f64),
+    ) -> Result<Value, Stop> {
+        self.clear(copy)?;
+        if !run.started {
+            return cannot(check, &run.text);
+        }
         // A layer shows the files of the checkout, which a program in the background can change.
-        let changed = mount.is_some() && !self.workspace.change_times().is_ok_and(|now| now == *times);
+        let in_layer = checks.place.as_ref().is_some_and(|(_, _, mount)| mount.is_some());
+        let changed = in_layer && !self.workspace.change_times().is_ok_and(|now| now == *times);
         let status = match run.exit_code {
             _ if changed => "files-changed",
             _ if run.timed_out => "timeout",
@@ -272,20 +324,20 @@ impl Session {
         };
         let result = json!({
             "id": check["id"], "when": when, "command": check["command"], "status": status, "exit_code": run.exit_code,
-            "seconds": seconds, "tree": merged.unwrap_or(saved).tree, "output": move_path(&run.text, &copy, &self.workspace.root),
+            "seconds": seconds, "tree": merged.unwrap_or(saved).tree, "output": move_path(&run.text, copy, &self.workspace.root),
         });
         self.log.event("check", result.clone()).map_err(broken)?;
         Ok(result)
     }
 
-    async fn run_check_at(
+    async fn prepare_check(
         &mut self,
         copy: &Path,
         check: &Value,
         saved: &Snapshot,
         merged: Option<&Snapshot>,
         mount: Option<Mount>,
-    ) -> Result<Result<(tools::BashRun, f64), String>, Stop> {
+    ) -> Result<Result<std::process::Command, String>, Stop> {
         let prepared = match merged {
             Some(merged) => self.prepare_at(copy, saved, merged, mount).await?,
             None => self.prepare_to_run(copy, saved, mount).await?,
@@ -295,22 +347,16 @@ impl Session {
         }
         let command = check["command"].as_str().unwrap_or("");
         let command = if mount.is_some() { command.into() } else { move_path(command, &self.workspace.root, copy) };
-        let command = match self.command_at(copy, mount, vec!["-c".into(), command.into()]) {
-            Ok(command) => command,
-            Err(problem) => return Ok(Err(problem)),
-        };
-        // Without a timeout of its own, a check ends with the run at the latest.
-        let timeout = check["timeout"].as_u64().unwrap_or(self.time_left().as_secs() + 1);
-        let started = Instant::now();
-        let mut run = self.attend(tools::capture(command, timeout)).await?;
-        let seconds = (started.elapsed().as_secs_f64() * 10.).round() / 10.;
-        // Ends what the check left running, because it could still write to these files.
-        run.background = None;
-        Ok(Ok((run, seconds)))
+        Ok(self.command_at(copy, mount, vec!["-c".into(), command.into()]))
     }
 }
 
-fn describe(check: &Value, result: &Value, checks: &Checks) -> String {
+fn cannot<T>(check: &Value, problem: &str) -> Result<T, Stop> {
+    end("blocked", format!("The check {} could not run: {problem}", id(check)))
+}
+
+/// The command with its output, for the agent.
+pub fn describe(check: &Value, result: &Value, checks: &Checks) -> String {
     let output = result["output"].as_str().unwrap_or("").trim_end();
     let cut = output.char_indices().rev().nth(SHOWN - 1).map_or(0, |(at, _)| at);
     let output = if cut > 0 { format!("[...]\n{}", &output[cut..]) } else { output.to_string() };
