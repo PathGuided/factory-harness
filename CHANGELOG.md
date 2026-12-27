@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
 ### Changed
 - Modulator is updated to commit `e31e8c69`. Its reminders now arrive in a separate message that starts with `[Modulator]`, not inside a tool result.
 - A reviewer is told which commands were killed at their time limit earlier in the run, so that it does not wait for the same ones again.

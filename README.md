@@ -166,7 +166,7 @@ This `Containerfile` is for a Node.js project:
 
 ```dockerfile
 FROM docker.io/library/rust:1-bookworm AS build
-RUN cargo install --locked --git https://github.com/PathGuided/factory-harness --tag v0.1.0
+RUN cargo install --locked --git https://github.com/PathGuided/factory-harness --tag v0.2.0
 
 FROM docker.io/library/node:24-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
@@ -209,7 +209,12 @@ A [review](#isolated-review) of 80 tool calls adds about 8 MB while it runs. It 
 
 ## Steps
 
-If your spec is already divided into steps, the harness can do the independent ones at the same time. It is **off by default**: in our first trials, on plans of 5 to 8 steps, it was not faster than one agent, and it usually cost more. Most of the work in those plans was in one row of steps that need each other. It may help when most steps are independent, which we have not measured yet.
+If your spec is already divided into steps, the harness can do the independent ones at the same time. It is **off by default**, because our first trials gave mixed results:
+
+- **Plans of 5 to 8 steps:** it was not faster than one agent, and it usually cost more. Most of the work was in one row of steps that need each other.
+- **One plan of 26 steps, run once:** it took about as long as one agent and cost almost three times as much. Its work passed the review, while the third and last review of the other still found problems. But it also broke existing tests that neither the plan nor the reviewer ran.
+
+So give `--checks` commands that also run the existing tests around the change.
 
 ```sh
 factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --steps ../spec-steps.json --checks ../plan.json
