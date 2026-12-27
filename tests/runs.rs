@@ -1927,6 +1927,29 @@ fn a_cancelled_run_leaves_no_check_behind() {
 }
 
 #[test]
+fn an_abort_ends_the_search_for_existing_tests() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), Reply::Text("Still done.")]);
+    // A search that does not end while the test waits. All other commands go to the real Git.
+    let git = project.root.join("bin/git");
+    std::fs::create_dir(git.parent().unwrap()).unwrap();
+    let slow =
+        "#!/bin/sh\ncase \" $* \" in *' grep '*) echo $$ >> $HOME/searches; exec sleep 100 ;; esac\nPATH=${PATH#*:}\nexec git \"$@\"\n";
+    std::fs::write(&git, slow).unwrap();
+    std::fs::set_permissions(&git, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    commit(&project, &[("a.test.js", "grep -q hello './greeting.txt'\n")]);
+    let mut run = project.run(&provider, &["--test-command", "sh"]);
+    assert_eq!(lines_of(&project, "home/searches", 1).len(), 1);
+    run.send(json!({ "type": "abort", "message": "Mention the comma in your report." }));
+    // The files are the same as before the message, but the first search says nothing about them.
+    let searches = lines_of(&project, "home/searches", 2);
+    assert_eq!(searches.len(), 2);
+    run.send(json!({ "type": "abort" }));
+    let (code, result) = run.end();
+    assert_eq!((code, &result["outcome"]), (130, &json!("cancelled")), "{result}");
+    assert!(searches.iter().all(|pid| gone(pid)), "{searches:?}");
+}
+
+#[test]
 fn existing_tests_that_cannot_run_together_are_still_compared() {
     let mut script = vec![edit()];
     script.extend((0..8).map(|_| Reply::Text("Done.")));

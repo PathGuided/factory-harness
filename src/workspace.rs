@@ -1,18 +1,19 @@
 //! The Git checkout: what changed, and copies of it that survive the container.
 use crate::layer;
-use crate::process::{self, Identity};
+use crate::process::{self, Group, Identity};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 /// How much of the conflicts in one file the agent is shown.
 const MAX_CONFLICT: usize = 4000;
 
+#[derive(Clone)]
 pub struct Workspace {
     pub root: PathBuf,
     identity: Identity,
@@ -390,7 +391,8 @@ impl Workspace {
     /// The test files of the commit `start` that name a file which `tree` changed, or are one or have
     /// its name. The files that changed take turns, so one that many tests name does not push the
     /// tests of another to the end. The second list has the ones that the change deleted.
-    pub fn tests_around(&self, start: &str, tree: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    /// This can take long after a large change. Dropping the future kills the search.
+    pub async fn tests_around(&self, start: &str, tree: &str) -> Result<(Vec<String>, Vec<String>), String> {
         const QUIET: [&str; 2] = ["-c", "core.quotePath=false"];
         let lines = |args: &[&str]| self.git(&[&QUIET, args].concat()).map(|text| text.lines().map(String::from).collect::<Vec<_>>());
         let mut changed = lines(&["diff-tree", "-r", "--no-renames", "--name-only", "--diff-filter=MDT", start, tree])?;
@@ -412,10 +414,14 @@ impl Workspace {
                 search.args(["-e", &pattern]);
             }
             search.arg(start);
-            let run = process::run(search, None, GIT_TIMEOUT).map_err(|error| error.to_string())?;
+            search.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let child = tokio::process::Command::from(search).spawn().map_err(|error| error.to_string())?;
+            let _group = Group(child.id().expect("a running child") as i32);
+            let run = tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output()).await;
+            let run = run.unwrap_or_else(|_| Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT))).map_err(|error| error.to_string())?;
             // Exit code 1 means that nothing was found.
-            if run.code > 1 {
-                return Err(format!("git grep failed: {}", run.stderr.trim()));
+            if !matches!(run.status.code(), Some(0 | 1)) {
+                return Err(format!("git grep failed: {}", String::from_utf8_lossy(&run.stderr).trim()));
             }
             let found = String::from_utf8_lossy(&run.stdout);
             let found: HashSet<_> = found.lines().filter_map(|line| line.split_once(':')).map(|(_, path)| path).collect();
@@ -690,8 +696,8 @@ mod tests {
         assert!(editable_copy_paths(&root.path().join("no-venv")).is_empty());
     }
 
-    #[test]
-    fn tests_around_a_change_name_a_changed_file() {
+    #[tokio::test]
+    async fn tests_around_a_change_name_a_changed_file() {
         let root = tempfile::tempdir().unwrap();
         let run = |script: &str| {
             let run = Command::new("sh").current_dir(root.path()).args(["-ec", script]).output().unwrap();
@@ -730,7 +736,7 @@ mod tests {
         let workspace = Workspace::open(root.path(), Identity(None), "id").unwrap();
         let start = workspace.head().unwrap();
         let tree = workspace.working_tree().unwrap();
-        let (mut found, deleted) = workspace.tests_around(&start, &tree).unwrap();
+        let (mut found, deleted) = workspace.tests_around(&start, &tree).await.unwrap();
         assert_eq!(deleted, ["test/deleted.test.js"]);
         let place = |name: &str| found.iter().position(|path| path == name).unwrap();
         assert!(place("src/list/escaped.test.ts") < place("src/deep/more3.test.ts"), "{found:?}");
@@ -755,6 +761,6 @@ mod tests {
         ];
         assert_eq!(found, expected);
         let same = workspace.git(&["rev-parse", "HEAD^{tree}"]).unwrap();
-        assert_eq!(workspace.tests_around(&start, &same).unwrap(), (vec![], vec![]));
+        assert_eq!(workspace.tests_around(&start, &same).await.unwrap(), (vec![], vec![]));
     }
 }

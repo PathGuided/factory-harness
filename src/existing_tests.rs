@@ -78,9 +78,13 @@ impl Session {
             return Ok(None);
         }
         let commit = self.start_commit.clone();
-        let found = self.workspace.git(&["rev-parse", &format!("{commit}^{{tree}}")]);
-        let found = found.and_then(|tree| Ok((tree, self.workspace.tests_around(&commit, &files.saved.tree)?)));
-        let (tree, (mut open, deleted)) = match found {
+        // `attend` needs the whole session, so the search has a workspace of its own.
+        let workspace = self.workspace.clone();
+        let search = async {
+            let tree = workspace.git(&["rev-parse", &format!("{commit}^{{tree}}")])?;
+            Ok::<_, String>((tree, workspace.tests_around(&commit, &files.saved.tree).await?))
+        };
+        let (tree, (mut open, deleted)) = match self.attend(search).await? {
             Ok(found) => found,
             Err(problem) => return end("blocked", format!("The existing tests could not be found. {problem}")),
         };
