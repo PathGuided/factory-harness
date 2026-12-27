@@ -927,7 +927,7 @@ impl Session {
             return Ok(());
         }
         if let Some(reason) = attempt["blocked"].as_str() {
-            if self.reviews >= MAX_REVIEWS && NO_REVIEW_LEFT.iter().any(|why| reason.contains(why)) {
+            if self.reviews >= MAX_REVIEWS && review_limit_is_the_blocker(reason) {
                 return end("blocked", self.no_review_left());
             }
             return end("blocked", reason);
@@ -1187,6 +1187,20 @@ impl Session {
         self.log.close();
         result
     }
+}
+
+fn review_limit_is_the_blocker(reason: &str) -> bool {
+    let Some((blocker, skipped)) = reason.split_once(" Review skipped: ") else { return false };
+    matches!(
+        blocker,
+        "The last review asked for fixes and no later review passed." | "The current changes did not get the required review."
+    ) && NO_REVIEW_LEFT.iter().any(|why| skipped.starts_with(why))
+}
+
+#[test]
+fn review_limit_does_not_replace_open_finish_checks() {
+    let reason = "Finish checks still open: inspect-diff. Review skipped: the limit on automatic reviews for this session was reached.";
+    assert!(!review_limit_is_the_blocker(reason));
 }
 
 pub fn text_of(reply: &Value) -> String {
