@@ -577,6 +577,24 @@ fn resume_cannot_start_a_fourth_review() {
     assert_eq!(provider.requests().len(), 8);
 }
 
+// cargo test --test runs a_repair_after_the_third_review_stays_unreviewed
+#[test]
+fn a_repair_after_the_third_review_stays_unreviewed() {
+    let mut script = vec![];
+    for problem in ["The comma is missing", "The name is missing", "The full stop is missing"] {
+        script.extend([bash("echo goodbye >> greeting.txt"), Reply::Text("Changed the greeting."), verdict(&[problem])]);
+    }
+    script.extend([bash("echo . >> greeting.txt"), Reply::Text("Added the full stop."), Reply::Text("Nothing to change.")]);
+    let (_root, project, provider) = setup_review(script);
+    // Modulator stops the first process, and the harness the resumed one. Both must name the limit.
+    let runs = [project.run(&provider, &[]).end(), project.resume(&provider, &project.checkout(), &[]).end()];
+    for (code, result) in runs {
+        assert_eq!((code, &result["reviews"], &result["reviewed"]), (3, &json!(3), &json!(false)), "{result}");
+        assert!(result["reason"].as_str().unwrap().contains("three reviews"), "{result}");
+    }
+    assert_eq!(provider.requests().len(), 12, "a resumed run gets no fourth review");
+}
+
 // cargo test --test runs a_review_pass_does_not_cover_restored_findings
 #[test]
 fn a_review_pass_does_not_cover_restored_findings() {

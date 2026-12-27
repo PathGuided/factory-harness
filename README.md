@@ -300,6 +300,7 @@ When the agent says it is done and its checks pass, a second session reviews the
 - **It starts fresh.** The reviewer gets the spec, your later messages and the agent's report. It does not see the agent's conversation. It is also told which commands were killed at their time limit earlier in the run, so that it does not wait for them again.
 - **It works on a copy.** The copy is a separate Git repository with the same history and the agent's changes. The reviewer can run commands there, and the copy is deleted afterwards. Files that Git ignores, such as installed dependencies, are not in it, so the reviewer installs what it needs.
 - **Its findings go back to the agent.** The agent fixes each one, or rejects it and names the requirement that the fix would break. Then a new reviewer checks the changed work. A run has at most three reviews.
+- **The last repair can stay unreviewed.** If the files change after the third review, the run ends as `blocked`, even if the agent fixed every finding. `resume` does not add reviews, so check those changes yourself.
 - **An open finding is not success.** If findings are neither fixed nor rejected, or the last changes did not pass a review, the run ends as `blocked`.
 
 The review uses the same model unless you choose another:
@@ -447,7 +448,7 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | --- | --- | --- |
 | `0` | `finished` | Look at `checks`, `reviewed`, `rejected_findings`, `witness` and `second_look`, then at the changes. |
 | `2` | `error` | Read the message on stderr. |
-| `3` | `blocked` | Read `reason`: a check still fails, a review finding is open, or nothing was changed. |
+| `3` | `blocked` | Read `reason`: a check still fails, a review finding is open, no review is left for the last changes, or nothing was changed. |
 | `4` | `out-of-budget` | Resume to give it more money or time. |
 | `5` | `turn-limit` | Resume to give it more turns. |
 | `6` | `needs-decision` | Answer, then resume with `--answer`. |
