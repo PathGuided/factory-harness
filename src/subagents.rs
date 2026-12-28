@@ -312,7 +312,7 @@ impl Session {
         command.args(model.reasoning.iter().flat_map(|effort| ["--reasoning", effort]));
         command.args(self.stacks.iter().flat_map(|stack| ["--stack", stack]));
         command.arg(format!("--budget={}", order.budget)).arg(format!("--minutes={}", order.time.as_secs_f64() / 60.));
-        command.arg(format!("--turns={}", self.limits.turns)).args(self.shell_user_arg());
+        command.args(self.shell_user_arg());
         if let Some(probes) = order.probes {
             command.arg("--probes").arg(probes);
         }

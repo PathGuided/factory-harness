@@ -38,7 +38,6 @@ const CHECK_HINT: &str =
 pub struct Limits {
     pub budget_usd: f64,
     pub time: Duration,
-    pub turns: u64,
     pub decision_wait: Duration,
     /// How many parts of the work the agent may give away at once.
     pub subagents: usize,
@@ -84,7 +83,6 @@ pub fn exit_code(outcome: &str) -> i32 {
         "finished" => 0,
         "blocked" => 3,
         "out-of-budget" => 4,
-        "turn-limit" => 5,
         "needs-decision" => 6,
         "provider-unavailable" => 7,
         "cancelled" => 130,
@@ -480,9 +478,6 @@ impl Session {
         }
         if self.cost >= self.limits.budget_usd {
             return end("out-of-budget", format!("Spending limit of ${:.2} reached.", self.limits.budget_usd));
-        }
-        if self.agent.turns >= self.limits.turns {
-            return end("turn-limit", format!("Turn limit of {} reached.", self.limits.turns));
         }
         Ok(())
     }

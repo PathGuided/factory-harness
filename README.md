@@ -334,7 +334,7 @@ It is off by default. This is what happens when the agent is done and its checks
 
 - **It takes the place of the review.** Then `reviewed` is `false` and `review_model` is `null` in the result. To have both, also give `--review-model`. The review comes first, and repairs are reviewed again.
 - **Read `witness` in the result.** Its `outcome` is `none` (nothing found), `passed` (found and repaired), `failing` or `skipped` (not everything was checked). A run with a failing probe can still end as `finished`, because the probe can be wrong. `probes` says what each one expects.
-- **If the witness stops with an error or reaches a limit,** `reason` says why. The outcome is then `skipped`, or `failing` if a probe had already failed. If the agent investigates a failing probe, it can still hit the run's spending, time or turn limit.
+- **If the witness stops with an error or reaches a limit,** `reason` says why. The outcome is then `skipped`, or `failing` if a probe had already failed. If the agent investigates a failing probe, it can still hit the run's spending or time limit.
 - **It costs money and time.** The search gets at most half of the money and half of the time that is left. A probe has 90 seconds, and one that does not end counts as failing.
 - **It searches once,** and again after a new message from you or a `resume`.
 
@@ -355,10 +355,10 @@ factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --secon
 - **It is off by default.** We have not measured yet whether it makes runs better.
 - **It happens once.** A `resume` or a new message from you does not start another, even if the first was skipped or failed. With `--witness` and no `--review-model` there is no review, and the second look still happens.
 - **The agent gets the picks.** It works on them as it does on any other instruction. If it changes files, the checks, review and witness apply to the new files as usual.
-- **If the second look fails or is skipped,** the run can still finish. A provider error, a timeout or an unusable reply ends the second look. To start it, the agent needs at least two turns, some money and more than a minute left.
-- **Checking the picks uses the run's remaining budget, time and turns.** Even if the agent changes no files, the run can end as `out-of-budget` or `turn-limit`.
+- **If the second look fails or is skipped,** the run can still finish. A provider error, a timeout or an unusable reply ends the second look. To start it, the agent needs some money and more than a minute left.
+- **Checking the picks uses the run's remaining budget and time.** Even if the agent changes no files, the run can end as `out-of-budget`.
 - **Read `second_look` in the result.** It is `null` without the option or if it did not happen in this process. Otherwise it has the `model`, `status` (`delivered`, `skipped` or `failed`), `reason`, `picks` and `cost_usd`. The event with the same name has the same fields.
-- **It costs money and time.** The request counts toward `--budget` and `--minutes`, but not toward `--turns`. It has at most three minutes, and leaves the last minute of the run to the agent.
+- **It costs money and time.** The request counts toward `--budget` and `--minutes`. It has at most three minutes, and leaves the last minute of the run to the agent.
 - **Use another model.** `--second-look-provider` pins the provider, as `--witness-provider` does. `resume` keeps the model of the run.
 
 ---
@@ -379,7 +379,7 @@ The agent decides when to use it, for parts that change different files or for a
 - **[Mergiraf](https://mergiraf.org) helps if it is installed.** It understands the syntax of many languages, so it can merge some changes that Git reports as a conflict, such as two new entries in `package.json`. Put `mergiraf` on the `PATH` of the container to use it.
 - **The whole result is checked.** Checks that passed before the merge no longer count, and the [review](#isolated-review) covers the merged work.
 
-Subagents share the run's `--budget` and `--minutes`. When they start, each gets an equal part of the money that is left, and one part is kept for the agent. `--turns` applies to each one. They cannot start subagents or ask you for a decision. A command from you with `abort` stops them; `steer` waits until they have ended.
+Subagents share the run's `--budget` and `--minutes`. When they start, each gets an equal part of the money that is left, and one part is kept for the agent. They cannot start subagents or ask you for a decision. A command from you with `abort` stops them; `steer` waits until they have ended.
 
 Each subagent is another process of this program, with a run folder of its own under `subagents/` in the run folder. Expect about 15 MB of memory for each. This needs Git `>= 2.38`.
 
@@ -434,7 +434,6 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `--message <text>` | | An instruction to add. `resume` only. |
 | `--budget <dollars>` | `5` | Stop after this much spending. |
 | `--minutes <n>` | `60` | Stop after this time. Waiting for a decision does not count. |
-| `--turns <n>` | `200` | Stop after this many model replies. Each review has its own count with the same limit. The notes for [long runs](#long-runs) and the [second look](#second-look) cost money but are not counted. |
 | `--decision-wait <minutes>` | `30` | How long to wait for a decision before saving and exiting. |
 | `--subagents <n>` | `0` | Let the agent use up to this many [subagents](#subagents) at once. `resume` keeps the number of the run. |
 | `--parallel <n>` | `4` | How many [steps](#steps) can run at once. `resume` keeps the number of the run. |
@@ -450,7 +449,6 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `2` | `error` | Read the message on stderr. |
 | `3` | `blocked` | Read `reason`: a check still fails, a review finding is open, no review is left for the last changes, or nothing was changed. |
 | `4` | `out-of-budget` | Resume to give it more money or time. |
-| `5` | `turn-limit` | Resume to give it more turns. |
 | `6` | `needs-decision` | Answer, then resume with `--answer`. |
 | `7` | `provider-unavailable` | Fix the cause or wait, then resume. |
 | `130` | `cancelled` | Resume to continue. |
