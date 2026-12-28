@@ -8,8 +8,6 @@ use std::time::Duration;
 
 const SYSTEM: &str = "You check a code change against its requirements. You have no tools. Answer in one reply.";
 const LIMIT: Duration = Duration::from_secs(180);
-/// Time that the request leaves for the agent, which must still check the parts and finish.
-const REPAIR: Duration = Duration::from_secs(60);
 
 pub struct SecondLook {
     pub model: Model,
@@ -44,9 +42,8 @@ impl Session {
     async fn look_again(&mut self, model: &Model) -> Result<Answer, Stop> {
         let skipped = |reason: &str| Ok(Err(("skipped", reason.to_string())));
         let failed = |reason: String| Ok(Err(("failed", reason)));
-        let limit = LIMIT.min(self.time_left().saturating_sub(REPAIR));
-        if limit.is_zero() || self.cost >= self.limits.budget_usd {
-            return skipped("Too little time or money was left.");
+        if self.cost >= self.limits.budget_usd {
+            return skipped("Too little money was left.");
         }
         if let Some(problem) = self.save_files() {
             return failed(format!("The files could not be saved. {problem}"));
@@ -69,8 +66,8 @@ impl Session {
             let offer = client.offer(&asked).await?;
             client.complete(&asked, &offer, SYSTEM, &messages, &[], |_, _| {}).await
         };
-        let reply = match tokio::time::timeout(limit, self.attend(work)).await {
-            Err(_) => return failed(format!("There was no reply within {} seconds.", limit.as_secs())),
+        let reply = match tokio::time::timeout(LIMIT, self.attend(work)).await {
+            Err(_) => return failed(format!("There was no reply within {} seconds.", LIMIT.as_secs())),
             Ok(reply) => match reply? {
                 Err(failure) => return failed(failure.reason),
                 Ok(reply) => reply,

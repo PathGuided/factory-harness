@@ -37,8 +37,7 @@ const CHECK_HINT: &str =
 
 pub struct Limits {
     pub budget_usd: f64,
-    pub time: Duration,
-    pub decision_wait: Duration,
+    pub decision_wait: Option<Duration>,
     /// How many parts of the work the agent may give away at once.
     pub subagents: usize,
     /// The checkout of the run that started this one for a part of its work.
@@ -311,7 +310,6 @@ impl Session {
     pub async fn attend<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Stop> {
         tokio::pin!(work);
         loop {
-            let left = self.time_left();
             self.beat();
             tokio::select! {
                 biased;
@@ -322,7 +320,6 @@ impl Session {
                     None => self.listening = false,
                 },
                 result = &mut work => return Ok(result),
-                _ = tokio::time::sleep(left) => return end("out-of-budget", self.time_reason()),
                 _ = tokio::time::sleep(crate::steps::BEAT), if self.steps.is_some() => {}
             }
         }
@@ -464,18 +461,7 @@ impl Session {
 
     // Limits ---------------------------------------------------------------------
 
-    pub fn time_left(&self) -> Duration {
-        (self.limits.time + self.waited).saturating_sub(self.started.elapsed())
-    }
-
-    fn time_reason(&self) -> String {
-        format!("Time limit of {} minutes reached.", self.limits.time.as_secs() / 60)
-    }
-
     pub fn check_limits(&self) -> Result<(), Stop> {
-        if self.time_left().is_zero() {
-            return end("out-of-budget", self.time_reason());
-        }
         if self.cost >= self.limits.budget_usd {
             return end("out-of-budget", format!("Spending limit of ${:.2} reached.", self.limits.budget_usd));
         }
@@ -646,12 +632,11 @@ impl Session {
         let minutes = (self.started.elapsed() - self.waited).as_secs() / 60;
         let window = if self.agent.offer.context > 0 { format!(" of {}", self.agent.offer.context) } else { String::new() };
         format!(
-            "[harness] turn {} | context {}{window} tokens | ${:.2} of ${:.2} | {minutes} of {} min",
+            "[harness] turn {} | context {}{window} tokens | ${:.2} of ${:.2} | {minutes} min",
             self.agent.earlier_turns + self.agent.turns,
             self.agent.context,
             self.cost,
-            self.limits.budget_usd,
-            self.limits.time.as_secs() / 60
+            self.limits.budget_usd
         )
     }
 
@@ -819,12 +804,13 @@ impl Session {
         if !self.listening {
             return unload();
         }
-        let deadline = tokio::time::Instant::now() + self.limits.decision_wait;
+        let deadline = self.limits.decision_wait.map(|wait| tokio::time::Instant::now() + wait);
+        let until = self.limits.decision_wait.map(|wait| now_ms() + wait.as_millis() as u64);
         self.log
             .event(
                 "decision_wait",
                 json!({
-                    "request_id": pending.request_id, "until": now_ms() + self.limits.decision_wait.as_millis() as u64,
+                    "request_id": pending.request_id, "until": until,
                 }),
             )
             .map_err(broken)?;
@@ -842,7 +828,7 @@ impl Session {
                     },
                     None => { self.listening = false; break unload(); }
                 },
-                _ = tokio::time::sleep_until(deadline) => break unload(),
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => break unload(),
                 _ = tokio::time::sleep(crate::steps::BEAT), if self.steps.is_some() => {}
             }
         };

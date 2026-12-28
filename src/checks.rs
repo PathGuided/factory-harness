@@ -285,8 +285,8 @@ impl Session {
                 return Err(stop);
             }
         };
-        // Without a timeout of its own, a check ends with the run at the latest.
-        let timeout = check["timeout"].as_u64().unwrap_or(self.time_left().as_secs() + 1);
+        // Without a timeout of its own, give a single check up to an hour.
+        let timeout = check["timeout"].as_u64().unwrap_or(3600);
         let running = async move {
             let started = Instant::now();
             let mut run = tools::capture(command, timeout).await;

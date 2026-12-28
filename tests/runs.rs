@@ -81,6 +81,7 @@ fn a_run_waits_for_a_decision_and_continues_with_the_answer() {
     let (_root, project, provider) = setup(vec![edit(), call("request_decision", decision()), Reply::Text("Kept the greetings.")]);
     let mut run = project.run(&provider, &[]);
     let request = run.event("decision_wait");
+    assert_eq!(request["until"], Value::Null, "default decision wait has no deadline: {request}");
     let id = request["request_id"].clone();
     run.send(json!({ "type": "answer", "id": 1, "request_id": "other", "choice": 1 }));
     assert_eq!(run.event("response")["success"], false);
@@ -1640,15 +1641,13 @@ fn a_second_look_happens_when_a_witness_takes_the_place_of_the_review() {
 
 #[test]
 fn a_second_look_skipped_for_a_limit_is_not_repeated_after_a_resume() {
-    // The agent needs some money and more than a minute left to check what it is told.
-    for limit in [["--budget", "0.02"], ["--minutes", "1"]] {
-        let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), Reply::Text("Done again.")]);
-        let (code, result) = project.run(&provider, &[&SECOND_LOOK[..], &limit].concat()).end();
-        assert_eq!((code, &result["second_look"]["status"]), (0, &json!("skipped")), "{result}");
-        let (code, result) = project.resume(&provider, &project.checkout(), &["--message", "More."]).end();
-        assert_eq!((code, &result["second_look"]), (0, &Value::Null), "{result}");
-        assert!(!provider.requests().iter().any(is_second_look));
-    }
+    // The agent needs some money left to check what it is told.
+    let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), Reply::Text("Done again.")]);
+    let (code, result) = project.run(&provider, &[&SECOND_LOOK[..], &["--budget", "0.02"]].concat()).end();
+    assert_eq!((code, &result["second_look"]["status"]), (0, &json!("skipped")), "{result}");
+    let (code, result) = project.resume(&provider, &project.checkout(), &["--message", "More."]).end();
+    assert_eq!((code, &result["second_look"]), (0, &Value::Null), "{result}");
+    assert!(!provider.requests().iter().any(is_second_look));
 }
 
 #[test]

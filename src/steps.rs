@@ -409,7 +409,6 @@ impl Session {
                     task,
                     model: &model,
                     budget: unit.budget,
-                    time: self.time_left(),
                     probes: None,
                     after: after.map(|(dir, _)| dir),
                 };

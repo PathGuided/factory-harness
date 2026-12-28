@@ -31,7 +31,6 @@ pub struct Order<'a> {
     pub task: String,
     pub model: &'a Model,
     pub budget: f64,
-    pub time: Duration,
     /// For a witness: the folder where it saves its probes.
     pub probes: Option<&'a Path>,
     /// The run folder of a finished part. This one continues its conversation.
@@ -108,7 +107,6 @@ impl Session {
                 ),
                 model: &model,
                 budget,
-                time: self.time_left(),
                 probes: None,
                 after: None,
             };
@@ -311,7 +309,7 @@ impl Session {
         command.args(["--model", &model.id]).args(model.pins.iter().flat_map(|pin| ["--provider", pin]));
         command.args(model.reasoning.iter().flat_map(|effort| ["--reasoning", effort]));
         command.args(self.stacks.iter().flat_map(|stack| ["--stack", stack]));
-        command.arg(format!("--budget={}", order.budget)).arg(format!("--minutes={}", order.time.as_secs_f64() / 60.));
+        command.arg(format!("--budget={}", order.budget));
         command.args(self.shell_user_arg());
         if let Some(probes) = order.probes {
             command.arg("--probes").arg(probes);
