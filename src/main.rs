@@ -143,12 +143,9 @@ struct Options {
     /// Stop after spending this many US dollars
     #[arg(long, default_value_t = 5.0)]
     budget: f64,
-    /// Stop after this many minutes, not counting waits for decisions
-    #[arg(long, default_value_t = 60.0)]
-    minutes: f64,
-    /// Minutes to wait for a decision before saving the run and exiting
-    #[arg(long, default_value_t = 30.0)]
-    decision_wait: f64,
+    /// Minutes to wait for a decision before saving the run and exiting (waits indefinitely if omitted)
+    #[arg(long)]
+    decision_wait: Option<f64>,
     /// Let the agent give parts of the work to this many subagents at once
     #[arg(long)]
     subagents: Option<usize>,
@@ -293,19 +290,21 @@ fn pi_dir() -> Option<PathBuf> {
 }
 
 fn limits(options: &Options) -> Result<(Limits, Identity), String> {
-    let minutes = |value: f64, name: &str| {
-        Duration::try_from_secs_f64(value * 60.).map_err(|_| format!("--{name} must be a number of minutes, 0 or more."))
-    };
-    if options.budget.is_nan() || options.budget <= 0. {
-        return Err("--budget must be more than 0.".into());
+    if !options.budget.is_finite() || options.budget <= 0. {
+        return Err("--budget must be a finite number greater than 0.".into());
     }
+    let decision_wait = options
+        .decision_wait
+        .map(|value| {
+            Duration::try_from_secs_f64(value * 60.).map_err(|_| "--decision-wait must be a number of minutes, 0 or more.".to_string())
+        })
+        .transpose()?;
     let limits = Limits {
         budget_usd: options.budget,
         subagents: options.subagents.unwrap_or(0),
         part_of: options.part_of.clone(),
         probes: options.probes.clone(),
-        time: minutes(options.minutes, "minutes")?,
-        decision_wait: minutes(options.decision_wait, "decision-wait")?,
+        decision_wait,
     };
     let identity = options.shell_user.as_deref().map(Identity::parse).transpose().map_err(|error| format!("--shell-user: {error}."))?;
     Ok((limits, identity.unwrap_or_default()))
@@ -630,12 +629,9 @@ fn assemble(
             "model": format!("openrouter/{}", saved.model.id), "sessionId": saved.run_id, "tools": names, "saved": state,
         }),
     )?;
-    // A team pack can lower the limits.
+    // A team pack can lower the spending limit.
     if let Some(usd) = started["limits"]["max_spend_usd"].as_f64() {
         limits.budget_usd = limits.budget_usd.min(usd);
-    }
-    if let Some(ms) = started["limits"]["max_elapsed_ms"].as_f64() {
-        limits.time = limits.time.min(Duration::from_millis(ms as u64));
     }
     let call_ids = saved
         .messages

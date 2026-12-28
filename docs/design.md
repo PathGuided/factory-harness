@@ -89,7 +89,7 @@ When the review and the finish checks pass, and before the witness, another mode
 
 The change is the starting commit against the saved working tree, which includes new files that Git does not ignore. It comes from `git diff-tree`, which ignores the settings that people use for `git diff`, such as colors, context and external tools.
 
-The request is not part of the agent's conversation and does not count as a turn. Its cost and tokens count like those of a compaction note. The event log records one `second_look` event with the outcome, so a resumed run does not ask again, also after a skipped or failed attempt. The request ends after three minutes, or earlier to leave the agent a minute. The operator's commands and signals still work meanwhile. The model is looked up only then, so a resumed run can finish without it. An error, timeout, unusable reply or limit ends only the second look.
+The request is not part of the agent's conversation and does not count as a turn. Its cost and tokens count like those of a compaction note. The event log records one `second_look` event with the outcome, so a resumed run does not ask again, also after a skipped or failed attempt. The request ends after three minutes. The operator's commands and signals still work meanwhile. The model is looked up only then, so a resumed run can finish without it. An error, timeout, unusable reply or limit ends only the second look.
 
 ## Subagents
 

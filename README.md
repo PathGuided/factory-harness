@@ -8,7 +8,7 @@ Give it a Git checkout, a spec and an OpenRouter model. It works until the spec 
 | --- | --- |
 | The agent says it is done, but the changed code has no passing check | Refuses the finish and says which check to run. A run that keeps ignoring the check ends as `blocked`, not `finished`. |
 | The agent says it is done and its checks pass | Starts a fresh session that checks a copy of the work against the spec. The agent fixes what it finds, or rejects a finding and names the requirement that it would break. |
-| The agent needs a decision that it has no authority to make | Sends you a [decision request](https://github.com/PathGuided/decision-requests) and waits 30 minutes. Answer in time and the run continues at once. |
+| The agent needs a decision that it has no authority to make | Sends you a [decision request](https://github.com/PathGuided/decision-requests) and waits until you answer (or until `--decision-wait` expires). Answer and the run continues at once. |
 | The spec makes a document binding, and it is not there | Tells the agent to ask you for it instead of guessing what it says. |
 | Nobody answers in time | Saves the run and exits. Answer days later, and it continues in a fresh clone. |
 | The container is killed | Continues from the last completed step, if the run folder survived. |
@@ -77,7 +77,7 @@ cd /path/to/your-project
 factory-harness run ../spec.md --model tencent/hy4.1-flash --provider tencent/fp8 --budget 2
 ```
 
-> **This costs money.** Each run stops at $5 unless you set `--budget`. The limit is checked before each model request, so the last request can pass it by its own price.
+> **This costs money.** Each run stops at $5 unless you set `--budget`. The limit is checked before each model request, so the last request can pass it by its own price. A completed reply must report a valid cost, including zero for a free reply. The harness rejects an unpriced reply without retrying it.
 
 The agent leaves its changes **uncommitted** in the checkout. The last line on stdout is the result, and the [exit code](#exit-codes) says how the run ended.
 
@@ -127,13 +127,13 @@ The agent decides technical questions itself. It can ask only when the next step
 {"type":"decision_request","request_id":"2026-01-05T09-12-44-1f0c2a77-d1","request":{"headline":"Delete the 40 stored greetings?", ...}}
 ```
 
-**2. Answer within 30 minutes** and the run continues where it was. Send this on stdin, with the number of an option, your own text, or both:
+**2. Answer when ready** and the run continues where it was. Send this on stdin, with the number of an option, your own text, or both:
 
 ```json
 {"type":"answer","request_id":"2026-01-05T09-12-44-1f0c2a77-d1","choice":1,"text":"Ask again in March.","by":"Sam"}
 ```
 
-**3. Or answer later.** After 30 minutes the harness saves everything and exits with code `6`, so no container has to wait. When you have an answer, put the same JSON in a file and resume, in the same checkout or in a fresh clone:
+**3. Or answer later.** With `--decision-wait <minutes>` (or when stdin closes), the harness saves everything and exits with code `6`, so no container has to wait. When you have an answer, put the same JSON in a file and resume, in the same checkout or in a fresh clone:
 
 ```sh
 git clone <your project> work && cd work
@@ -142,7 +142,7 @@ factory-harness resume /path/to/run-folder --answer answer.json
 
 The harness restores the agent's changes and tells it how long it was away, what is missing in the new checkout, and how far the default branch has moved. Checks that passed before no longer count, so the agent runs them again before it can finish.
 
-Silence is never an answer. Change the wait with `--decision-wait <minutes>`. With `0`, or when stdin is closed, the harness saves and exits at once.
+Silence is never an answer. By default the harness waits indefinitely while stdin stays open. Set a timeout with `--decision-wait <minutes>`; with `0`, or when stdin is closed, the harness saves and exits at once.
 
 ### What you must keep
 
@@ -265,7 +265,7 @@ This is part of the format of [Verification Planning](https://github.com/PathGui
 
 - **Checks run before the agent starts.** So the agent knows which ones fail already. In the result, `before` shows this. A check that failed before the change and passes after it says more than one that always passed.
 - **They run again when the agent is done,** before the review. If one fails, the agent gets its output and continues. A result counts only for exactly the files it ran on, so changed files need new results. This includes files that a background program changes while a check runs.
-- **They cost time, not money.** They count toward `--minutes` and run one after another. Without a `timeout`, a check can take all the time that is left.
+- **They cost time, not money.** They run one after another. Without a `timeout`, each check can take up to an hour.
 - **Each one gets fresh files.** It runs in a private layer or a copy, as [subagents](#subagents) do, so nothing that it writes reaches your checkout or another check. A copy has installed dependencies, but no other files that Git ignores.
 - **Some gates do not run.** The harness leaves out those with `"required": false`, without a command, or with a `phase` other than `merge`. The result lists them as `not-run`.
 - **The plan cannot change during a run.** The agent cannot edit it, and `resume` uses the same one. But the agent can change the tests that a command runs, so look at those changes.
@@ -311,7 +311,7 @@ factory-harness run ../spec.md --model tencent/hy4.1-flash --review-model meta/m
 
 **Read `reviewed` in the result.** It is `true` only when a reviewer passed exactly these changes against the full task. It is `false` when the agent rejected a finding, or when your message arrived after the review started and changed no files. The result also lists the `findings` of the last review and the `rejected_findings`.
 
-**A review costs money and time.** Both count toward `--budget` and `--minutes`. To run without reviews, set `MODULATOR_DISABLE_RULES=fresh-self-review`, or add that rule to `disabled_rules` in `.modulator/config.json`.
+**A review costs money.** It counts toward `--budget`. To run without reviews, set `MODULATOR_DISABLE_RULES=fresh-self-review`, or add that rule to `disabled_rules` in `.modulator/config.json`.
 
 The reviewer is told to stay in its copy, but it runs as the same user as the agent. If the agent's files change during a review, that review does not count as a pass.
 
@@ -334,8 +334,8 @@ It is off by default. This is what happens when the agent is done and its checks
 
 - **It takes the place of the review.** Then `reviewed` is `false` and `review_model` is `null` in the result. To have both, also give `--review-model`. The review comes first, and repairs are reviewed again.
 - **Read `witness` in the result.** Its `outcome` is `none` (nothing found), `passed` (found and repaired), `failing` or `skipped` (not everything was checked). A run with a failing probe can still end as `finished`, because the probe can be wrong. `probes` says what each one expects.
-- **If the witness stops with an error or reaches a limit,** `reason` says why. The outcome is then `skipped`, or `failing` if a probe had already failed. If the agent investigates a failing probe, it can still hit the run's spending or time limit.
-- **It costs money and time.** The search gets at most half of the money and half of the time that is left. A probe has 90 seconds, and one that does not end counts as failing.
+- **If the witness stops with an error or reaches a limit,** `reason` says why. The outcome is then `skipped`, or `failing` if a probe had already failed. If the agent investigates a failing probe, it can still hit the run's spending limit.
+- **It costs money.** The search gets at most half of the money that is left. A probe has 90 seconds, and one that does not end counts as failing.
 - **It searches once,** and again after a new message from you or a `resume`.
 
 Use a model from another family than the agent's: it is less likely to overlook the same things. Where [layers](#layers) are not possible, the harness copies `node_modules`, `.venv`, `venv`, `vendor`, `deps` and `_build`, so that probes can run. It copies no other files that Git ignores, such as `.env`.
@@ -355,11 +355,11 @@ factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --secon
 - **It is off by default.** We have not measured yet whether it makes runs better.
 - **It happens once.** A `resume` or a new message from you does not start another, even if the first was skipped or failed. With `--witness` and no `--review-model` there is no review, and the second look still happens.
 - **The agent gets the picks.** It works on them as it does on any other instruction. If it changes files, the checks, review and witness apply to the new files as usual.
-- **If the second look fails or is skipped,** the run can still finish. A provider error, a timeout or an unusable reply ends the second look. To start it, the agent needs some money and more than a minute left.
-- **Checking the picks uses the run's remaining budget and time.** Even if the agent changes no files, the run can end as `out-of-budget`.
+- **If the second look fails or is skipped,** the run can still finish. A provider error, a timeout or an unusable reply ends the second look. To start it, the agent needs some money left.
+- **Checking the picks uses the run's remaining budget.** Even if the agent changes no files, the run can end as `out-of-budget`.
 - **Read `second_look` in the result.** It is `null` without the option or if it did not happen in this process. Otherwise it has the `model`, `status` (`delivered`, `skipped` or `failed`), `reason`, `picks` and `cost_usd`. The event with the same name has the same fields.
   If the model finds nothing to check, the status is `delivered` with empty `picks`. The agent takes no extra turn.
-- **It costs money and time.** The request counts toward `--budget` and `--minutes`. It has at most three minutes, and leaves the last minute of the run to the agent.
+- **It costs money.** The request counts toward `--budget` and has a three-minute request timeout.
 - **Use another model.** `--second-look-provider` pins the provider, as `--witness-provider` does. `resume` keeps the model of the run.
 
 ---
@@ -380,7 +380,7 @@ The agent decides when to use it, for parts that change different files or for a
 - **[Mergiraf](https://mergiraf.org) helps if it is installed.** It understands the syntax of many languages, so it can merge some changes that Git reports as a conflict, such as two new entries in `package.json`. Put `mergiraf` on the `PATH` of the container to use it.
 - **The whole result is checked.** Checks that passed before the merge no longer count, and the [review](#isolated-review) covers the merged work.
 
-Subagents share the run's `--budget` and `--minutes`. When they start, each gets an equal part of the money that is left, and one part is kept for the agent. They cannot start subagents or ask you for a decision. A command from you with `abort` stops them; `steer` waits until they have ended.
+Subagents share the run's `--budget`. When they start, each gets an equal part of the money that is left, and one part is kept for the agent. They cannot start subagents or ask you for a decision. A command from you with `abort` stops them; `steer` waits until they have ended.
 
 Each subagent is another process of this program, with a run folder of its own under `subagents/` in the run folder. Expect about 15 MB of memory for each. This needs Git `>= 2.38`.
 
@@ -407,7 +407,7 @@ The rule engine from Modulator runs unchanged inside the program, in the `build`
 
 When a rule has advice about a tool call, the agent gets it after the results of that turn, in a separate message that starts with `[Modulator]`. So advice does not look like command output.
 
-Rules from your repository's `.modulator/` folder work too. Approve them first with [`modulator trust approve`](https://github.com/PathGuided/modulator/blob/main/docs/cli-and-configuration.md), and set `MODULATOR_STATE_DIR` to the folder that holds the approval. An approval is for one checkout path, so use the same path in every container. Rules without approval are skipped, and a `warning` event says so. The limits in `.modulator/config.json` can lower the spending and time limits of a run.
+Rules from your repository's `.modulator/` folder work too. Approve them first with [`modulator trust approve`](https://github.com/PathGuided/modulator/blob/main/docs/cli-and-configuration.md), and set `MODULATOR_STATE_DIR` to the folder that holds the approval. An approval is for one checkout path, so use the same path in every container. Rules without approval are skipped, and a `warning` event says so. The limits in `.modulator/config.json` can lower the spending limit of a run.
 
 [`engine/versions.json`](engine/versions.json) names the Modulator commit that is built in.
 
@@ -434,8 +434,7 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `--answer <file>` | | The answer to the open request. `resume` only. |
 | `--message <text>` | | An instruction to add. `resume` only. |
 | `--budget <dollars>` | `5` | Stop after this much spending. |
-| `--minutes <n>` | `60` | Stop after this time. Waiting for a decision does not count. |
-| `--decision-wait <minutes>` | `30` | How long to wait for a decision before saving and exiting. |
+| `--decision-wait <minutes>` | none (wait) | How long to wait for a decision before saving and exiting. Waits indefinitely if omitted. |
 | `--subagents <n>` | `0` | Let the agent use up to this many [subagents](#subagents) at once. `resume` keeps the number of the run. |
 | `--parallel <n>` | `4` | How many [steps](#steps) can run at once. `resume` keeps the number of the run. |
 | `--shell-user <uid>:<gid>` | the current user | Run commands and file tools as this user. |
@@ -449,7 +448,7 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `0` | `finished` | Look at `checks`, `reviewed`, `rejected_findings`, `witness` and `second_look`, then at the changes. |
 | `2` | `error` | Read the message on stderr. |
 | `3` | `blocked` | Read `reason`: a check still fails, a review finding is open, no review is left for the last changes, or nothing was changed. |
-| `4` | `out-of-budget` | Resume to give it more money or time. |
+| `4` | `out-of-budget` | Resume to give it more money. |
 | `6` | `needs-decision` | Answer, then resume with `--answer`. |
 | `7` | `provider-unavailable` | Fix the cause or wait, then resume. |
 | `130` | `cancelled` | Resume to continue. |

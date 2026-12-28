@@ -12,8 +12,6 @@ use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-/// Time that a search leaves for the agent to repair what it finds.
-const REPAIR: Duration = Duration::from_secs(60);
 /// The witness is told that a probe must end within a minute.
 const PROBE_SECONDS: u64 = 90;
 const COPY_SECONDS: u64 = 300;
@@ -142,16 +140,14 @@ impl Session {
 
     /// Let the witness look for violations, and run its probes again.
     async fn search(&mut self, witness: &mut Witness, requirements: &str, snapshot: &Snapshot) -> Result<Option<String>, Stop> {
-        let time = self.time_left().saturating_sub(REPAIR) / 2;
         let budget = (self.limits.budget_usd - self.cost) / 2.;
-        if time < REPAIR || budget <= 0. {
-            let what = if budget <= 0. { "spending" } else { "time" };
-            let reason = format!("The {what} limit leaves too little for a search.");
+        if budget <= 0. {
+            let reason = "The spending limit leaves too little for a search.".to_string();
             return self.end_phase(witness, Phase::Search, Some(reason), &[]).map(|()| None);
         }
         let mut probes = vec![];
         witness.search_skipped = Some("The run ended during the search.".into());
-        let ended = self.look_for_violations(witness, requirements, snapshot, budget, time, &mut probes).await;
+        let ended = self.look_for_violations(witness, requirements, snapshot, budget, &mut probes).await;
         // What was already proved stays proved, also if the rest was skipped or interrupted.
         let failing: Vec<_> = probes.iter().filter(|probe| fails(probe)).cloned().collect();
         witness.probes.extend(failing.iter().cloned());
@@ -202,13 +198,8 @@ impl Session {
         if failing.is_empty() {
             return Ok(None);
         }
-        let limit = match () {
-            _ if self.time_left() < REPAIR => Some("time"),
-            _ if self.cost >= self.limits.budget_usd => Some("spending"),
-            _ => None,
-        };
-        if let Some(limit) = limit {
-            witness.repeat_skipped = Some(format!("The {limit} limit left too little for a repair."));
+        if self.cost >= self.limits.budget_usd {
+            witness.repeat_skipped = Some("The spending limit left too little for a repair.".into());
             return Ok(None);
         }
         witness.told += 1;
@@ -232,7 +223,6 @@ impl Session {
         requirements: &str,
         snapshot: &Snapshot,
         budget: f64,
-        time: Duration,
         probes: &mut Vec<Value>,
     ) -> Result<Result<(), String>, Stop> {
         let parent = match self.witness_folder(witness) {
@@ -259,14 +249,8 @@ impl Session {
             )
             .map_err(broken)?;
         let task = self.engine("witnessTask", json!({ "task": requirements, "witnessDir": folder }))?;
-        let order = Order {
-            task: task.as_str().unwrap_or_default().into(),
-            model: &witness.model,
-            budget,
-            time,
-            probes: Some(&folder),
-            after: None,
-        };
+        let order =
+            Order { task: task.as_str().unwrap_or_default().into(), model: &witness.model, budget, probes: Some(&folder), after: None };
         let prepared = self.prepare_to_run(&part.copy, snapshot, mount).await;
         let running = match &prepared {
             Ok(Ok(())) => self.start_part(&part, mount, order).await,
@@ -307,10 +291,6 @@ impl Session {
                 skipped = Err(problem.into());
             } else if let Err(reason) = self.run_probe(witness, probe, snapshot, mount, true).await? {
                 skipped = Err(reason);
-                // The others may still run, unless the time is over.
-                if self.time_left().is_zero() {
-                    break;
-                }
             }
         }
         Ok(skipped)

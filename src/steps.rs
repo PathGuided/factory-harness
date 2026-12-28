@@ -405,14 +405,7 @@ impl Session {
         let process = match self.prepare_at(&part.copy, &place.files.saved, &committed(&start), place.mount).await? {
             Ok(()) => {
                 let model = self.agent.model.clone();
-                let order = Order {
-                    task,
-                    model: &model,
-                    budget: unit.budget,
-                    time: self.time_left(),
-                    probes: None,
-                    after: after.map(|(dir, _)| dir),
-                };
+                let order = Order { task, model: &model, budget: unit.budget, probes: None, after: after.map(|(dir, _)| dir) };
                 self.start_part(&part, place.mount, order).await
             }
             Err(problem) => Err(problem),

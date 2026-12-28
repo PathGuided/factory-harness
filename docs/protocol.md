@@ -33,7 +33,7 @@ Every event except `delta` has `seq`, `time` and `type`, and is saved in `events
 | `subagent_start` | `number`, `title`, `run_dir`, `files`, `budget_usd` | A subagent starts a part of the work. A witness has the title `Witness` and a `model`. `files` is `layer` or `copy`. Its events are in `events.jsonl` in its own `run_dir`. |
 | `subagent_end` | `number`, `outcome`, `reason`, `turns`, `cost_usd`, `changes` | A subagent ended. `changes` says in words what happened to its changes. |
 | `decision_request` | `request_id`, `call_id`, `request` | The agent needs a decision. |
-| `decision_wait` | `request_id`, `until` | Everything is saved. An answer on stdin is accepted until `until`. |
+| `decision_wait` | `request_id`, `until` | Everything is saved. An answer on stdin is accepted until `until` (`null` when waiting indefinitely). |
 | `decision_answer` | `request_id`, `answer` | An answer was accepted. |
 | `decision_returned` | `request` | A request named no missing authority, so the agent decides itself. |
 | `command` | `command`, `id`, `message`, `queued` | A `steer`, `follow_up` or `abort` was saved. |
