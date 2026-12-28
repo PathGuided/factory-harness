@@ -1407,17 +1407,17 @@ fn the_agent_is_told_when_repaired_work_breaks_again() {
 }
 
 #[test]
-fn a_witness_never_makes_the_run_exceed_its_turns() {
+fn a_witness_never_makes_the_run_exceed_its_budget() {
     let [save, reply] = witness(
         "echo 'exit 1' > PROBES/no.sh",
         r#"{"witnesses": [{"file": "no.sh", "rel_dest": "no.sh", "run_cmd": "sh no.sh", "summary": "Real"}]}"#,
     );
     let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), save, reply]);
     let mut args = WITNESS.to_vec();
-    args.extend(["--turns", "2"]);
+    args.extend(["--budget", "0.02"]);
     let (code, result) = project.run(&provider, &args).end();
-    assert_eq!((code, &result["witness"]["outcome"]), (0, &json!("failing")), "{result}");
-    assert_eq!(result["witness"]["reason"], "The turn limit left too little for a repair.");
+    assert_eq!((code, &result["witness"]["outcome"]), (0, &json!("skipped")), "{result}");
+    assert_eq!(result["witness"]["reason"], "The spending limit leaves too little for a search.");
 }
 
 #[test]
@@ -1626,8 +1626,8 @@ fn a_second_look_happens_when_a_witness_takes_the_place_of_the_review() {
 
 #[test]
 fn a_second_look_skipped_for_a_limit_is_not_repeated_after_a_resume() {
-    // The agent needs two turns and a minute to check what it is told.
-    for limit in [["--turns", "2"], ["--minutes", "1"]] {
+    // The agent needs some money and more than a minute left to check what it is told.
+    for limit in [["--budget", "0.02"], ["--minutes", "1"]] {
         let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), Reply::Text("Done again.")]);
         let (code, result) = project.run(&provider, &[&SECOND_LOOK[..], &limit].concat()).end();
         assert_eq!((code, &result["second_look"]["status"]), (0, &json!("skipped")), "{result}");

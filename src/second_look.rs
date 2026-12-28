@@ -44,9 +44,6 @@ impl Session {
     async fn look_again(&mut self, model: &Model) -> Result<Answer, Stop> {
         let skipped = |reason: &str| Ok(Err(("skipped", reason.to_string())));
         let failed = |reason: String| Ok(Err(("failed", reason)));
-        if self.limits.turns.saturating_sub(self.agent.turns) < 2 {
-            return skipped("Fewer than two turns were left.");
-        }
         let limit = LIMIT.min(self.time_left().saturating_sub(REPAIR));
         if limit.is_zero() || self.cost >= self.limits.budget_usd {
             return skipped("Too little time or money was left.");

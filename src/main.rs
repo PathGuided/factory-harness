@@ -146,9 +146,6 @@ struct Options {
     /// Stop after this many minutes, not counting waits for decisions
     #[arg(long, default_value_t = 60.0)]
     minutes: f64,
-    /// Stop after this many model replies
-    #[arg(long, default_value_t = 200)]
-    turns: u64,
     /// Minutes to wait for a decision before saving the run and exiting
     #[arg(long, default_value_t = 30.0)]
     decision_wait: f64,
@@ -304,7 +301,6 @@ fn limits(options: &Options) -> Result<(Limits, Identity), String> {
     }
     let limits = Limits {
         budget_usd: options.budget,
-        turns: options.turns,
         subagents: options.subagents.unwrap_or(0),
         part_of: options.part_of.clone(),
         probes: options.probes.clone(),

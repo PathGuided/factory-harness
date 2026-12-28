@@ -205,7 +205,6 @@ impl Session {
         let limit = match () {
             _ if self.time_left() < REPAIR => Some("time"),
             _ if self.cost >= self.limits.budget_usd => Some("spending"),
-            _ if self.agent.turns >= self.limits.turns => Some("turn"),
             _ => None,
         };
         if let Some(limit) = limit {
