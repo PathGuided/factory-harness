@@ -358,6 +358,7 @@ factory-harness run ../spec.md --model deepseek/deepseek-v4.1-flash-1214 --secon
 - **If the second look fails or is skipped,** the run can still finish. A provider error, a timeout or an unusable reply ends the second look. To start it, the agent needs some money and more than a minute left.
 - **Checking the picks uses the run's remaining budget and time.** Even if the agent changes no files, the run can end as `out-of-budget`.
 - **Read `second_look` in the result.** It is `null` without the option or if it did not happen in this process. Otherwise it has the `model`, `status` (`delivered`, `skipped` or `failed`), `reason`, `picks` and `cost_usd`. The event with the same name has the same fields.
+  If the model finds nothing to check, the status is `delivered` with empty `picks`. The agent takes no extra turn.
 - **It costs money and time.** The request counts toward `--budget` and `--minutes`. It has at most three minutes, and leaves the last minute of the run to the agent.
 - **Use another model.** `--second-look-provider` pins the provider, as `--witness-provider` does. `resume` keeps the model of the run.
 

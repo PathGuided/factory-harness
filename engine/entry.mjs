@@ -29,8 +29,13 @@ let reminder = null;
 const signal = () => new AbortController().signal;
 
 /** `saved` is `{ startCommit, task, messages }` from an earlier process. */
-export async function start({ saved, tools, ...options }) {
+export async function start({ saved, tools, disabledRules: optionDisabledRules = [], ...options }) {
   ({ role, sessionId } = options);
+  const envDisabledRules = (process.env.MODULATOR_DISABLE_RULES ?? '')
+    .split(',')
+    .map(id => id.trim())
+    .filter(Boolean);
+  const disabledRules = [...new Set([...envDisabledRules, ...optionDisabledRules])];
   session = await startModulator({
     mode: 'active', fileTools: true,
     // The harness runs the review, and answers with `reviewed`.
@@ -49,6 +54,7 @@ export async function start({ saved, tools, ...options }) {
     },
     stateDir: process.env.MODULATOR_STATE_DIR,
     ...options,
+    disabledRules,
     saved: saved ? parseSession({ version: 1, ...saved }, tools) : null,
     onDelivery: (event, actions, outcomes) => deliveries.push({ event: event.type, actions, outcomes }),
     onWarning: warning => warnings.push(String(warning)),

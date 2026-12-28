@@ -46,6 +46,21 @@ export function readdirSync(path, options) {
     : names;
 }
 
+export function opendirSync(path) {
+  const dir = pathOf(path);
+  const names = check(host.readdir(dir), path);
+  let index = 0;
+  return {
+    path: dir,
+    readSync() {
+      if (index >= names.length) return null;
+      const name = names[index++];
+      return Object.assign(lstatSync(`${dir}/${name}`), { name, parentPath: dir });
+    },
+    closeSync() {},
+  };
+}
+
 export const realpathSync = path => check(host.realpath(pathOf(path)), path);
 realpathSync.native = realpathSync;
 export const readlinkSync = path => check(host.readlink(pathOf(path)), path);

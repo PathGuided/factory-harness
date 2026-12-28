@@ -25,6 +25,7 @@ const SHIMS: &[(&str, &str)] = &[
     ("node:path", include_str!("../engine/shims/path.js")),
     ("node:url", include_str!("../engine/shims/url.js")),
     ("node:util", include_str!("../engine/shims/util.js")),
+    ("node:vm", include_str!("../engine/shims/vm.js")),
 ];
 
 /// Bundled packs and schemas appear below this path. The engine finds them

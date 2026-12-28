@@ -68,4 +68,6 @@ export const posix = { sep, delimiter, isAbsolute, normalize, join, resolve, dir
 
 /** The engine only asks whether a stored path is an absolute Windows path. */
 export const win32 = { sep: '\\', isAbsolute: path => /^(?:[A-Za-z]:)?[\\/]/.test(path) };
+posix.posix = posix;
+posix.win32 = win32;
 export default posix;
