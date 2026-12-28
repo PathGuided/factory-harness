@@ -1570,6 +1570,20 @@ fn a_second_look_is_delivered_once_and_not_again_after_a_resume() {
 }
 
 #[test]
+fn a_second_look_with_no_picks_succeeds_without_another_turn() {
+    let (_root, project, provider) = setup(vec![edit(), Reply::Text("Done."), second_look(Reply::Text(r#"{"requirements":[]}"#))]);
+    let mut run = project.run(&provider, &SECOND_LOOK);
+    let event = run.event("second_look");
+    let (code, result) = run.end();
+    assert_eq!((code, &result["outcome"], &result["turns"]), (0, &json!("finished"), &json!(2)), "{result}");
+    for look in [&event, &result["second_look"]] {
+        assert_eq!(look["status"], "delivered", "{look}");
+        assert_eq!(look.get("reason"), Some(&Value::Null));
+        assert_eq!(look["picks"], json!([]));
+    }
+}
+
+#[test]
 fn a_second_look_comes_after_the_review_and_before_the_witness() {
     let (_root, project, provider) = setup_review(vec![
         edit(),

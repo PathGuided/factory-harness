@@ -19,8 +19,8 @@ pub struct SecondLook {
     pub result: Value,
 }
 
-/// The picks and the message to the agent, or the status and the reason why there are none.
-type Answer = Result<(Value, String), (&'static str, String)>;
+/// A valid reply needs a message to the agent only when it names parts to check.
+type Answer = Result<(Value, Option<String>), (&'static str, String)>;
 
 impl Session {
     /// Returns what the agent must check again, or `None` if the run can go on to finish.
@@ -32,7 +32,7 @@ impl Session {
             Err(stop) => (Err(("failed", "It was interrupted.".into())), Some(stop)),
         };
         let (status, reason, picks, message) = match answer {
-            Ok((picks, message)) => ("delivered", None, picks, Some(message)),
+            Ok((picks, message)) => ("delivered", None, picks, message),
             Err((status, reason)) => (status, Some(reason), json!([]), None),
         };
         let result = json!({ "model": model.id, "status": status, "reason": reason, "picks": picks, "cost_usd": self.cost - before });
@@ -87,12 +87,15 @@ impl Session {
             return failed("The reply was cut off.".into());
         }
         let picks = self.engine("secondLookPicks", json!({ "text": text_of(&reply), "mode": request["mode"] })).unwrap_or(Value::Null);
-        if picks.as_array().is_none_or(Vec::is_empty) {
-            return failed("The reply named no parts to check.".into());
+        let Some(parts) = picks.as_array() else {
+            return failed("The reply did not contain a usable list of parts to check.".into());
+        };
+        if parts.is_empty() {
+            return Ok(Ok((picks, None)));
         }
         let message = self.engine("secondLookMessage", json!({ "model": model.id, "mode": request["mode"], "picks": picks }));
         match message.ok().as_ref().and_then(Value::as_str) {
-            Some(message) => Ok(Ok((picks, message.to_string()))),
+            Some(message) => Ok(Ok((picks, Some(message.to_string())))),
             None => failed("Modulator could not write the message.".into()),
         }
     }
