@@ -19,7 +19,7 @@ git -C "$2" show "$decisions:schema/decision-request.schema.json" > "$root/engin
 cp "$root/engine/entry.mjs" "$work/entry.mjs"
 
 cd "$work"
-bun build entry.mjs --target=node --format=esm --outfile=engine.mjs >/dev/null
+bun build entry.mjs --target=node --format=esm --external @earendil-works/pi-coding-agent --external @earendil-works/pi-ai --outfile=engine.mjs >/dev/null
 # Bun writes the temporary build path into comments.
 sed -E "s#^// (\.\./)*[^ ]*node_modules/@#// @#" engine.mjs > "$root/engine/modulator.mjs"
 
