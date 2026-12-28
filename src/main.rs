@@ -290,14 +290,13 @@ fn pi_dir() -> Option<PathBuf> {
 }
 
 fn limits(options: &Options) -> Result<(Limits, Identity), String> {
-    if options.budget.is_nan() || options.budget <= 0. {
-        return Err("--budget must be more than 0.".into());
+    if !options.budget.is_finite() || options.budget <= 0. {
+        return Err("--budget must be a finite number greater than 0.".into());
     }
     let decision_wait = options
         .decision_wait
         .map(|value| {
-            Duration::try_from_secs_f64(value * 60.)
-                .map_err(|_| "--decision-wait must be a number of minutes, 0 or more.".to_string())
+            Duration::try_from_secs_f64(value * 60.).map_err(|_| "--decision-wait must be a number of minutes, 0 or more.".to_string())
         })
         .transpose()?;
     let limits = Limits {

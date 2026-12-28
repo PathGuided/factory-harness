@@ -249,13 +249,8 @@ impl Session {
             )
             .map_err(broken)?;
         let task = self.engine("witnessTask", json!({ "task": requirements, "witnessDir": folder }))?;
-        let order = Order {
-            task: task.as_str().unwrap_or_default().into(),
-            model: &witness.model,
-            budget,
-            probes: Some(&folder),
-            after: None,
-        };
+        let order =
+            Order { task: task.as_str().unwrap_or_default().into(), model: &witness.model, budget, probes: Some(&folder), after: None };
         let prepared = self.prepare_to_run(&part.copy, snapshot, mount).await;
         let running = match &prepared {
             Ok(Ok(())) => self.start_part(&part, mount, order).await,

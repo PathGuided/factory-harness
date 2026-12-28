@@ -18,6 +18,8 @@ pub enum Reply {
     /// Tool calls, as (name, arguments).
     Calls(Vec<(&'static str, Value)>),
     Text(&'static str),
+    /// A completed reply with a specific usage report.
+    Usage(Value),
     /// Let the operator send commands while the request is outstanding.
     PausedText(std::sync::mpsc::Sender<()>, Receiver<()>, &'static str),
     /// Wait for the client to disconnect during model discovery.
@@ -170,6 +172,7 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
         reply => reply,
     };
     let mut provider = PROVIDER;
+    let mut reported_usage = None;
     let (deltas, finish) = match reply {
         Reply::Error(status, message, retry_after) => {
             let header = retry_after.map(|seconds| format!("Retry-After: {seconds}\r\n")).unwrap_or_default();
@@ -196,6 +199,10 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
                 deltas.push(json!({ "tool_calls": [{ "index": index, "function": { "arguments": &arguments[cut..] } }] }));
             }
             (deltas, Some("tool_calls"))
+        }
+        Reply::Usage(usage) => {
+            reported_usage = Some(usage);
+            (vec![json!({ "content": "Done." })], Some("stop"))
         }
         Reply::Text(text) => (vec![json!({ "content": text })], Some("stop")),
         Reply::PausedText(ready, proceed, text) => {
@@ -228,7 +235,7 @@ fn serve(mut stream: TcpStream, window: u64, seen: &Mutex<Vec<Value>>, script: &
     write!(
         stream,
         "data: {}\n\ndata: [DONE]\n\n",
-        json!({ "id": "reply", "provider": provider, "choices": [{ "delta": {}, "finish_reason": finish }], "usage": usage })
+        json!({ "id": "reply", "provider": provider, "choices": [{ "delta": {}, "finish_reason": finish }], "usage": reported_usage.unwrap_or(usage) })
     )
 }
 

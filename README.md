@@ -77,7 +77,7 @@ cd /path/to/your-project
 factory-harness run ../spec.md --model tencent/hy4.1-flash --provider tencent/fp8 --budget 2
 ```
 
-> **This costs money.** Each run stops at $5 unless you set `--budget`. The limit is checked before each model request, so the last request can pass it by its own price.
+> **This costs money.** Each run stops at $5 unless you set `--budget`. The limit is checked before each model request, so the last request can pass it by its own price. A completed reply must report a valid cost, including zero for a free reply. The harness rejects an unpriced reply without retrying it.
 
 The agent leaves its changes **uncommitted** in the checkout. The last line on stdout is the result, and the [exit code](#exit-codes) says how the run ended.
 

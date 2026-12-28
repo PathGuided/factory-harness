@@ -81,7 +81,7 @@ fn a_run_waits_for_a_decision_and_continues_with_the_answer() {
     let (_root, project, provider) = setup(vec![edit(), call("request_decision", decision()), Reply::Text("Kept the greetings.")]);
     let mut run = project.run(&provider, &[]);
     let request = run.event("decision_wait");
-    assert_eq!(request["until"], Value::Null, "default decision wait has no deadline: {request}");
+    assert_eq!(request.get("until"), Some(&Value::Null), "default decision wait has no deadline: {request}");
     let id = request["request_id"].clone();
     run.send(json!({ "type": "answer", "id": 1, "request_id": "other", "choice": 1 }));
     assert_eq!(run.event("response")["success"], false);
@@ -91,6 +91,18 @@ fn a_run_waits_for_a_decision_and_continues_with_the_answer() {
     assert_eq!(code, 0);
     let conversation = provider.last_conversation();
     assert!(conversation.contains("choice 1, \"Keep them\". Ask again in March."), "{conversation}");
+}
+
+#[test]
+fn closing_stdin_ends_an_indefinite_decision_wait() {
+    let (_root, project, provider) = setup(vec![call("request_decision", decision())]);
+    let mut run = project.run(&provider, &[]);
+    let pending = run.event("decision_wait");
+    drop(run.stdin.take());
+    let (code, result) = run.end();
+    assert_eq!(code, 6, "{result}");
+    assert_eq!(result["decision"]["request_id"], pending["request_id"]);
+    assert_eq!(result["resumable"], true);
 }
 
 #[test]
@@ -218,6 +230,30 @@ fn an_abort_without_a_message_ends_a_run_that_can_resume() {
     assert_eq!(project.resume(&provider, &project.clone_checkout("clone"), &[]).end().0, 0);
     assert_eq!(project.read("clone/greeting.txt"), "goodbye\n");
     assert!(provider.last_conversation().contains("The default branch has 1 commit that this work does not include."));
+}
+
+#[test]
+fn a_completed_reply_needs_a_valid_cost_but_can_be_free() {
+    for usage in [json!({}), json!({"cost": "unknown"}), json!({"cost": -0.01})] {
+        let (_root, project, provider) = setup(vec![Reply::Usage(usage)]);
+        let (code, result) = project.run(&provider, &[]).end();
+        assert_eq!((code, &result["outcome"]), (7, &json!("provider-unavailable")), "{result}");
+        assert!(result["reason"].as_str().unwrap().contains("usage.cost"), "{result}");
+        assert_eq!(provider.requests().len(), 1);
+    }
+    let (_root, project, provider) = setup(vec![edit(), Reply::Usage(json!({"cost": 0}))]);
+    let (code, result) = project.run(&provider, &[]).end();
+    assert_eq!((code, result["cost_usd"].as_f64()), (0, Some(0.01)), "{result}");
+}
+
+#[test]
+fn a_budget_must_be_finite() {
+    let (_root, project, provider) = setup(vec![Reply::Text("Done.")]);
+    let args = ["run", "../spec.md", "--model", "example/model", "--budget", "inf"];
+    let output = project.command(&provider, &project.checkout(), &args).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--budget"));
+    assert!(provider.requests().is_empty());
 }
 
 #[test]

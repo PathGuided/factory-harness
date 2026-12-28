@@ -165,7 +165,7 @@ pub struct Session {
     pub cost: f64,
     pub usage: [u64; 4],
     pub started: Instant,
-    /// Time spent waiting for decisions, which the time limit leaves out.
+    /// Time spent waiting for decisions, excluded from the status line’s elapsed minutes.
     pub waited: Duration,
     pub background: Vec<Group>,
     /// The last five commands of the agent and its reviewers that were killed at their time limit, which is in seconds.
@@ -796,7 +796,7 @@ impl Session {
         Ok(Outcome { text, is_error: false })
     }
 
-    /// Wait for the operator. Silence ends the process, and is never an answer.
+    /// Wait for an answer, a closed input stream, or an explicit deadline.
     async fn wait(&mut self, pending: &Pending) -> Result<Value, Stop> {
         self.save_files();
         let began = Instant::now();

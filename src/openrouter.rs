@@ -326,6 +326,11 @@ impl Reply {
         }
         let count = |value: &Value| value.as_u64().unwrap_or(0);
         let usage = &self.usage;
+        // An unpriced reply cannot count as free against the run's spending limit.
+        let cost = usage["cost"]
+            .as_f64()
+            .filter(|cost| cost.is_finite() && *cost >= 0.)
+            .ok_or_else(|| failure("OpenRouter returned a completed reply without a valid usage.cost.", false))?;
         let (read, written) =
             (count(&usage["prompt_tokens_details"]["cached_tokens"]), count(&usage["prompt_tokens_details"]["cache_write_tokens"]));
         let mut message = json!({
@@ -334,7 +339,7 @@ impl Reply {
             "usage": {
                 "input": count(&usage["prompt_tokens"]).saturating_sub(read + written), "output": count(&usage["completion_tokens"]),
                 "cacheRead": read, "cacheWrite": written, "totalTokens": count(&usage["total_tokens"]),
-                "cost": { "total": usage["cost"].as_f64().unwrap_or(0.) },
+                "cost": { "total": cost },
             },
             "stopReason": if finish == "length" { "length" } else if called { "toolUse" } else { "stop" },
             "timestamp": now_ms(),

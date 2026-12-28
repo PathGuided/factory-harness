@@ -5,6 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Changed
+- Runs no longer stop after an hour. Remove `--minutes` from launch commands. Use `--budget` to set a finite spending limit. The harness rejects completed replies with missing or invalid costs.
+- Decision requests now wait while stdin stays open. Pass `--decision-wait 30` to keep the previous 30-minute deadline. Without a deadline, the `decision_wait` event reports `"until": null`.
 - When a run has used its three reviews and needs another, `reason` now says so, and that a resume does not add reviews. The outcome is still `blocked`.
 
 ### Fixed
