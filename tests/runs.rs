@@ -567,6 +567,15 @@ fn a_missing_file_finding_requires_a_repair_and_another_review() {
     assert_eq!(project.read("checkout/greeting.txt"), "goodbye\n");
 }
 
+// cargo test --test runs a_review_still_obeys_the_run_spending_limit
+#[test]
+fn a_review_still_obeys_the_run_spending_limit() {
+    let (_root, project, provider) = setup_review(vec![edit(), Reply::Text("Done."), bash("cat greeting.txt"), verdict(&[])]);
+    let (code, result) = project.run(&provider, &["--budget", "0.03"]).end();
+    assert_eq!((code, &result["outcome"], &result["reviewed"]), (4, &json!("out-of-budget"), &json!(false)), "{result}");
+    assert_eq!(provider.requests().len(), 3);
+}
+
 #[test]
 fn an_interrupted_review_is_repeated_and_never_counts_as_a_pass() {
     // Operator redirect during review #1 cancels it and repeats the review with the new instruction.
