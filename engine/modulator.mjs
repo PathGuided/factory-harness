@@ -3746,6 +3746,7 @@ var BUILTIN_GUARDS = Object.freeze([
   guard("acquire-release-guard", "Show exits that do not release a lock or handle", HOOK_HOSTS, {
     excludeTraits: { buildTempo: ["heavy_marathoner"] }
   }),
+  guard("caller-frame-mutation-guard", "Show caller-owned collections or objects aliased without cloning and mutated across operations or rollbacks"),
   guard("dimensional-guard", "Show values passed on in another unit", HOOK_HOSTS, {
     defaultEnabled: false
   }),
@@ -20619,7 +20620,7 @@ ${reason}`;
   };
 }
 // @modulator/src/adapters/pi/pi-hooks.mjs
-import { join as join42, resolve as resolve27 } from "node:path";
+import { join as join43, resolve as resolve27 } from "node:path";
 
 // @modulator/src/adapters/stack-signals.mjs
 import { closeSync as closeSync2, lstatSync as lstatSync12, openSync as openSync2, readSync as readSync2 } from "node:fs";
@@ -34116,10 +34117,467 @@ function buildCrossClauseReuseNote({ cwd, editedSources = [], reported = new Set
   };
 }
 
-// @modulator/src/adapters/pi/workbench-falsifier.mjs
+// @modulator/src/adapters/pi/caller-frame-guard.mjs
 import { execFileSync as execFileSync10 } from "node:child_process";
-import { existsSync as existsSync11, mkdirSync as mkdirSync5, readdirSync as readdirSync27, readFileSync as readFileSync37, statSync as statSync9 } from "node:fs";
-import { dirname as dirname16, extname as extname22, join as join41, relative as relative19, resolve as resolve26, sep as sep6 } from "node:path";
+import { existsSync as existsSync11, lstatSync as lstatSync33, readdirSync as readdirSync27, readFileSync as readFileSync37 } from "node:fs";
+import { extname as extname22, join as join41 } from "node:path";
+var JS_EXTS12 = new Set([".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx"]);
+var SKIP_DIRS19 = new Set([".git", "node_modules", "dist", "build", "coverage", ".next", "vendor", "tmp"]);
+var MAX_TEST_FILES2 = 64;
+var MAX_SCAN_BYTES13 = 160 * 1024;
+var OUT_PARAM_NAME_RE = /^(?:out|dest|sink|targetBuf|outputBuf|into)[A-Z_]|^(?:out|dest|sink)$/i;
+var OUT_FN_NAME_RE = /\b(?:writeInto|appendTo|drainInto|copyInto|fillBuffer)\s*\(/;
+var CONTROL_KEYWORDS = new Set(["if", "for", "while", "switch", "catch", "return", "throw"]);
+var INPLACE_MUTATION_METHODS = [
+  "push",
+  "pop",
+  "shift",
+  "unshift",
+  "splice",
+  "sort",
+  "reverse",
+  "fill",
+  "copyWithin",
+  "set",
+  "add",
+  "delete",
+  "clear"
+];
+var INPLACE_METHOD_RE_SRC = `(?:${INPLACE_MUTATION_METHODS.join("|")})`;
+function escapeRe(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function stripLineComment(line) {
+  const idx = line.indexOf("//");
+  return idx === -1 ? line : line.slice(0, idx);
+}
+function normalizeRel(p) {
+  return String(p ?? "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
+}
+function isJsSourcePath(relPath) {
+  const rel = normalizeRel(relPath);
+  return Boolean(rel) && JS_EXTS12.has(extname22(rel).toLowerCase()) && !isTestFilePath(rel);
+}
+function splitTopLevelValueBranches(rhsExpr) {
+  const s = String(rhsExpr ?? "").trim().replace(/;$/, "").trim();
+  if (!s)
+    return [];
+  if (s.startsWith("(") && s.endsWith(")")) {
+    let d = 0;
+    let wrapped = true;
+    for (let i = 0;i < s.length; i += 1) {
+      if (s[i] === "(")
+        d += 1;
+      else if (s[i] === ")")
+        d -= 1;
+      if (d === 0 && i < s.length - 1) {
+        wrapped = false;
+        break;
+      }
+    }
+    if (wrapped)
+      return splitTopLevelValueBranches(s.slice(1, -1));
+  }
+  let depth = 0;
+  let quote = null;
+  let qIdx = -1;
+  let colonIdx = -1;
+  const coalescingSplits = [];
+  for (let i = 0;i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === "\\")
+        i += 1;
+      else if (ch === quote)
+        quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{")
+      depth += 1;
+    else if (ch === ")" || ch === "]" || ch === "}")
+      depth -= 1;
+    else if (depth === 0) {
+      if (ch === "?" && s[i + 1] !== "?" && s[i + 1] !== "." && qIdx === -1) {
+        qIdx = i;
+      } else if (ch === ":" && qIdx !== -1 && colonIdx === -1) {
+        colonIdx = i;
+      } else if (qIdx === -1 && (ch === "?" && s[i + 1] === "?" || ch === "|" && s[i + 1] === "|")) {
+        coalescingSplits.push(i);
+        i += 1;
+      }
+    }
+  }
+  if (qIdx !== -1 && colonIdx !== -1) {
+    return [
+      ...splitTopLevelValueBranches(s.slice(qIdx + 1, colonIdx)),
+      ...splitTopLevelValueBranches(s.slice(colonIdx + 1))
+    ];
+  }
+  if (coalescingSplits.length > 0) {
+    const parts = [];
+    let prev = 0;
+    for (const idx of coalescingSplits) {
+      parts.push(...splitTopLevelValueBranches(s.slice(prev, idx)));
+      prev = idx + 2;
+    }
+    parts.push(...splitTopLevelValueBranches(s.slice(prev)));
+    return parts;
+  }
+  return [s];
+}
+function detectCallerFrameMutationHazards(filePath, content) {
+  const rel = normalizeRel(filePath);
+  if (!isJsSourcePath(rel))
+    return [];
+  const raw = String(content ?? "");
+  if (!raw || OUT_FN_NAME_RE.test(raw))
+    return [];
+  const lines = raw.split(/\r?\n/);
+  const cleanLines = lines.map(stripLineComment);
+  const paramNames = new Set;
+  const fnHeaderRe = /(?:^\s*(?:export\s+)?(?:async\s+)?function\s+[A-Za-z_$][\w$]*|^\s*(?:async\s+)?([A-Za-z_$][\w$]*))\s*(?:<[^>{]*>)?\s*\(([^)]*)\)\s*(?::\s*[^{]+)?\{|(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>/gm;
+  let fm;
+  while ((fm = fnHeaderRe.exec(raw)) !== null) {
+    const methodName = fm[1];
+    if (methodName && CONTROL_KEYWORDS.has(methodName))
+      continue;
+    const rawParams = fm[2] ?? fm[3] ?? "";
+    for (const part of rawParams.split(",")) {
+      const cleaned = part.trim().replace(/^\.\.\./, "").split("=")[0].split(":")[0].trim();
+      if (!cleaned)
+        continue;
+      if (cleaned.startsWith("{")) {
+        const inner = cleaned.replace(/^\{|\}$/g, "");
+        for (const field of inner.split(",")) {
+          const kv = field.trim().split(":");
+          const local = (kv[1] ?? kv[0]).trim().split("=")[0].trim();
+          if (/^[A-Za-z_$][\w$]*$/.test(local) && !OUT_PARAM_NAME_RE.test(local)) {
+            paramNames.add(local);
+          }
+        }
+      } else if (/^[A-Za-z_$][\w$]*$/.test(cleaned) && !OUT_PARAM_NAME_RE.test(cleaned)) {
+        paramNames.add(cleaned);
+      }
+    }
+  }
+  if (paramNames.size === 0)
+    return [];
+  const ingressBindings = [];
+  for (let idx = 0;idx < cleanLines.length; idx += 1) {
+    let stmt = cleanLines[idx].trim();
+    if (!stmt)
+      continue;
+    let lookahead = idx;
+    while (lookahead + 1 < cleanLines.length && lookahead - idx < 4 && !stmt.endsWith(";") && !stmt.endsWith("{") && !stmt.endsWith("}") && /^(?:\?|:|\?\?|\|\|)/.test(cleanLines[lookahead + 1].trim())) {
+      lookahead += 1;
+      stmt = `${stmt} ${cleanLines[lookahead].trim()}`;
+    }
+    const assignM = /^(?:((?:this|[A-Za-z_$][\w$]*)\.[A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*))\s*=\s*(.+?);?$/.exec(stmt);
+    if (!assignM)
+      continue;
+    const target = assignM[1] ?? assignM[2];
+    const rhs = assignM[3];
+    const branches = splitTopLevelValueBranches(rhs);
+    for (const p of paramNames) {
+      const pEsc = escapeRe(p);
+      const rawBranchRe = new RegExp(`^(${pEsc}(?:(?:\\?\\.|\\.)[A-Za-z_$][\\w$]*)?)$`);
+      const leakedBranch = branches.find((br) => rawBranchRe.test(br.trim()));
+      if (!leakedBranch)
+        continue;
+      const extExpr = leakedBranch.trim().replace(/\?\./g, ".");
+      if (/\.(?:id|name|mode|kind|type|limit|max\w*|min\w*|timeout\w*|strict|enabled|flag|count|index|offset|ttl|separator|delimiter|table|role|step|depth|entityId|startStep|allowCredentials)$/i.test(extExpr)) {
+        continue;
+      }
+      ingressBindings.push({
+        target,
+        extExpr,
+        ingressLine: idx + 1
+      });
+      break;
+    }
+  }
+  const hazards = [];
+  const recordedKeys = new Set;
+  for (const bind of ingressBindings) {
+    const targets = new Set([bind.target]);
+    const tEsc = escapeRe(bind.target);
+    const aliasRe = new RegExp(`\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${tEsc}(?=\\s*(?:[;,}]|$))`);
+    for (const ln of cleanLines) {
+      const am = aliasRe.exec(ln);
+      if (am)
+        targets.add(am[1]);
+    }
+    let mutationLine = null;
+    let mutationOp = null;
+    let rebindLine = null;
+    for (let idx = 0;idx < cleanLines.length; idx += 1) {
+      if (idx + 1 === bind.ingressLine)
+        continue;
+      const ln = cleanLines[idx];
+      for (const t of targets) {
+        const te = escapeRe(t);
+        const mutM = new RegExp(`\\b${te}(?:\\.[A-Za-z_$][\\w$]*)?\\s*\\.\\s*(${INPLACE_METHOD_RE_SRC})\\s*\\(`).exec(ln);
+        const assignMutM = new RegExp(`\\bObject\\.assign\\s*\\(\\s*${te}\\b|\\b${te}\\s*\\[[^\\]]+\\]\\s*=[^=]`).exec(ln);
+        if (!mutationLine && (mutM || assignMutM)) {
+          mutationLine = idx + 1;
+          mutationOp = mutM ? `.${mutM[1]}()` : "in-place property/index write";
+        }
+      }
+      if (!rebindLine && bind.target.includes(".") && idx + 1 > bind.ingressLine && new RegExp(`^\\s*${tEsc}\\s*=\\s*[^=]`).test(ln)) {
+        rebindLine = idx + 1;
+      }
+    }
+    if (mutationLine !== null) {
+      const key = `${bind.target}:${bind.extExpr}`;
+      if (!recordedKeys.has(key)) {
+        recordedKeys.add(key);
+        hazards.push({
+          filePath: rel,
+          target: bind.target,
+          extExpr: bind.extExpr,
+          ingressLine: bind.ingressLine,
+          mutationLine,
+          mutationOp,
+          rebindLine
+        });
+      }
+    }
+  }
+  const directMutation = new RegExp(`(?<![\\w$.])([A-Za-z_$][\\w$]*)(\\.[A-Za-z_$][\\w$]*)?\\s*\\.\\s*(${INPLACE_METHOD_RE_SRC})\\s*\\(`, "g");
+  for (const [idx, ln] of cleanLines.entries()) {
+    for (const [, root, field, method] of ln.matchAll(directMutation)) {
+      if (!paramNames.has(root) || root === "this" || root === "state" || root === "self")
+        continue;
+      const extExpr = root + (field ?? "");
+      const key = `${extExpr}:${extExpr}`;
+      if (recordedKeys.has(key))
+        continue;
+      recordedKeys.add(key);
+      hazards.push({
+        filePath: rel,
+        target: extExpr,
+        extExpr,
+        ingressLine: idx + 1,
+        mutationLine: idx + 1,
+        mutationOp: `.${method}()`,
+        rebindLine: null
+      });
+    }
+  }
+  return hazards;
+}
+function extractBalancedCalls(text) {
+  const calls = [];
+  const headRe = /\b(?:new\s+)?([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)?)\s*\(/g;
+  let m;
+  while ((m = headRe.exec(text)) !== null) {
+    const callee = m[1].replace(/\s+/g, "");
+    const openIdx = m.index + m[0].length - 1;
+    let depth = 1;
+    let i = openIdx + 1;
+    let quote = null;
+    while (i < text.length && depth > 0) {
+      const ch = text[i];
+      if (quote) {
+        if (ch === "\\")
+          i += 1;
+        else if (ch === quote)
+          quote = null;
+      } else if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+      } else if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+      }
+      i += 1;
+    }
+    if (depth === 0) {
+      calls.push({
+        callee,
+        start: m.index,
+        end: i,
+        argsText: text.slice(openIdx + 1, i - 1)
+      });
+    }
+  }
+  return calls;
+}
+function hasRetainedCallerReferenceTest(testTexts = []) {
+  const nonSutPrefixes = /^(?:assert(?:\.|$)|expect$|console(?:\.|$)|test$|it$|describe$|structuredClone$|Array\.|Object\.|JSON\.)/;
+  for (const content of testTexts) {
+    const clean = String(content ?? "").replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\r\n]*/g, " ");
+    const calls = extractBalancedCalls(clean);
+    const declRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:\[|\{|new\s+(?:Map|Set|Array)\s*\(|Array\.from\s*\()/g;
+    let dm;
+    while ((dm = declRe.exec(clean)) !== null) {
+      const varName = dm[1];
+      const declPos = dm.index;
+      const vRe = new RegExp(`\\b${escapeRe(varName)}\\b`);
+      const carrierNames = new Set([varName]);
+      const wrapperRe = new RegExp(`\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*\\{[^}]*\\b${escapeRe(varName)}\\b[^}]*\\}`, "g");
+      let wm;
+      while ((wm = wrapperRe.exec(clean)) !== null) {
+        if (wm.index > declPos)
+          carrierNames.add(wm[1]);
+      }
+      const carrierRes = [...carrierNames].map((n) => new RegExp(`\\b${escapeRe(n)}\\b`));
+      const sutCall = calls.find((c) => c.start > declPos && !nonSutPrefixes.test(c.callee) && carrierRes.some((re) => re.test(c.argsText)));
+      if (!sutCall)
+        continue;
+      const postAssert = calls.some((c) => c.start > sutCall.end && /^(?:assert(?:\.(?:deepEqual|deepStrictEqual|equal|strictEqual|notEqual|notStrictEqual|ok))?|expect)$/.test(c.callee) && vRe.test(c.argsText));
+      if (postAssert)
+        return true;
+    }
+  }
+  return false;
+}
+function buildCallerFrameMutationNote(cwd, editedRelPath, beforeText, afterText) {
+  if (!cwd || !editedRelPath || afterText == null)
+    return null;
+  const rel = normalizeRel(editedRelPath);
+  if (!isJsSourcePath(rel))
+    return null;
+  const beforeKeys = new Set(detectCallerFrameMutationHazards(rel, beforeText ?? "").map((h) => `${h.filePath}:${h.target}:${h.extExpr}:${h.mutationOp}`));
+  const fresh = detectCallerFrameMutationHazards(rel, afterText).filter((h) => !beforeKeys.has(`${h.filePath}:${h.target}:${h.extExpr}:${h.mutationOp}`));
+  if (fresh.length === 0)
+    return null;
+  const key = fresh.map((h) => `${h.filePath}:${h.target}:${h.extExpr}`).sort().join("|");
+  const lines = [
+    "[Caller-frame ownership] Potential caller-owned reference aliasing across in-place mutation:",
+    ...fresh.slice(0, 2).map((h) => {
+      const rebindClause = h.rebindLine ? ` Line L${h.rebindLine} later rebinds \`${h.target}\` on restore/reset, restoring internal state while leaving the caller's \`${h.extExpr}\` reference mutated.` : "";
+      return `  - ${h.filePath}:L${h.ingressLine} binds external \`${h.extExpr}\` without detaching it, and L${h.mutationLine} mutates \`${h.target}\` via \`${h.mutationOp}\`.${rebindClause}`;
+    }),
+    "Detach externally supplied arrays/maps/sets/objects at ingress (or copy-on-write before mutating) so internal mutations and rollbacks never alter caller-held references."
+  ];
+  return { key, text: lines.join(`
+`) };
+}
+function collectTestAndWorkbenchTexts(cwd, workbenchDir) {
+  const texts = [];
+  const stack = [""];
+  while (stack.length > 0 && texts.length < MAX_TEST_FILES2) {
+    const relDir = stack.pop();
+    const absDir = relDir ? join41(cwd, relDir) : cwd;
+    let entries2;
+    try {
+      entries2 = readdirSync27(absDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries2) {
+      if (ent.isSymbolicLink())
+        continue;
+      const rel = relDir ? `${relDir}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        if (!SKIP_DIRS19.has(ent.name) && !ent.name.startsWith("."))
+          stack.push(rel);
+        continue;
+      }
+      if (!ent.isFile() || !JS_EXTS12.has(extname22(ent.name).toLowerCase()))
+        continue;
+      if (!isTestFilePath(rel))
+        continue;
+      try {
+        const abs = join41(cwd, rel);
+        if (lstatSync33(abs).size <= MAX_SCAN_BYTES13)
+          texts.push(readFileSync37(abs, "utf8"));
+      } catch {
+        continue;
+      }
+      if (texts.length >= MAX_TEST_FILES2)
+        break;
+    }
+  }
+  if (workbenchDir && typeof workbenchDir === "string" && existsSync11(workbenchDir)) {
+    try {
+      for (const ent of readdirSync27(workbenchDir, { withFileTypes: true }).slice(0, 24)) {
+        if (!ent.isFile() || ent.isSymbolicLink())
+          continue;
+        if (!JS_EXTS12.has(extname22(ent.name).toLowerCase()))
+          continue;
+        const abs = join41(workbenchDir, ent.name);
+        if (lstatSync33(abs).size <= MAX_SCAN_BYTES13)
+          texts.push(readFileSync37(abs, "utf8"));
+      }
+    } catch {}
+  }
+  return texts;
+}
+function resolveModifiedJsSources(cwd, editedSources = []) {
+  const out = new Set(editedSources.map(normalizeRel).filter(isJsSourcePath));
+  if (out.size > 0)
+    return [...out];
+  try {
+    const diffOut = execFileSync10("git", ["diff", "--no-ext-diff", "--name-only", "HEAD", "--"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 2000,
+      detached: !hangupStopsRun,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    const untrackedOut = execFileSync10("git", ["ls-files", "--others", "--exclude-standard"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 2000,
+      detached: !hangupStopsRun,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    for (const line of `${diffOut}
+${untrackedOut}`.split(`
+`)) {
+      if (isJsSourcePath(line))
+        out.add(normalizeRel(line));
+    }
+  } catch {}
+  return [...out];
+}
+var SNAPSHOT_OR_ROLLBACK_RE = /\b(?:snapshot|restore|rollback|revert|reset|withScoped|checkpoint|undo)\w*\s*\(/i;
+function buildUnverifiedCallerReferenceTestNote({ cwd, editedSources = [], workbenchDir = null } = {}) {
+  if (!cwd)
+    return null;
+  const sources = resolveModifiedJsSources(cwd, editedSources);
+  if (sources.length === 0)
+    return null;
+  const flaggedFiles = [];
+  const activeHazards = [];
+  for (const rel of sources.slice(0, 20)) {
+    const text = readSmallFileInsideCheckout(cwd, rel, MAX_SCAN_BYTES13)?.text;
+    if (!text)
+      continue;
+    const hazards = detectCallerFrameMutationHazards(rel, text);
+    if (hazards.length > 0) {
+      flaggedFiles.push(rel);
+      activeHazards.push(...hazards);
+      continue;
+    }
+    const hasMutatingMethod = new RegExp(`\\.(?:${INPLACE_METHOD_RE_SRC})\\s*\\(`).test(text);
+    if (hasMutatingMethod && SNAPSHOT_OR_ROLLBACK_RE.test(text)) {
+      flaggedFiles.push(rel);
+    }
+  }
+  if (flaggedFiles.length === 0)
+    return null;
+  const verificationTexts = collectTestAndWorkbenchTexts(cwd, workbenchDir);
+  if (hasRetainedCallerReferenceTest(verificationTexts))
+    return null;
+  const whereHint = workbenchDir ? `in your test suite or a standalone probe in \`${workbenchDir}\`` : "in your test suite";
+  const hazardLine = activeHazards.length > 0 ? ` Active source hazard: ${activeHazards[0].filePath}:L${activeHazards[0].ingressLine} (\`${activeHazards[0].extExpr}\` -> \`${activeHazards[0].target}\` mutated at L${activeHazards[0].mutationLine}).` : "";
+  return {
+    key: `caller-ref:${flaggedFiles.sort().join(",")}`,
+    text: `[Caller-frame reference check] Passing tests exercise ${flaggedFiles.slice(0, 3).join(", ")}, but no test retains an external caller-owned array/collection/object reference across the operation or rollback and verifies both its identity and contents afterward.${hazardLine} Add a check ${whereHint} holding \`const callerRef = [...]\` across the call/rollback and asserting \`assert.deepStrictEqual(callerRef, expectedOriginal)\`.`
+  };
+}
+
+// @modulator/src/adapters/pi/workbench-falsifier.mjs
+import { execFileSync as execFileSync11 } from "node:child_process";
+import { existsSync as existsSync12, mkdirSync as mkdirSync5, readdirSync as readdirSync28, readFileSync as readFileSync38, statSync as statSync9 } from "node:fs";
+import { dirname as dirname16, extname as extname23, join as join42, relative as relative19, resolve as resolve26, sep as sep6 } from "node:path";
 var WORKBENCH_MANIFEST_MARK = "[harness] Persistent workbench artifacts:";
 var EXEC_EXTS = new Set([
   ".mjs",
@@ -34131,19 +34589,74 @@ var EXEC_EXTS = new Set([
   ".py",
   ".sh",
   ".bash",
+  ".zsh",
+  ".ps1",
   ".rb",
   ".go",
   ".rs",
   ".ex",
   ".exs",
-  ".pl"
+  ".pl",
+  ".lua",
+  ".php"
+]);
+var SOURCE_EXTS4 = new Set([
+  ...EXEC_EXTS,
+  ".jsx",
+  ".tsx",
+  ".java",
+  ".kt",
+  ".kts",
+  ".c",
+  ".h",
+  ".cc",
+  ".cpp",
+  ".cxx",
+  ".hpp",
+  ".cs",
+  ".sql",
+  ".html",
+  ".css",
+  ".scss"
 ]);
 var PROSE_NAME = /(?:todo|plan|journal|notes|checklist|progress|summary)/i;
-var CORPUS_DIRS = new Set(["fixtures", "fixture", "corpus", "samples", "testdata", "test-fixtures"]);
+var CORPUS_DIRS = new Set(["fixtures", "fixture", "corpus", "samples", "testdata", "test-fixtures", "test_data", "goldens", "snapshots"]);
 var RE_DIFF_FILE4 = /^\+\+\+\s+b\/(.+)$/;
-var RE_EXPORT_DECL = /^\+\s*(?:export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|interface|type)|pub\s+(?:async\s+)?(?:fn|struct|enum)|func\s+|def\s+|defmodule\s+)([^\n{;]{0,90})/;
+var COMMON_DECLARATIONS = [
+  /^export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|interface|type)\b/,
+  /^pub(?:\([^)]+\))?\s+(?:async\s+)?(?:fn|struct|enum|trait)\b/,
+  /^(?:func\s+(?:\([^)]+\)\s+)?[A-Z]|type\s+[A-Z]\w*\s+(?:struct|interface)\b)/,
+  /^(?:(?:async\s+)?def|class|defmodule|function)\s+[A-Za-z_]/,
+  /^public\s+(?:static\s+|final\s+|abstract\s+|async\s+)*(?:class\b|interface\b|enum\b|record\b|struct\b|fun\b|function\b|void\b|[A-Za-z_][\w<>[\]?]*\s+[A-Za-z_])/
+];
+function isDeclaration(file, line) {
+  if (COMMON_DECLARATIONS.some((pattern) => pattern.test(line)))
+    return true;
+  switch (extname23(file).toLowerCase()) {
+    case ".c":
+    case ".h":
+    case ".cc":
+    case ".cpp":
+    case ".cxx":
+    case ".hpp":
+      return /^(?!(?:return|static|throw)\b)(?:(?:extern|inline|const|unsigned|signed)\s+)*[\w:]+\s+[*&]*[\w:]+\s*\(/.test(line);
+    case ".kt":
+    case ".kts":
+      return /^(?:suspend\s+)?fun\s+\w+/.test(line);
+    case ".sql":
+      return /^create\s+(?:or\s+replace\s+)?(?:table|view|function|procedure|index|trigger)\b/i.test(line);
+    case ".sh":
+    case ".bash":
+    case ".zsh":
+      return /^[A-Za-z_]\w*\s*\(\s*\)\s*(?:\{|$)/.test(line);
+    case ".ps1":
+      return /^function\s+[\w-]+/i.test(line);
+    default:
+      return false;
+  }
+}
 function provisionWorkbenchDir(scratchDir, { workbenchDir, cwd } = {}) {
-  const target = workbenchDir ?? (typeof scratchDir === "string" && scratchDir && join41(scratchDir, "workbench"));
+  const target = workbenchDir ?? (typeof scratchDir === "string" && scratchDir && join42(scratchDir, "workbench"));
   if (!target || typeof target !== "string")
     return null;
   const dir = resolve26(target);
@@ -34158,7 +34671,7 @@ function provisionWorkbenchDir(scratchDir, { workbenchDir, cwd } = {}) {
 }
 function buildWorkbenchManifest(workbenchDir, { maxFiles = 16, maxChars = 1600 } = {}) {
   const empty = { summary: "", files: [], counts: { executable: 0, empirical: 0, prose: 0 } };
-  if (!workbenchDir || typeof workbenchDir !== "string" || !existsSync11(workbenchDir))
+  if (!workbenchDir || typeof workbenchDir !== "string" || !existsSync12(workbenchDir))
     return empty;
   const files2 = [];
   function walk(dir, depth) {
@@ -34166,7 +34679,7 @@ function buildWorkbenchManifest(workbenchDir, { maxFiles = 16, maxChars = 1600 }
       return;
     let entries2 = [];
     try {
-      entries2 = readdirSync27(dir, { withFileTypes: true });
+      entries2 = readdirSync28(dir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -34175,7 +34688,7 @@ function buildWorkbenchManifest(workbenchDir, { maxFiles = 16, maxChars = 1600 }
         break;
       if (entry3.name.startsWith(".") || entry3.name === "node_modules")
         continue;
-      const full = join41(dir, entry3.name);
+      const full = join42(dir, entry3.name);
       if (entry3.isDirectory()) {
         walk(full, depth + 1);
       } else if (entry3.isFile()) {
@@ -34186,7 +34699,7 @@ function buildWorkbenchManifest(workbenchDir, { maxFiles = 16, maxChars = 1600 }
           continue;
         }
         const rel = relative19(workbenchDir, full).split(sep6).join("/");
-        const ext = extname22(rel).toLowerCase();
+        const ext = extname23(rel).toLowerCase();
         let kind = "empirical";
         if (EXEC_EXTS.has(ext))
           kind = "executable";
@@ -34195,7 +34708,7 @@ function buildWorkbenchManifest(workbenchDir, { maxFiles = 16, maxChars = 1600 }
         let firstLine = "";
         if (bytes2 > 0 && bytes2 <= 512 * 1024) {
           try {
-            firstLine = readFileSync37(full, "utf8").split(/\r?\n/).find((l) => l.trim())?.trim().slice(0, 72).toWellFormed() ?? "";
+            firstLine = readFileSync38(full, "utf8").split(/\r?\n/).find((l) => l.trim())?.trim().slice(0, 72).toWellFormed() ?? "";
           } catch {}
         }
         files2.push({ rel, kind, bytes: bytes2, firstLine });
@@ -34227,7 +34740,7 @@ function buildWorkbenchManifest(workbenchDir, { maxFiles = 16, maxChars = 1600 }
 }
 function runGit4(cwd, args, maxBuffer = 1024 * 1024) {
   try {
-    return execFileSync10("git", args, {
+    return execFileSync11("git", args, {
       cwd,
       encoding: "utf8",
       timeout: 3000,
@@ -34256,12 +34769,12 @@ function buildDiffAndInventoryMirror(cwd, { maxChars = 1400 } = {}) {
       modifiedFiles.add(curFile);
       continue;
     }
-    if (!curFile || line.startsWith("+++"))
+    if (!curFile || !line.startsWith("+") || line.startsWith("+++"))
       continue;
-    const dm = RE_EXPORT_DECL.exec(line);
-    if (dm) {
+    const added = line.slice(1).trim();
+    if (isDeclaration(curFile, added)) {
       const list = modifiedDecls.get(curFile) ?? [];
-      const sig = line.slice(1).trim().replace(/\s*\{\s*$/, "").slice(0, 88);
+      const sig = added.replace(/\s*\{\s*$/, "").slice(0, 88);
       if (list.length < 3 && !list.includes(sig))
         list.push(sig);
       modifiedDecls.set(curFile, list);
@@ -34283,10 +34796,10 @@ function buildDiffAndInventoryMirror(cwd, { maxChars = 1400 } = {}) {
   }
   const untouchedSiblings = [];
   for (const relDir of [...touchedDirs].sort().slice(0, 6)) {
-    const absDir = join41(cwd, relDir);
+    const absDir = join42(cwd, relDir);
     let entries2 = [];
     try {
-      entries2 = readdirSync27(absDir, { withFileTypes: true });
+      entries2 = readdirSync28(absDir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -34294,7 +34807,7 @@ function buildDiffAndInventoryMirror(cwd, { maxChars = 1400 } = {}) {
       if (!e.isFile() || e.name.startsWith("."))
         continue;
       const rel = `${relDir}/${e.name}`;
-      if (!modifiedFiles.has(rel) && !isTestFilePath(rel) && EXEC_EXTS.has(extname22(e.name).toLowerCase())) {
+      if (!modifiedFiles.has(rel) && !isTestFilePath(rel) && SOURCE_EXTS4.has(extname23(e.name).toLowerCase())) {
         untouchedSiblings.push(rel);
       }
     }
@@ -34306,14 +34819,14 @@ function buildDiffAndInventoryMirror(cwd, { maxChars = 1400 } = {}) {
       return;
     let entries2 = [];
     try {
-      entries2 = readdirSync27(dir, { withFileTypes: true });
+      entries2 = readdirSync28(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const e of entries2) {
       if (!e.isDirectory() || e.name === ".git" || e.name === "node_modules")
         continue;
-      const full = join41(dir, e.name);
+      const full = join42(dir, e.name);
       const rel = relative19(cwd, full).split(sep6).join("/");
       if (CORPUS_DIRS.has(e.name.toLowerCase())) {
         corpusPaths.push(rel);
@@ -34363,10 +34876,10 @@ function buildCompactionWorkbenchBlock(workbenchDir, { maxChars = 1800 } = {}) {
   return parts.join(`
 `).slice(0, maxChars).toWellFormed();
 }
-function buildWorkbenchFalsificationNote({ cwd, workbenchDir, phase = "green_milestone" }) {
+function buildWorkbenchFalsificationNote({ cwd, workbenchDir, phase = "green_milestone", includeManifest = true }) {
   const mirror = buildDiffAndInventoryMirror(cwd);
-  const manifest = workbenchDir ? buildWorkbenchManifest(workbenchDir) : { summary: "", files: [] };
-  if (!mirror && !manifest.summary)
+  const inventory = workbenchDir && (includeManifest || !mirror) ? buildWorkbenchManifest(workbenchDir).summary : "";
+  if (!mirror && !inventory)
     return null;
   const targetHint = workbenchDir ? `in \`${workbenchDir}\` (outside git)` : "in a temporary script outside git";
   const lines = [
@@ -34374,8 +34887,8 @@ function buildWorkbenchFalsificationNote({ cwd, workbenchDir, phase = "green_mil
   ];
   if (mirror)
     lines.push(mirror);
-  if (manifest.summary)
-    lines.push(manifest.summary);
+  if (includeManifest && inventory)
+    lines.push(inventory);
   lines.push(`Action: re-read every clause in the task specification verbatim, then write/run ONE standalone disproving probe ${targetHint} exercising the hardest untried cases (real fixture/corpus files if present, adversarial multi-step/rollback/error reuse, observable resource/timer/listener cleanup, or cross-module parity across untouched sibling files). Fix any discrepancy and re-run tests.`);
   return {
     key: `${phase}:${workbenchDir ?? "none"}:${mirror.slice(0, 80)}`,
@@ -34397,6 +34910,7 @@ var EDIT_GUARDS = Object.entries({
   "acquire-release-guard": (cwd, path, _, next) => buildAcquireReleaseExitNote(cwd, path, next),
   "dimensional-guard": buildDimensionalSeamNote,
   "hoare-shared-guard": (cwd, path, _, next) => buildHoareSharedMutableNote(cwd, path, next),
+  "caller-frame-mutation-guard": buildCallerFrameMutationNote,
   "sink-taint-guard": buildCrossFileSinkTaintNote,
   "gray-async-toctou-guard": buildGrayAsyncToctouNote
 });
@@ -34434,6 +34948,15 @@ function reminderCarriers(entries2) {
       return type === "message" && message.role === "toolResult" ? [`call:${boundedCallId(message.toolCallId)}`] : [];
     })
   ]);
+}
+function hasWorkbenchManifest(entries2) {
+  return entries2.some((entry3, index) => {
+    if (entry3.type === "compaction") {
+      return index === 0 && entry3.summary?.includes(WORKBENCH_MANIFEST_MARK);
+    }
+    const content = entry3.message?.content ?? entry3.content;
+    return extractTextFromContent(content).includes(WORKBENCH_MANIFEST_MARK);
+  });
 }
 function boundedCallId(id) {
   const value = String(id);
@@ -34712,7 +35235,7 @@ function createPiHookController({
   const fisheyeOutlinesSeen = new Set;
   const guardKeysSeen = new Map;
   const packCoveredBanners = new Set;
-  let postCompactionWorkbenchPending = false;
+  let postCompactionWorkbench = null;
   const rothermelEditedSinceCheck = new Set;
   const rothermelAllEditedSources = new Set;
   const rothermelLastCheckedContent = new Map;
@@ -35132,7 +35655,7 @@ function createPiHookController({
     storedReads.clear();
     fisheyeOutlinesSeen.clear();
     guardKeysSeen.clear();
-    postCompactionWorkbenchPending = false;
+    postCompactionWorkbench = null;
     packCoveredBanners.clear();
     rothermelEditedSinceCheck.clear();
     rothermelAllEditedSources.clear();
@@ -35248,7 +35771,8 @@ function createPiHookController({
     if (!started || !sessionManager?.buildContextEntries)
       return;
     const saved = reminderCarriers(sessionManager.getEntries());
-    const inContext = reminderCarriers(sessionManager.buildContextEntries());
+    const context = sessionManager.buildContextEntries();
+    const inContext = reminderCarriers(context);
     const isLost = (carrier) => saved.has(carrier) && !inContext.has(carrier);
     const lost = engine.getRecords().filter(({ session_id, role: from, opportunity, delivery }) => {
       if (session_id !== sessionId || opportunity.action_type !== "tell" || delivery.prompt_position === "start_prefix" || !["proposed", "delivered"].includes(delivery.status))
@@ -35262,7 +35786,7 @@ function createPiHookController({
     compactedReminders = [...new Set(seqs)];
     adapter.forgetStartRules(sessionId, compactedReminders);
     startedRoles.clear();
-    postCompactionWorkbenchPending = workbenchEnabled();
+    postCompactionWorkbench = workbenchEnabled() ? { anchored: hasWorkbenchManifest(context) } : null;
   }
   function restore(events, turns) {
     turn = turns;
@@ -35420,14 +35944,22 @@ function createPiHookController({
       return;
     }
     const startSections = adapter.getStartPrefixSections(sessionId);
-    if (Object.keys(startSections).length > 0) {
+    const wbDir = getWorkbenchDir();
+    const combinedSections = {
+      ...startSections,
+      ...wbDir ? {
+        workbench: `A persistent scratch workbench directory is available at \`${wbDir}\` (outside git) for reusable verification scripts, probes, or captured baseline outputs without dirtying git status.`
+      } : {}
+    };
+    if (Object.keys(combinedSections).length > 0) {
       if (!event.systemPromptOptions)
         event.systemPromptOptions = {};
       event.systemPromptOptions.sections = {
         ...event.systemPromptOptions.sections ?? {},
-        ...startSections
+        ...combinedSections
       };
-      settleTells(null);
+      if (Object.keys(startSections).length > 0)
+        settleTells(null);
     }
     const start = await startSwitchedRole(ctx);
     if (!specVerifier?.startOnTurn)
@@ -35829,6 +36361,15 @@ function createPiHookController({
           editedFilesSinceLastVerify.clear();
       }
     }
+    const afterCompaction = role === "build" && currentMode === "active" && !cancelled && postCompactionWorkbench;
+    if (afterCompaction) {
+      postCompactionWorkbench = null;
+      if (!afterCompaction.anchored) {
+        const wbBlock = buildCompactionWorkbenchBlock(getWorkbenchDir());
+        if (wbBlock)
+          allNotes.push(wbBlock);
+      }
+    }
     if (role === "build" && currentMode === "active" && SHELL_TOOLS.has(toolName) && !cancelled && !timedOut) {
       const testRuns = Array.isArray(observations.test_runs) ? observations.test_runs : [];
       const ranTests = (passed) => testRuns.some((tr) => tr.passed === passed && analyzeVerificationCommand(tr.command, { cwd: sessionCwd })?.testRunSegments.some((run) => run.kind === "test_run" && !["lint", "typecheck"].includes(run.scriptName)));
@@ -35847,12 +36388,23 @@ function createPiHookController({
             reportedReuseClasses.add(name);
           return note;
         });
+        addGuardNote(allNotes, "caller-frame-mutation-guard", () => {
+          if (!ranTests(true))
+            return null;
+          return buildUnverifiedCallerReferenceTestNote({
+            cwd: sessionCwd,
+            editedSources: [...allSessionEditedPaths],
+            workbenchDir: getWorkbenchDir()
+          });
+        });
         addGuardNote(allNotes, "workbench-compaction-bridge", () => {
           if (!ranTests(true))
             return null;
-          const phase2 = postCompactionWorkbenchPending ? "post_compaction" : "green_milestone";
-          postCompactionWorkbenchPending = false;
-          return buildWorkbenchFalsificationNote({ cwd: sessionCwd, workbenchDir: getWorkbenchDir(), phase: phase2 });
+          return buildWorkbenchFalsificationNote({
+            cwd: sessionCwd,
+            workbenchDir: getWorkbenchDir(),
+            includeManifest: !afterCompaction
+          });
         });
       }
       for (const tr of testRuns) {
@@ -42308,9 +42860,9 @@ async function startModulator({
 }
 
 // @modulator/src/harness/compaction.mjs
-import { execFileSync as execFileSync11 } from "node:child_process";
-import { readFileSync as readFileSync38 } from "node:fs";
-import { join as join43 } from "node:path";
+import { execFileSync as execFileSync12 } from "node:child_process";
+import { readFileSync as readFileSync39 } from "node:fs";
+import { join as join44 } from "node:path";
 var CHARS_PER_TOKEN = 3;
 var ASSUMED_WINDOW = 128000;
 var START_AT = 0.8;
@@ -42372,11 +42924,11 @@ function isTooLong(error) {
 }
 var CHANGED_HUNK_MAX_CHARS = 2600;
 var HUNK_MARK = "[harness] Worktree diff hunks & untracked module contracts:";
-var RE_EXPORT_DECL2 = /^export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let)\s+([A-Za-z_$][\w$]*)/;
+var RE_EXPORT_DECL = /^export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let)\s+([A-Za-z_$][\w$]*)/;
 function extractUntouchedExports(fileContent, diffForFile) {
   const allExports = [];
   for (const line of String(fileContent || "").split(/\r?\n/)) {
-    const m = RE_EXPORT_DECL2.exec(line.trim());
+    const m = RE_EXPORT_DECL.exec(line.trim());
     if (m)
       allExports.push(m[1]);
   }
@@ -42409,7 +42961,7 @@ function summarizeUntrackedModule(rawContent, maxLines = 14) {
   return kept;
 }
 function changedFiles(cwd, base = "HEAD") {
-  const git = (...args) => execFileSync11("git", args, {
+  const git = (...args) => execFileSync12("git", args, {
     cwd,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
@@ -42426,7 +42978,7 @@ function changedFiles(cwd, base = "HEAD") {
   }
 }
 function worktreeHunks(cwd, base = "HEAD", { maxChars = CHANGED_HUNK_MAX_CHARS } = {}) {
-  const gitRaw = (...args) => execFileSync11("git", args, {
+  const gitRaw = (...args) => execFileSync12("git", args, {
     cwd,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
@@ -42451,7 +43003,7 @@ ${bodyLines.join(`
 `)}`;
         if (relPath) {
           try {
-            const fullCurrent = readFileSync38(join43(cwd, relPath), "utf8");
+            const fullCurrent = readFileSync39(join44(cwd, relPath), "utf8");
             const untouched = extractUntouchedExports(fullCurrent, bodyLines.join(`
 `));
             if (untouched.length > 0) {
@@ -42479,7 +43031,7 @@ ${renderedChunks.join(`
       const uEntries = [];
       for (const rel of added.slice(0, 6)) {
         try {
-          const raw = readFileSync38(join43(cwd, rel), "utf8");
+          const raw = readFileSync39(join44(cwd, rel), "utf8");
           if (raw.includes("\x00"))
             continue;
           const sigs = summarizeUntrackedModule(raw, 14);
