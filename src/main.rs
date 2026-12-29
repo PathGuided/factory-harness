@@ -442,7 +442,7 @@ async fn start(
     let (log, _) = Log::open(&run_dir.join("events.jsonl"))?;
     let commands = match part_commands {
         Some(commands) => commands,
-        None if detached => control::listen_with_file(Some(run_dir.join("control.jsonl")), 0, true),
+        None if detached => control::listen_with_file(Some(control::open_file(&run_dir, false)?)),
         None => control::listen(),
     };
     let name = |model: &Model| json!({ "id": model.id, "providers": model.pins, "reasoning": model.reasoning });
@@ -504,12 +504,11 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
     let (mut limits, identity) = limits(&options)?;
     let detached = options.detached && limits.part_of.is_none();
     let run_dir = run_dir.canonicalize().map_err(|_| format!("There is no run folder at {}.", run_dir.display()))?;
-    let control_path = run_dir.join("control.jsonl");
-    let initial_control_offset = if detached { std::fs::metadata(&control_path).map(|m| m.len()).unwrap_or(0) } else { 0 };
     let path = run_dir.join("events.jsonl");
     if !path.exists() {
         return Err(format!("There is no saved run in {}.", run_dir.display()));
     }
+    let control = detached.then(|| control::open_file(&run_dir, true)).transpose()?;
     let (mut log, events) = Log::open(&path)?;
     let mut saved = Saved::read(&events)?;
     saved.add_unsettled_subagents(&events, &run_dir);
@@ -611,11 +610,7 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         saved.queue.push(saved::Queued { id: Value::Null, text, follow_up: false });
     }
     note(&format!("run {} resumed from {}", saved.run_id, run_dir.display()));
-    let commands = if detached {
-        control::listen_with_file(Some(control_path), initial_control_offset, true)
-    } else {
-        control::listen()
-    };
+    let commands = control::listen_with_file(control);
     Ok(assemble(saved, log, workspace, client, offers, run_dir, limits, identity, commands, detached, Some(resume_note))?.run().await)
 }
 

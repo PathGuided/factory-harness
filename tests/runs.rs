@@ -2551,8 +2551,7 @@ fn shell_user_steps_in_layers() {
 
 fn append_control_line(project: &Project, line: &str) {
     use std::io::Write;
-    let mut file =
-        std::fs::OpenOptions::new().create(true).append(true).open(project.run_dir().join("control.jsonl")).unwrap();
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(project.run_dir().join("control.jsonl")).unwrap();
     writeln!(file, "{line}").unwrap();
     file.flush().unwrap();
 }
@@ -2561,8 +2560,7 @@ fn append_control_line(project: &Project, line: &str) {
 fn detached_run_completes_with_null_stdin_and_ignores_sighup() {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (go_tx, go_rx) = std::sync::mpsc::channel();
-    let (_root, project, provider) =
-        setup(vec![edit(), Reply::PausedText(ready_tx, go_rx, "Changed the greeting while detached.")]);
+    let (_root, project, provider) = setup(vec![edit(), Reply::PausedText(ready_tx, go_rx, "Changed the greeting while detached.")]);
     let mut run = project.run_detached(&provider, &[]);
     ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     // Sending SIGHUP must not stop a detached run.
@@ -2579,11 +2577,7 @@ fn detached_run_completes_with_null_stdin_and_ignores_sighup() {
 fn detached_run_receives_steer_and_abort_from_control_jsonl() {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (go_tx, go_rx) = std::sync::mpsc::channel();
-    let (_root, project, provider) = setup(vec![
-        edit(),
-        Reply::PausedText(ready_tx, go_rx, "First pass."),
-        Reply::Hang,
-    ]);
+    let (_root, project, provider) = setup(vec![edit(), Reply::PausedText(ready_tx, go_rx, "First pass."), Reply::Hang]);
     let mut run = project.run_detached(&provider, &[]);
     ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     // Malformed lines in control.jsonl must be ignored without disrupting valid commands.
@@ -2625,24 +2619,28 @@ fn detached_run_resolves_decision_via_control_jsonl_with_null_stdin() {
 
 #[test]
 fn detached_resume_skips_prior_control_jsonl_lines_and_reads_new_ones() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let control_mode = |path: &std::path::Path| path.metadata().unwrap().permissions().mode() & 0o777;
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (go_tx, go_rx) = std::sync::mpsc::channel();
-    let (_root, project, provider) = setup(vec![
-        edit(),
-        Reply::Hang,
-        Reply::PausedText(ready_tx, go_rx, "Resumed cleanly."),
-        Reply::Text("Handled the new steer too."),
-    ]);
+    let (_root, project, provider) =
+        setup(vec![edit(), Reply::Hang, Reply::PausedText(ready_tx, go_rx, "Resumed cleanly."), Reply::Text("Handled the new steer too.")]);
     let mut first = project.run_detached(&provider, &[]);
     first.until(|event| event["type"] == "delta" && event["text"] == "Thinking about it");
+    let control = project.run_dir().join("control.jsonl");
+    assert_eq!(control_mode(&control), 0o600);
     append_control_line(&project, &json!({ "type": "abort", "id": "old-abort" }).to_string());
     let (code, result) = first.end();
     assert_eq!((code, &result["outcome"]), (130, &json!("cancelled")), "{result}");
 
+    // A previous writer may have created the file with a permissive umask.
+    std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o644)).unwrap();
     // Resume detached: the old abort line in control.jsonl must NOT be replayed,
     // while a newly appended steer line IS received and acted on.
     let mut resumed = project.resume_detached(&provider, &project.checkout(), &[]);
     ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(control_mode(&control), 0o600);
     append_control_line(&project, &json!({ "type": "steer", "id": "new-steer", "message": "Confirm after resume." }).to_string());
     let response = resumed.until(|event| event["type"] == "response" && event["id"] == "new-steer");
     assert_eq!(response["success"], true, "{response}");

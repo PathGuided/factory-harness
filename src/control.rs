@@ -2,7 +2,8 @@
 use serde_json::Value;
 use std::fs::File;
 use std::io::{BufRead, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::time::Duration;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 
@@ -48,14 +49,38 @@ pub fn parse(line: &str) -> Command {
     Command { id: value["id"].clone(), name, action }
 }
 
-/// Read stdin on its own thread. The channel closes when stdin does.
-pub fn listen() -> Receiver<Command> {
-    listen_with_file(None, 0, false)
+/// Keep operator input private even when the shell user can traverse the run directory.
+pub fn open_file(run_dir: &Path, resume: bool) -> Result<File, String> {
+    let path = run_dir.join("control.jsonl");
+    let text = |error: std::io::Error| format!("Cannot open {}: {error}", path.display());
+    let mut file = File::options()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&path)
+        .map_err(text)?;
+    let meta = file.metadata().map_err(text)?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("{} must be a private regular file owned by the harness user.", path.display()));
+    }
+    if meta.mode() & 0o7777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(text)?;
+    }
+    if resume {
+        file.seek(SeekFrom::End(0)).map_err(text)?;
+    }
+    Ok(file)
 }
 
-/// Read commands from stdin and, when given, from an append-only JSONL file (`<run-dir>/control.jsonl`).
-/// When `ignore_stdin_eof` is true, closing stdin does not close the returned channel.
-pub fn listen_with_file(control_path: Option<PathBuf>, initial_offset: u64, ignore_stdin_eof: bool) -> Receiver<Command> {
+/// Read stdin on its own thread. The channel closes when stdin does.
+pub fn listen() -> Receiver<Command> {
+    listen_with_file(None)
+}
+
+/// The file watcher keeps the channel open after stdin closes.
+pub fn listen_with_file(control: Option<File>) -> Receiver<Command> {
     let (sender, receiver) = channel(64);
     let stdin_sender = sender.clone();
     std::thread::spawn(move || {
@@ -72,44 +97,32 @@ pub fn listen_with_file(control_path: Option<PathBuf>, initial_offset: u64, igno
             }
         }
     });
-    if let Some(path) = control_path {
-        std::thread::spawn(move || watch_file(path, initial_offset, sender));
-    } else if ignore_stdin_eof {
-        std::thread::spawn(move || {
-            while !sender.is_closed() {
-                std::thread::sleep(POLL_INTERVAL);
-            }
-        });
+    if let Some(file) = control {
+        std::thread::spawn(move || watch_file(file, sender));
     }
     receiver
 }
 
-fn watch_file(path: PathBuf, initial_offset: u64, sender: Sender<Command>) {
-    let mut offset = initial_offset;
+fn watch_file(mut file: File, sender: Sender<Command>) {
     let mut pending = Vec::new();
     let mut oversized = false;
+    let mut chunk = [0; 8192];
     while !sender.is_closed() {
-        if let Ok(mut file) = File::open(&path) {
-            if let Ok(meta) = file.metadata() {
-                let len = meta.len();
-                if len < offset {
-                    offset = 0;
-                    pending.clear();
-                    oversized = false;
-                }
-                if len > offset && file.seek(SeekFrom::Start(offset)).is_ok() {
-                    let mut chunk = Vec::new();
-                    if file.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
-                        offset += chunk.len() as u64;
-                        if !feed_control_bytes(&chunk, &mut pending, &mut oversized, &sender) {
-                            break;
-                        }
+        if let (Ok(meta), Ok(offset)) = (file.metadata(), file.stream_position()) {
+            if meta.len() < offset && file.rewind().is_ok() {
+                pending.clear();
+                oversized = false;
+            }
+        }
+        while !sender.is_closed() {
+            match file.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if !feed_control_bytes(&chunk[..n], &mut pending, &mut oversized, &sender) {
+                        return;
                     }
                 }
             }
-        }
-        if sender.is_closed() {
-            break;
         }
         std::thread::sleep(POLL_INTERVAL);
     }
@@ -160,8 +173,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("control.jsonl");
         let (sender, mut receiver) = channel(16);
-        let watch_path = path.clone();
-        std::thread::spawn(move || watch_file(watch_path, 0, sender));
+        let input = open_file(dir.path(), false).unwrap();
+        std::thread::spawn(move || watch_file(input, sender));
 
         // Write a partial line first; nothing should be emitted until newline arrives.
         std::fs::write(&path, r#"{"type":"steer","#).unwrap();
@@ -172,6 +185,8 @@ mod tests {
         let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         writeln!(file, r#""message":"Keep going"}}"#).unwrap();
         writeln!(file, "not valid json {{").unwrap();
+        // A valid but oversized command spans many reads. Skip it through the newline.
+        writeln!(file, r#"{{"type":"steer","message":"{}"}}"#, "x".repeat(MAX_LINE as usize)).unwrap();
         writeln!(file, r#"{{"type":"abort"}}"#).unwrap();
         file.flush().unwrap();
 
@@ -186,11 +201,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("control.jsonl");
         std::fs::write(&path, "{\"type\":\"abort\"}\n").unwrap();
-        let offset = std::fs::metadata(&path).unwrap().len();
+        let input = open_file(dir.path(), true).unwrap();
 
         let (sender, mut receiver) = channel(16);
-        let watch_path = path.clone();
-        std::thread::spawn(move || watch_file(watch_path, offset, sender));
+        std::thread::spawn(move || watch_file(input, sender));
 
         std::thread::sleep(Duration::from_millis(200));
         assert!(receiver.try_recv().is_err());
