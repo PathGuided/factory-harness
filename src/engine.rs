@@ -379,6 +379,82 @@ mod tests {
         value
     }
 
+    fn review_after_twenty_minutes(max_elapsed_ms: Option<u64>, follow_up: bool) -> Json {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        fs::create_dir(root.join("scratch")).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&checkout).status().unwrap().success());
+        git(&["init", "-q"]);
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false"];
+        git(&[&identity[..], &["commit", "--allow-empty", "-qm", "base"]].concat());
+        if let Some(ms) = max_elapsed_ms {
+            let config = json!({
+                "schema_version": "pathguided-modulator-config/v2",
+                "budgets": { "parent_task_limits": { "max_elapsed_ms": ms } }
+            });
+            fs::create_dir(checkout.join(".modulator")).unwrap();
+            fs::write(checkout.join(".modulator/config.json"), config.to_string()).unwrap();
+        }
+        fs::write(checkout.join("greeting.txt"), if follow_up { "Hello" } else { "Hello!" }).unwrap();
+
+        let engine = Engine::load(Identity::default(), &checkout).unwrap();
+        engine
+            .call(
+                "start",
+                &json!({
+                    "role": "build", "selfReview": true, "cwd": checkout, "repoPath": checkout, "scratchDir": root.join("scratch"),
+                    "model": "openrouter/example/model", "sessionId": "s", "tools": ["bash", "read", "write"], "stacks": [],
+                }),
+            )
+            .unwrap();
+        let request_review = || {
+            let attempt = engine.call("finish", &json!({"report": "Done.", "requirements": "Add a greeting with punctuation."})).unwrap();
+            assert!(attempt["review"].is_object(), "{attempt}");
+        };
+        request_review();
+        if follow_up {
+            let finding = json!({"severity": "blocking", "summary": "Missing punctuation", "path": "greeting.txt", "line": 1});
+            let result = engine.call("reviewed", &json!({"verdict": "needs-fix", "findings": [finding]})).unwrap();
+            assert!(result["refused"].is_string(), "{result}");
+            fs::write(checkout.join("greeting.txt"), "Hello!").unwrap();
+            request_review();
+        }
+        // Advance only the embedded clock while Rust is running the review.
+        engine.context.with(|ctx| ctx.eval::<(), _>("const before = Date.now(); Date.now = () => before + 20 * 60_000")).unwrap();
+        engine.call("reviewed", &json!({"verdict": "pass", "findings": []})).unwrap()
+    }
+
+    // cargo test --bin factory-harness a_long_review_keeps_its_verdict
+    #[test]
+    fn a_long_review_keeps_its_verdict() {
+        let result = review_after_twenty_minutes(None, false);
+        assert_eq!(result["reviewed"], true, "{result}");
+    }
+
+    // cargo test --bin factory-harness a_long_review_after_a_repair_keeps_its_verdict
+    #[test]
+    fn a_long_review_after_a_repair_keeps_its_verdict() {
+        let result = review_after_twenty_minutes(None, true);
+        assert_eq!(result["reviewed"], true, "{result}");
+    }
+
+    // cargo test --bin factory-harness a_long_review_can_use_a_month_long_budget
+    #[test]
+    fn a_long_review_can_use_a_month_long_budget() {
+        let result = review_after_twenty_minutes(Some(30 * 86_400_000), false);
+        assert_eq!(result["reviewed"], true, "{result}");
+    }
+
+    // cargo test --bin factory-harness a_long_review_respects_the_parent_deadline
+    #[test]
+    fn a_long_review_respects_the_parent_deadline() {
+        let result = review_after_twenty_minutes(Some(5 * 60_000), false);
+        assert_eq!(result["reviewed"], false, "{result}");
+        assert!(result["blocked"].as_str().unwrap().contains("time budget"), "{result}");
+    }
+
     /// The files in `engine/shims` replace parts of Node. A mistake there changes what
     /// the rules see without an error, so compare the results with real Node.
     /// `ENGINE_TRACE` names a file with another trace to compare.

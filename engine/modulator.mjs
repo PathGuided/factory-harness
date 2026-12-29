@@ -441,7 +441,7 @@ var DEFAULT_MODEL_BEHAVIORAL_OVERRIDES = Object.freeze([
   }),
   Object.freeze({
     id: "deepseek-v4.1-flash",
-    pattern: "deepseek-v4.1-flash*",
+    pattern: "deepseek-*flash*",
     summary: "DeepSeek V4.1 Flash builds methodically with front-loaded/low reasoning elasticity, oscillates locally under stuck repairs, and complies deferentially with authoritative feedback.",
     evidence: "M39 build curve, PR #448 review curve, and Stage A-C F0->F1 counterfactuals (4/4 task passes with hypothesis-framed single-target verifier).",
     traits: Object.freeze({
@@ -3493,10 +3493,10 @@ var DEFAULT_WORKLOAD_THINKING_POLICIES = Object.freeze([
   {
     id: "deepseek-flash-review",
     families: ["DeepSeek"],
-    modelPattern: /(?:^|\/)deepseek-(?:flash|v4\.1-flash(?:-1214)?)$/i,
-    workloads: ["review"],
+    modelPattern: /(?:^|\/)deepseek-(?:flash|v4\.1-flash(?:-\d+(?:-fast)?)?)$/i,
+    workloads: ["review", "second_look", "witness"],
     target: "low",
-    summary: "Use low reasoning for DeepSeek Flash reviews, including follow-ups.",
+    summary: "Use low reasoning for DeepSeek Flash reviews, second-look checks, and witness searches.",
     evidence: "PR #448 (18/18 at low vs 2/18 at none). On the same patch, direct Flash finished in 452s at low and 641s at high. Each review surfaced three reproducible issues, with one in common."
   },
   {
@@ -3512,9 +3512,9 @@ var DEFAULT_WORKLOAD_THINKING_POLICIES = Object.freeze([
     id: "hy4.1-flash-review",
     families: ["Hy"],
     modelPattern: /(?:^|\/)hy4\.1-flash$/i,
-    workloads: ["review"],
+    workloads: ["review", "second_look", "witness"],
     target: "low",
-    summary: "Use low reasoning for HY4.1 Flash reviews independently of the build floor.",
+    summary: "Use low reasoning for HY4.1 Flash reviews, second-look checks, and witness searches independently of the build floor.",
     evidence: "PR #448 (18/18 at low vs 3/18 at none). On a matched patch, low found a quadratic scan that high approved."
   },
   {
@@ -17787,6 +17787,41 @@ import {
 import { tmpdir } from "node:os";
 import { dirname as dirname10, isAbsolute as isAbsolute8, join as join14, posix as posix14, relative as relative6, resolve as resolve11, sep as sep3 } from "node:path";
 
+// @modulator/src/adapters/pi/deadline.mjs
+var MAX_DELAY = 2 ** 31 - 1;
+function scheduleDeadline(ms, expire, { unref = false } = {}) {
+  const deadline = performance.now() + ms;
+  let timer;
+  function arm(remaining) {
+    timer = setTimeout(() => {
+      const left = deadline - performance.now();
+      if (left > 0)
+        arm(left);
+      else
+        expire();
+    }, Math.min(MAX_DELAY, Math.ceil(remaining)));
+    if (unref)
+      timer.unref();
+  }
+  arm(ms);
+  return () => clearTimeout(timer);
+}
+function limitTo(ms, signal) {
+  const controller = new AbortController;
+  const expire = () => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+  let cancel = () => {};
+  if (Number.isFinite(ms)) {
+    if (ms <= 0)
+      expire();
+    else
+      cancel = scheduleDeadline(ms, expire, { unref: true });
+  }
+  const limit = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const timedOut = () => controller.signal.aborted && Object.is(limit.reason, controller.signal.reason);
+  const why = (expired = "the time limit was reached") => timedOut() ? expired : "it was cancelled";
+  return { limit, cancel, timedOut, why };
+}
+
 // @modulator/src/adapters/pi/fagan-grounded-review.mjs
 import { lstatSync as lstatSync9, readFileSync as readFileSync10 } from "node:fs";
 import { isAbsolute as isAbsolute7 } from "node:path";
@@ -17907,8 +17942,8 @@ function filterGroundedReviewResult(reviewResult, { cwd = null } = {}) {
 // @modulator/src/adapters/pi/isolated-review.mjs
 var COPY_TIMEOUT_MS = 60000;
 var STATUS_TIMEOUT_MS = 1e4;
-var DEFAULT_REVIEW_TIMEOUT_MS = 15 * 60000;
-var DEFAULT_FOLLOWUP_REVIEW_TIMEOUT_MS = 10 * 60000;
+var DEFAULT_REVIEW_TIMEOUT_MS = null;
+var DEFAULT_FOLLOWUP_REVIEW_TIMEOUT_MS = null;
 var DEFAULT_GIT_MAX_BUFFER2 = 8 * 1024 * 1024;
 var REVIEW_OPT_OUT_REASON = "Additional review calls disabled by configuration";
 function runGit2(cwd, args, options = {}) {
@@ -18622,7 +18657,7 @@ async function runIsolatedReview({
   let timedOut = false;
   let cancelled = false;
   let reportedUsage;
-  let timer = null;
+  let cancelDeadline;
   const onParentAbort = () => {
     cancelled = true;
     controller.abort(signal?.reason ?? new Error("Review cancelled"));
@@ -18632,13 +18667,13 @@ async function runIsolatedReview({
   }
   const timeoutPromise = new Promise((_, reject) => {
     if (effectiveTimeoutMs !== null) {
-      timer = setTimeout(() => {
+      cancelDeadline = scheduleDeadline(effectiveTimeoutMs, () => {
         timedOut = true;
         const err = new Error(`Review timed out after ${effectiveTimeoutMs}ms`);
         err.code = "REVIEW_TIMEOUT";
         controller.abort(err);
         reject(err);
-      }, effectiveTimeoutMs);
+      });
     }
   });
   const abortPromise = new Promise((_, reject) => {
@@ -18769,8 +18804,7 @@ async function runIsolatedReview({
       workspacePath: workspace.workspacePath
     };
   } finally {
-    if (timer !== null)
-      clearTimeout(timer);
+    cancelDeadline?.();
     if (signal)
       signal.removeEventListener("abort", onParentAbort);
     workspace.cleanup();
@@ -21114,6 +21148,202 @@ import { spawn as spawn2 } from "node:child_process";
 
 // @modulator/src/adapters/pi/in-process-session.mjs
 import { join as join18 } from "node:path";
+
+// @modulator/src/adapters/pi/subsession-watchdog.mjs
+import { writeFileSync as writeFileSync4 } from "node:fs";
+var SUBSESSION_WATCHDOG_LIMITS = Object.freeze({
+  silentMin: 15,
+  sameFailedCall: 15,
+  emptyReplies: 12,
+  refusedReplies: 3
+});
+var HEARTBEAT_THROTTLE_MS = 5000;
+var REFUSED_RE = /\b40[123]\b|unauthorized|forbidden|payment required|invalid.{0,10}api.?key|insufficient.{0,20}(balance|credit|quota|funds)|(balance|credits?|quota).{0,20}(exhausted|exceeded|too low)/i;
+var ACTIVITY_EVENT_TYPES = new Set([
+  "turn_start",
+  "turn_end",
+  "message_start",
+  "message_update",
+  "message_end",
+  "tool_execution_start",
+  "tool_execution_update",
+  "tool_execution_end",
+  "auto_retry_start",
+  "auto_retry_end"
+]);
+function createSubsessionWatchdog({ limits = SUBSESSION_WATCHDOG_LIMITS } = {}) {
+  const effective = { ...SUBSESSION_WATCHDOG_LIMITS, ...limits };
+  let emptyReplies = 0;
+  let lastReplyFailed = false;
+  let refusedReplies = 0;
+  let failedCall = null;
+  let failedCalls = 0;
+  const calls = new Map;
+  const running = new Set;
+  function observeAssistantReply(message) {
+    const failed = message?.stopReason === "error";
+    lastReplyFailed = failed;
+    const blocks = Array.isArray(message?.content) ? message.content : [];
+    for (const block of blocks) {
+      if (block?.type === "toolCall") {
+        calls.set(block.id, JSON.stringify([block.name, block.arguments]));
+      }
+    }
+    const errText = String(message?.errorMessage ?? "");
+    refusedReplies = failed && REFUSED_RE.test(errText) ? refusedReplies + 1 : 0;
+    if (refusedReplies >= effective.refusedReplies) {
+      return {
+        reason: "fatal_provider_error",
+        detail: `The provider refused ${refusedReplies} subsession requests in a row: ${errText}`.trim()
+      };
+    }
+    const empty = !blocks.some((block) => block?.type === "toolCall" || block?.type === "text" && block.text?.trim());
+    emptyReplies = failed || empty ? emptyReplies + 1 : 0;
+    if (emptyReplies >= effective.emptyReplies) {
+      return {
+        reason: "degenerate_loop",
+        detail: `${emptyReplies} subsession replies in a row failed or were empty`
+      };
+    }
+    return null;
+  }
+  function observeToolResult(message) {
+    const callKey = calls.get(message?.toolCallId) ?? message?.toolCallId;
+    calls.delete(message?.toolCallId);
+    const isError = Boolean(message?.isError);
+    failedCalls = !isError ? 0 : callKey === failedCall ? failedCalls + 1 : 1;
+    failedCall = isError ? callKey : null;
+    if (failedCalls >= effective.sameFailedCall) {
+      return {
+        reason: "degenerate_loop",
+        detail: `The same ${message?.toolName ?? "tool"} call failed ${failedCalls} times in a row`
+      };
+    }
+    return null;
+  }
+  return {
+    observe(event) {
+      if (!event || typeof event !== "object")
+        return { active: false, verdict: null };
+      const active = ACTIVITY_EVENT_TYPES.has(event.type);
+      if (event.type === "auto_retry_start" && lastReplyFailed) {
+        emptyReplies = Math.max(0, emptyReplies - 1);
+        lastReplyFailed = false;
+      }
+      if (event.type === "tool_execution_start" && event.toolCallId) {
+        running.add(event.toolCallId);
+      } else if (event.type === "tool_execution_end" && event.toolCallId) {
+        running.delete(event.toolCallId);
+      }
+      if (event.type !== "message_end")
+        return { active, verdict: null };
+      if (event.message?.role === "assistant") {
+        return { active: true, verdict: observeAssistantReply(event.message) };
+      }
+      if (event.message?.role === "toolResult") {
+        return { active: true, verdict: observeToolResult(event.message) };
+      }
+      return { active: true, verdict: null };
+    },
+    idle(idleMs) {
+      const limitMs = effective.silentMin * 60000;
+      if (!(limitMs > 0) || idleMs < limitMs)
+        return null;
+      return {
+        reason: "stalled_no_activity",
+        detail: `No subsession activity for ${effective.silentMin} minutes while ${running.size ? "a tool ran" : "waiting for the model"}`,
+        toolRunning: running.size > 0
+      };
+    }
+  };
+}
+function startSubsessionWatchdog({
+  signal = null,
+  limits = SUBSESSION_WATCHDOG_LIMITS,
+  pollIntervalMs = 5000,
+  heartbeatPath = null,
+  cwd = null,
+  throttleMs = HEARTBEAT_THROTTLE_MS,
+  now = () => performance.now()
+} = {}) {
+  const safeHeartbeatPath = typeof heartbeatPath === "string" && heartbeatPath.trim() && (!cwd || isPathOutsideCheckout(heartbeatPath, cwd)) ? heartbeatPath.trim() : null;
+  const watchdog = createSubsessionWatchdog({ limits });
+  const controller = new AbortController;
+  let watchdogVerdict = null;
+  let receivedSinceTick = false;
+  let idleMs = 0;
+  let lastTick = now();
+  let lastHeartbeatAt = -Infinity;
+  function writeHeartbeat(force = false) {
+    if (!safeHeartbeatPath)
+      return;
+    const t = now();
+    if (!force && t - lastHeartbeatAt < throttleMs)
+      return;
+    lastHeartbeatAt = t;
+    try {
+      writeFileSync4(safeHeartbeatPath, `${Date.now()}
+`, { mode: 384 });
+    } catch {}
+  }
+  function triggerWatchdog(verdict) {
+    if (!verdict || watchdogVerdict || controller.signal.aborted)
+      return;
+    watchdogVerdict = verdict;
+    const err = new Error(`${verdict.reason}: ${verdict.detail}`);
+    err.code = verdict.reason === "stalled_no_activity" ? "SUBSESSION_STALLED" : "SUBSESSION_STOPPED";
+    controller.abort(err);
+  }
+  const onParentAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(signal?.reason ?? new Error("Subsession cancelled"));
+    }
+  };
+  if (signal) {
+    if (signal.aborted)
+      onParentAbort();
+    else
+      signal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  writeHeartbeat(true);
+  const timer = pollIntervalMs > 0 ? setInterval(() => {
+    if (controller.signal.aborted)
+      return;
+    const current = now();
+    const step = Math.max(0, Math.min(current - lastTick, 2 * pollIntervalMs));
+    lastTick = current;
+    idleMs = receivedSinceTick ? 0 : idleMs + step;
+    receivedSinceTick = false;
+    const verdict = watchdog.idle(idleMs);
+    if (verdict)
+      triggerWatchdog(verdict);
+  }, pollIntervalMs) : null;
+  timer?.unref?.();
+  return {
+    signal: controller.signal,
+    observeEvent(event) {
+      const { active, verdict } = watchdog.observe(event);
+      if (active) {
+        receivedSinceTick = true;
+        idleMs = 0;
+        writeHeartbeat(false);
+      }
+      if (verdict)
+        triggerWatchdog(verdict);
+      return verdict;
+    },
+    abortedByWatchdog: () => watchdogVerdict,
+    stop() {
+      if (timer !== null)
+        clearInterval(timer);
+      if (signal)
+        signal.removeEventListener("abort", onParentAbort);
+      writeHeartbeat(true);
+    }
+  };
+}
+
+// @modulator/src/adapters/pi/in-process-session.mjs
 function resolveSessionModel({ piAgent, modelRuntime, reference, current = null }) {
   if (current && `${current.provider}/${current.id}` === reference)
     return { model: current };
@@ -21170,17 +21400,28 @@ async function runInProcessSession({
   input,
   signal = null,
   onMessage,
-  onUsage
+  onUsage,
+  heartbeatPath = null,
+  watchdogLimits,
+  watchdogPollMs
 }) {
   const usage = createUsageCounter();
   const finish = (error) => ({ ...error ? { error } : {}, ...usage.total() ? { usage: usage.total() } : {} });
+  const guard2 = startSubsessionWatchdog({
+    signal,
+    limits: watchdogLimits,
+    ...watchdogPollMs !== undefined ? { pollIntervalMs: watchdogPollMs } : {},
+    heartbeatPath,
+    cwd
+  });
+  const activeSignal = guard2.signal;
   let session = null;
   let unsubscribe = null;
   let last = null;
   let stop = null;
   const aborted = new Promise((resolve14) => {
     stop = () => resolve14("aborted");
-    signal?.addEventListener("abort", stop, { once: true });
+    activeSignal.addEventListener("abort", stop, { once: true });
   });
   async function run() {
     const agentDir = piAgent.getAgentDir();
@@ -21201,7 +21442,7 @@ async function runInProcessSession({
     const { errors } = resourceLoader.getExtensions();
     if (errors.length)
       throw new Error(errors.map(({ error }) => error).join("; "));
-    if (signal?.aborted)
+    if (activeSignal.aborted)
       return;
     ({ session } = await piAgent.createAgentSession({
       cwd,
@@ -21215,9 +21456,10 @@ async function runInProcessSession({
       settingsManager,
       sessionManager: piAgent.SessionManager.inMemory(cwd)
     }));
-    if (signal?.aborted)
+    if (activeSignal.aborted)
       return;
     unsubscribe = session.subscribe((event) => {
+      guard2.observeEvent(event);
       if (event.type !== "message_end")
         return;
       const { message } = event;
@@ -21231,17 +21473,21 @@ async function runInProcessSession({
       onMessage?.(message);
     });
     await session.bindExtensions({ mode: "json", onError() {} });
-    if (signal?.aborted)
+    if (activeSignal.aborted)
       return;
     await session.prompt(input, { expandPromptTemplates: false });
   }
   try {
-    if (signal?.aborted)
-      return finish("aborted");
+    const abortMessage = () => {
+      const verdict = guard2.abortedByWatchdog();
+      return verdict ? `${verdict.reason}: ${verdict.detail}` : "aborted";
+    };
+    if (activeSignal.aborted)
+      return finish(abortMessage());
     const running = run();
     running.catch(() => {});
     if (await Promise.race([running, aborted]) === "aborted")
-      return finish("aborted");
+      return finish(abortMessage());
     if (["error", "aborted"].includes(last?.stopReason)) {
       return { ...finish(last.errorMessage || `Request ${last.stopReason}`), failedMessage: last };
     }
@@ -21249,7 +21495,8 @@ async function runInProcessSession({
   } catch (error) {
     return finish(String(error?.message ?? error) || "unknown error");
   } finally {
-    signal?.removeEventListener("abort", stop);
+    activeSignal.removeEventListener("abort", stop);
+    guard2.stop();
     unsubscribe?.();
     try {
       await session?.extensionRunner?.emit({ type: "session_shutdown", reason: "quit" });
@@ -23032,7 +23279,7 @@ function buildUnreadCoherenceNote(relPath, prevContent, nextContent, readDirecto
 
 // @modulator/src/adapters/pi/witness.mjs
 import { execFile } from "node:child_process";
-import { constants as constants3, existsSync as existsSync8, lstatSync as lstatSync16, readdirSync as readdirSync9, readFileSync as readFileSync18, realpathSync as realpathSync8, rmSync as rmSync3, unlinkSync as unlinkSync3, writeFileSync as writeFileSync4 } from "node:fs";
+import { constants as constants3, existsSync as existsSync8, lstatSync as lstatSync16, readdirSync as readdirSync9, readFileSync as readFileSync18, realpathSync as realpathSync8, rmSync as rmSync3, unlinkSync as unlinkSync3, writeFileSync as writeFileSync5 } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { basename as basename6, delimiter as delimiter2, dirname as dirname14, extname as extname6, isAbsolute as isAbsolute10, join as join22, relative as relative7, resolve as resolve15, win32 as win322 } from "node:path";
@@ -23455,7 +23702,6 @@ async function importPi() {
 var WITNESS_MARK = "[modulator witness]";
 var WITNESS_REPLAY_MARK = "[modulator witness: replay]";
 var CLOSING = "Verify each observation against the specification, fix any genuine defect, and leave code that already follows the specification as it is. Do not modify the witness files.";
-var WITNESS_TIMEOUT_MS = 30 * 60000;
 var MAX_WITNESSES = 3;
 var MAX_PROBE_BYTES = 256 * 1024;
 var MAX_OUTPUT_CHARS = 200000;
@@ -23743,13 +23989,13 @@ function runCommand(command, { cwd, env, timeoutMs, signal }) {
     let output = "";
     let timedOut = false;
     const stop = () => stopPi(child);
-    const timer = setTimeout(() => {
+    const cancelDeadline = scheduleDeadline(timeoutMs, () => {
       timedOut = true;
       stop();
-    }, timeoutMs);
+    });
     signal.addEventListener("abort", stop, { once: true });
     const settle = () => {
-      clearTimeout(timer);
+      cancelDeadline();
       signal.removeEventListener("abort", stop);
     };
     for (const stream of [child.stdout, child.stderr]) {
@@ -23780,7 +24026,7 @@ function restoreProbe({ path, code: code2 }) {
     if (error.code !== "ENOENT")
       throw error;
   }
-  writeFileSync4(path, code2, { flag: "wx", mode: 493 });
+  writeFileSync5(path, code2, { flag: "wx", mode: 493 });
 }
 async function runProbe(probe, {
   root,
@@ -23933,7 +24179,14 @@ function searchTools() {
   const safe = POSIX && (process.env.PATH ?? "").split(delimiter2).every((dir) => isAbsolute10(dir));
   return ["read", "bash", "write", ...safe ? ["grep", "find"] : [], "ls"];
 }
-function searchInSession({ piAgent = null, modelRegistry = null, currentModel = null } = {}) {
+function searchInSession({
+  piAgent = null,
+  modelRegistry = null,
+  currentModel = null,
+  heartbeatPath = null,
+  watchdogLimits,
+  watchdogPollMs
+} = {}) {
   return async ({ model, thinking, cwd, env, marks, prompt, signal, onMessage }) => {
     const pi = piAgent ?? (await loadHostPi()).piAgent;
     const { modelRuntime, close } = await openModelRuntime(pi, modelRegistry);
@@ -23953,7 +24206,10 @@ function searchInSession({ piAgent = null, modelRegistry = null, currentModel = 
           customTools: [shell.tool],
           input: prompt,
           signal,
-          onMessage
+          onMessage,
+          heartbeatPath,
+          ...watchdogLimits !== undefined ? { watchdogLimits } : {},
+          ...watchdogPollMs !== undefined ? { watchdogPollMs } : {}
         });
       }
       const { error, usage } = result;
@@ -24416,7 +24672,7 @@ ${codeBlock(win.snippet)}`,
 var SPEC_VERIFIER_MARK = "[modulator spec-verifier]";
 var GENERIC_RECHECK_MARK = "[modulator finish-recheck]";
 var VERIFIER_MODES = new Set(["finish", "intake", "generic-recheck"]);
-var SPEC_VERIFIER_AUTHOR_TIMEOUT_MS = 12 * 60000;
+var SPEC_VERIFIER_AUTHOR_TIMEOUT_MS = null;
 var SPEC_VERIFIER_PROBE_TIMEOUT_MS = 45000;
 var MAX_SPEC_OBLIGATIONS = 6;
 var GENERIC_RECHECK_PROMPT = [
@@ -24667,11 +24923,6 @@ function parseSpecVerifierReply(message) {
     parseError: decoded.parseError ?? null
   };
 }
-function limitTo(remainingMs, signal) {
-  const signals = [signal, remainingMs < 2 ** 31 && AbortSignal.timeout(Math.max(0, Math.floor(remainingMs)))].filter(Boolean);
-  const limit = signals.length ? AbortSignal.any(signals) : new AbortController().signal;
-  return { limit, why: () => signal?.aborted ? "it was cancelled" : "the time limit was reached" };
-}
 async function prepareSpecProbes({
   root,
   baseSha = null,
@@ -24700,7 +24951,8 @@ async function prepareSpecProbes({
   if (task.length > SECOND_LOOK_MAX_CHARS) {
     return { status: "skipped", model, skipped: "the task is too large for one request" };
   }
-  const { limit, why } = limitTo(remainingMs, signal);
+  let requestDeadline;
+  const { limit, why, cancel } = limitTo(remainingMs, signal);
   let container = null;
   let workspace = null;
   let spent = {};
@@ -24714,6 +24966,9 @@ async function prepareSpecProbes({
   let ready = null;
   try {
     limit.throwIfAborted();
+    if (Number.isFinite(timeoutMs) && timeoutMs <= 0) {
+      return { status: "timeout", model, skipped: "the time limit was reached" };
+    }
     if (inspectCandidate && !baseline && !await hasChange(root, { baseSha, signal: limit })) {
       return { status: "skipped", model, skipped: "there is no change to check" };
     }
@@ -24721,7 +24976,7 @@ async function prepareSpecProbes({
     const probeDir = join23(container, "authored");
     await mkdir2(probeDir, { recursive: true });
     workspace = inspectCandidate ? await copyProject({ root, baseSha, baseline, scratchDir: container, signal: limit }) : await copyCleanBaseProject({ root, baseSha, scratchDir: container, signal: limit });
-    const authorTimeout = AbortSignal.timeout(timeoutMs);
+    requestDeadline = limitTo(timeoutMs, limit);
     const depth = String(reviewDepth + 1);
     let lastReply = null;
     const { error, usage } = await runSearch({
@@ -24737,7 +24992,7 @@ async function prepareSpecProbes({
         builderTraits: builderProfile.traits
       }),
       marks: { MODULATOR_REVIEW_DEPTH: depth },
-      signal: AbortSignal.any([limit, authorTimeout]),
+      signal: requestDeadline.limit,
       onMessage(message) {
         if (message?.role === "assistant")
           lastReply = message;
@@ -24745,12 +25000,11 @@ async function prepareSpecProbes({
     });
     if (usage)
       spent = { usage };
-    limit.throwIfAborted();
-    if (authorTimeout.aborted) {
-      return { status: "timeout", model, skipped: `probe authoring took more than ${timeoutMs} ms`, ...spent };
-    }
+    requestDeadline.cancel();
+    requestDeadline.limit.throwIfAborted();
     if (error) {
-      return { status: "error", model, skipped: error, ...spent };
+      const stalled = typeof error === "string" && error.includes("stalled_no_activity:");
+      return { status: stalled ? "timeout" : "error", model, skipped: error, ...spent };
     }
     const parsed = parseSpecVerifierReply(lastReply);
     if (!parsed.ok) {
@@ -24795,6 +25049,9 @@ async function prepareSpecProbes({
     };
     return ready;
   } catch (err) {
+    if (requestDeadline?.timedOut()) {
+      return { status: "timeout", model, skipped: `probe authoring took more than ${timeoutMs} ms`, ...spent };
+    }
     return {
       status: "error",
       model,
@@ -24802,6 +25059,8 @@ async function prepareSpecProbes({
       ...spent
     };
   } finally {
+    requestDeadline?.cancel();
+    cancel();
     await workspace?.remove();
     if (!ready)
       dispose();
@@ -24978,7 +25237,7 @@ async function evaluateSpecProbesAtFinish(prepared, {
       ...prepared?.parseError ? { parseError: prepared.parseError } : {}
     };
   }
-  const { limit, why } = limitTo(remainingMs, signal);
+  const { limit, why, cancel } = limitTo(remainingMs, signal);
   const effectiveBase = baseSha ?? prepared.baseSha ?? null;
   const changedSet = new Set((changedFiles ?? []).map((f) => String(f).replace(/^\.\//, "")));
   let keepPreparedForReplay = false;
@@ -25125,6 +25384,7 @@ async function evaluateSpecProbesAtFinish(prepared, {
       skipped: limit.aborted ? why() : String(err?.message ?? err)
     };
   } finally {
+    cancel();
     if (!keepPreparedForReplay)
       prepared.dispose();
   }
@@ -25141,7 +25401,7 @@ async function replaySpecVerifierAfterRepair(heldState, {
   const { prepared, target, targets: rawTargets, passingAtF0 = [] } = heldState;
   const targets = Array.isArray(rawTargets) && rawTargets.length > 0 ? rawTargets : [target].filter(Boolean);
   const primary = targets[0];
-  const { limit, why } = limitTo(remainingMs, signal);
+  const { limit, why, cancel } = limitTo(remainingMs, signal);
   const effectiveBase = baseSha ?? prepared?.baseSha ?? null;
   try {
     limit.throwIfAborted();
@@ -25240,6 +25500,7 @@ async function replaySpecVerifierAfterRepair(heldState, {
       verifierOutcome: "accepted_after_hold_inconclusive"
     };
   } finally {
+    cancel();
     prepared?.dispose?.();
   }
 }
