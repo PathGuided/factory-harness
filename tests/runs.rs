@@ -471,6 +471,30 @@ fn a_run_that_the_provider_refuses_as_too_long_is_shortened_and_continues() {
     assert!(!provider.last_conversation().contains("FIRSTx"));
 }
 
+// cargo test --test runs compaction_previews_only_small_regular_files_and_clips_unicode
+#[test]
+fn compaction_previews_only_small_regular_files_and_clips_unicode() {
+    // The export preview ends halfway through the emoji at UTF-16 unit 120.
+    let module = format!("{:<119}😀';", "export const greeting = '");
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        bash("ln -s ../outside.js link.js && cp ../large.js artifact.js && cp ../module.js module.js"),
+        print("FIRST"),
+        print("SECOND"),
+        Reply::Error(400, "Maximum context length exceeded", None),
+        Reply::Text("Changed the greeting."),
+    ]);
+    std::fs::write(project.root.join("outside.js"), "export const outside = true;").unwrap();
+    std::fs::write(project.root.join("large.js"), format!("export const large = true;\n{}", " ".repeat(600_000))).unwrap();
+    std::fs::write(project.root.join("module.js"), module).unwrap();
+    let (code, result) = project.run(&provider, &[]).end();
+    assert_eq!(code, 0, "{result}");
+    let requests = provider.requests();
+    let record = text(&requests.last().unwrap()["messages"][2]);
+    assert!(record.contains("export const greeting") && record.contains('�'), "{record}");
+    assert!(!record.contains("export const outside") && !record.contains("export const large"), "{record}");
+}
+
 #[test]
 fn compaction_stops_if_the_note_comes_from_an_unpinned_provider() {
     let root = tempfile::tempdir().unwrap();
