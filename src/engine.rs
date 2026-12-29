@@ -138,6 +138,7 @@ fn code(error: &std::io::Error) -> &'static str {
         Some(libc::EPERM) => "EPERM",
         Some(libc::ENAMETOOLONG) => "ENAMETOOLONG",
         Some(libc::ETIMEDOUT) => "ETIMEDOUT",
+        Some(libc::ENOBUFS) => "ENOBUFS",
         _ => "EIO",
     }
 }
@@ -293,11 +294,14 @@ fn host<'js>(ctx: &Ctx<'js>, identity: Identity, cwd: &Path) -> rquickjs::Result
                            cwd: String,
                            env: HashMap<String, String>,
                            input: Option<String>,
-                           timeout: u32| {
+                           timeout: u32,
+                           capture: List<(u32, bool, bool)>| {
         let mut command = identity.command(&file);
         command.args(args).current_dir(cwd).envs(env);
         let timeout = Duration::from_millis(if timeout == 0 { 60_000 } else { timeout.into() });
-        match process::run(command, input.as_ref().map(|text| text.as_bytes()), timeout) {
+        let List((max_buffer, ignore_stdout, ignore_stderr)) = capture;
+        let capture = process::Capture { max_bytes: max_buffer as usize, ignore_stdout, ignore_stderr };
+        match process::run_with_capture(command, input.as_ref().map(|text| text.as_bytes()), timeout, capture) {
             Ok(run) => List((None, run.code, String::from_utf8_lossy(&run.stdout).into_owned(), run.stderr)),
             Err(error) => List((Some(code(&error)), -1, String::new(), error.to_string())),
         }
@@ -453,6 +457,143 @@ mod tests {
         let result = review_after_twenty_minutes(Some(5 * 60_000), false);
         assert_eq!(result["reviewed"], false, "{result}");
         assert!(result["blocked"].as_str().unwrap().contains("time budget"), "{result}");
+    }
+
+    // cargo test --bin factory-harness spawn_sync_shim_runs_synchronously
+    #[test]
+    fn spawn_sync_shim_runs_synchronously() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let engine = Engine::load(Identity::default(), &root).unwrap();
+        let out: Json = engine.context.with(|ctx| {
+            let module = Module::declare(
+                ctx.clone(),
+                "test_spawn_sync",
+                r#"
+                    import { spawnSync, spawn } from 'node:child_process';
+                    const ok = spawnSync('sh', ['-c', 'printf hello; printf err >&2'], {
+                      encoding: 'utf8',
+                      stdio: ['ignore', 'pipe', 'ignore'],
+                      maxBuffer: 5,
+                    });
+                    const overflow = spawnSync('sh', ['-c', 'printf é; printf abc >&2; sleep 5'], {
+                      maxBuffer: 4, timeout: 1000,
+                    });
+                    const fail = spawnSync('sh', ['-c', 'printf out; printf oops >&2; exit 3'], {
+                      encoding: 'utf8',
+                    });
+                    const echoed = spawnSync('cat', [], { input: 'from-stdin', encoding: 'utf8' });
+                    const buf = spawnSync('sh', ['-c', 'printf hi']);
+                    const missing = spawnSync('definitely-not-a-real-binary-xyz', [], { encoding: 'utf8' });
+                    const timedOut = spawnSync('sh', ['-c', 'sleep 5'], { timeout: 50, encoding: 'utf8' });
+                    let asyncError = null;
+                    try { spawn('sh', ['-c', 'true']); } catch (e) { asyncError = e.message; }
+                    export const report = JSON.stringify({
+                      okStatus: ok.status,
+                      okStdout: ok.stdout,
+                      okStderr: ok.stderr,
+                      overflowCode: overflow.error?.code,
+                      overflowStatus: overflow.status,
+                      failStatus: fail.status,
+                      failStdout: fail.stdout,
+                      failStderr: fail.stderr,
+                      failHasError: 'error' in fail,
+                      echoedStdout: echoed.stdout,
+                      bufIsBuffer: Buffer.isBuffer(buf.stdout),
+                      bufText: buf.stdout.toString('utf8'),
+                      missingStatus: missing.status,
+                      missingCode: missing.error?.code ?? null,
+                      timedOutStatus: timedOut.status,
+                      timedOutCode: timedOut.error?.code ?? null,
+                      timedOutSignal: timedOut.signal,
+                      asyncError,
+                    });
+                    "#,
+            )
+            .unwrap();
+            let (module, done) = module.eval().unwrap();
+            done.finish::<()>().unwrap();
+            let text: String = module.namespace().unwrap().get("report").unwrap();
+            serde_json::from_str(&text).unwrap()
+        });
+        assert_eq!(out["okStatus"], 0, "{out}");
+        assert_eq!(out["okStdout"], "hello", "{out}");
+        assert_eq!(out["okStderr"], Json::Null, "{out}");
+        assert_eq!(out["overflowCode"], "ENOBUFS", "{out}");
+        assert_eq!(out["overflowStatus"], Json::Null, "{out}");
+        assert_eq!(out["failStatus"], 3, "{out}");
+        assert_eq!(out["failStdout"], "out", "{out}");
+        assert_eq!(out["failStderr"], "oops", "{out}");
+        assert_eq!(out["failHasError"], false, "{out}");
+        assert_eq!(out["echoedStdout"], "from-stdin", "{out}");
+        assert_eq!(out["bufIsBuffer"], true, "{out}");
+        assert_eq!(out["bufText"], "hi", "{out}");
+        assert_eq!(out["missingStatus"], Json::Null, "{out}");
+        assert_eq!(out["missingCode"], "ENOENT", "{out}");
+        assert_eq!(out["timedOutStatus"], Json::Null, "{out}");
+        assert_eq!(out["timedOutCode"], "ETIMEDOUT", "{out}");
+        assert_eq!(out["timedOutSignal"], "SIGTERM", "{out}");
+        assert!(out["asyncError"].as_str().unwrap().contains("no background processes"), "{out}");
+    }
+
+    // cargo test --bin factory-harness charnov_oscillation_snapshot_works_in_embedded_engine
+    #[test]
+    fn charnov_oscillation_snapshot_works_in_embedded_engine() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        fs::create_dir(root.join("scratch")).unwrap();
+        fs::write(checkout.join("a.mjs"), "export function foo() { return 1; }\n").unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&checkout).status().unwrap().success());
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false", "commit", "-qm", "base"]);
+
+        let engine = Engine::load(Identity::default(), &checkout).unwrap();
+        engine
+            .call(
+                "start",
+                &json!({
+                    "role": "build", "cwd": checkout, "repoPath": checkout, "scratchDir": root.join("scratch"),
+                    "model": "openrouter-pareto/deepseek/deepseek-v4.1-flash-1214",
+                    "sessionId": "s-charnov", "tools": ["bash", "read", "edit", "write"], "stacks": [],
+                }),
+            )
+            .unwrap();
+
+        let failing = "\u{2716} adds (1.2ms)\n# tests 1\n# pass 0\n# fail 1\n";
+        let mut saw_charnov = false;
+        for turn in 1..=3 {
+            engine.call("turnStart", &Json::Null).unwrap();
+            let edit_input = json!({ "path": "a.mjs", "oldText": format!("return {turn};"), "newText": format!("return {};", turn + 1) });
+            engine.call("toolCall", &json!({ "toolCallId": format!("e{turn}"), "toolName": "edit", "input": edit_input })).unwrap();
+            fs::write(checkout.join("a.mjs"), format!("export function foo() {{ return {}; }}\n", turn + 1)).unwrap();
+            engine
+                .call(
+                    "toolResult",
+                    &json!({ "toolCallId": format!("e{turn}"), "toolName": "edit", "input": edit_input,
+                        "content": [{ "type": "text", "text": "ok" }], "isError": false }),
+                )
+                .unwrap();
+
+            let bash_input = json!({ "command": "node --test" });
+            engine.call("toolCall", &json!({ "toolCallId": format!("b{turn}"), "toolName": "bash", "input": bash_input })).unwrap();
+            let res = engine
+                .call(
+                    "toolResult",
+                    &json!({ "toolCallId": format!("b{turn}"), "toolName": "bash", "input": bash_input,
+                        "content": [{ "type": "text", "text": failing }], "isError": true,
+                        "exitCode": 1, "timedOut": false, "cancelled": false }),
+                )
+                .unwrap();
+            let turn_end = engine.call("turnEnd", &Json::Null).unwrap();
+            if res.to_string().contains("Clean worktree fact projection") || turn_end.to_string().contains("Clean worktree fact projection")
+            {
+                saw_charnov = true;
+            }
+        }
+        assert!(saw_charnov, "expected Charnov oscillation snapshot on repeated failed verify attempts");
     }
 
     /// The files in `engine/shims` replace parts of Node. A mistake there changes what
