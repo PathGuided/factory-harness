@@ -25,9 +25,10 @@ use tokio::sync::mpsc::Receiver;
 
 const MAX_REFUSED_FINISHES: u32 = 8;
 const MAX_ATTEMPTS: u32 = 8;
-/// Modulator starts a new session on resume. Keep its three-review limit across processes.
-const MAX_REVIEWS: u64 = 3;
-/// Why Modulator skips a review after the third one in the same process.
+/// Modulator starts a new session on resume. Keep its review limit across processes
+/// (two by default, or three when `--second-look` is configured).
+const DEFAULT_MAX_REVIEWS: u64 = 2;
+/// Why Modulator skips a review after the session's review limit is reached.
 const NO_REVIEW_LEFT: [&str; 2] =
     ["the limit on automatic reviews for this session was reached", "the last review attempt did not complete"];
 /// Longer waits end the process, which can be resumed later.
@@ -908,7 +909,7 @@ impl Session {
             return Ok(());
         }
         if let Some(reason) = attempt["blocked"].as_str() {
-            if self.reviews >= MAX_REVIEWS && review_limit_is_the_blocker(reason) {
+            if self.reviews >= self.max_reviews() && review_limit_is_the_blocker(reason) {
                 return end("blocked", self.no_review_left());
             }
             return end("blocked", reason);
@@ -945,7 +946,7 @@ impl Session {
     /// Let a reviewer check a copy of the work in a conversation of its own. Returns
     /// what Modulator makes of the finish attempt with that verdict.
     async fn review(&mut self, task: &str) -> Result<Value, Stop> {
-        if self.reviews >= MAX_REVIEWS {
+        if self.reviews >= self.max_reviews() {
             return end("blocked", self.no_review_left());
         }
         self.reviews += 1;
@@ -982,13 +983,22 @@ impl Session {
         verdict.map(|_| attempt)
     }
 
+    fn max_reviews(&self) -> u64 {
+        DEFAULT_MAX_REVIEWS + u64::from(self.second_look.is_some())
+    }
+
     /// After a resume, Modulator can want a review of files that already passed one. So without
     /// findings from this process, the text does not say that the files changed.
     fn no_review_left(&self) -> String {
+        let count = match self.max_reviews() {
+            2 => "two reviews",
+            3 => "three reviews",
+            _ => "all its reviews",
+        };
         let what = if self.review["findings"].as_array().is_some_and(|findings| !findings.is_empty()) {
-            "The agent changed files after the last review findings, but the run has used its three reviews, so no review covers those changes."
+            format!("The agent changed files after the last review findings, but the run has used its {count}, so no review covers those changes.")
         } else {
-            "The work needs another review, but the run has used its three reviews."
+            format!("The work needs another review, but the run has used its {count}.")
         };
         format!("{what} Resuming the run does not add reviews. Check the changes yourself.")
     }

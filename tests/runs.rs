@@ -551,14 +551,13 @@ fn work_with_an_open_finding_is_not_finished() {
 
 #[test]
 fn an_interrupted_review_is_repeated_and_never_counts_as_a_pass() {
+    // Operator redirect during review #1 cancels it and repeats the review with the new instruction.
     let (_root, project, provider) = setup_review(vec![
         edit(),
         Reply::Text("Changed the greeting."),
         Reply::Hang,
         bash("echo '!' >> greeting.txt"),
         Reply::Text("Added the exclamation mark."),
-        Reply::Error(400, "No such model", None),
-        Reply::Text("The greeting is changed."),
         verdict(&[]),
     ]);
     let mut run = project.run(&provider, &[]);
@@ -569,13 +568,24 @@ fn an_interrupted_review_is_repeated_and_never_counts_as_a_pass() {
     run.send(json!({ "type": "abort", "message": "Add an exclamation mark." }));
     assert_eq!(run.event("review_end")["verdict"], "cancelled");
     let (code, result) = run.end();
+    assert_eq!((code, &result["reviewed"], &result["reviews"]), (0, &json!(true), &json!(2)), "{result}");
+    assert!(project.git(&project.checkout(), &["diff"]).contains("+!"));
+    assert!(provider.last_conversation().contains("Later instruction: Add an exclamation mark."));
+
+    // A provider failure during review #1 exits with code 7 and repeats the review on resume.
+    let (_root2, project2, provider2) = setup_review(vec![
+        edit(),
+        Reply::Text("Changed the greeting."),
+        Reply::Error(400, "No such model", None),
+        Reply::Text("The greeting is changed."),
+        verdict(&[]),
+    ]);
+    let (code, result) = project2.run(&provider2, &[]).end();
     assert_eq!((code, &result["reviewed"]), (7, &json!(false)), "{result}");
     assert_eq!(result["reason"], "During the review: OpenRouter error 400: No such model");
-    assert!(project.git(&project.checkout(), &["diff"]).contains("+!"));
 
-    let (code, result) = project.resume(&provider, &project.clone_checkout("clone"), &[]).end();
-    assert_eq!((code, &result["reviewed"], &result["reviews"]), (0, &json!(true), &json!(3)), "{result}");
-    assert!(provider.last_conversation().contains("Later instruction: Add an exclamation mark."));
+    let (code, result) = project2.resume(&provider2, &project2.clone_checkout("clone"), &[]).end();
+    assert_eq!((code, &result["reviewed"], &result["reviews"]), (0, &json!(true), &json!(2)), "{result}");
 }
 
 #[test]
@@ -597,28 +607,27 @@ fn a_review_does_not_cover_an_instruction_that_came_after_it_started() {
     assert!(provider.last_conversation().contains("[operator] Also keep it polite."));
 }
 
-// cargo test --test runs resume_cannot_start_a_fourth_review
+// cargo test --test runs resume_cannot_exceed_the_review_limit
 #[test]
-fn resume_cannot_start_a_fourth_review() {
+fn resume_cannot_exceed_the_review_limit() {
     let report = || Reply::Text("Changed the greeting.");
     let interrupt = || Reply::Error(400, "No such model", None);
     let (_root, project, provider) =
-        setup_review(vec![edit(), report(), interrupt(), report(), interrupt(), report(), interrupt(), report(), verdict(&[])]);
+        setup_review(vec![edit(), report(), interrupt(), report(), interrupt(), report(), verdict(&[])]);
     assert_eq!(project.run(&provider, &[]).end().0, 7);
-    for number in 2..=3 {
-        let (code, result) = project.resume(&provider, &project.checkout(), &[]).end();
-        assert_eq!((code, &result["reviews"]), (7, &json!(number)), "{result}");
-    }
     let (code, result) = project.resume(&provider, &project.checkout(), &[]).end();
-    assert_eq!((code, &result["reviews"], &result["reviewed"]), (3, &json!(3), &json!(false)), "{result}");
-    assert_eq!(provider.requests().len(), 8);
+    assert_eq!((code, &result["reviews"]), (7, &json!(2)), "{result}");
+    let (code, result) = project.resume(&provider, &project.checkout(), &[]).end();
+    assert_eq!((code, &result["reviews"], &result["reviewed"]), (3, &json!(2), &json!(false)), "{result}");
+    assert!(result["reason"].as_str().unwrap().contains("two reviews"), "{result}");
+    assert_eq!(provider.requests().len(), 6);
 }
 
-// cargo test --test runs a_repair_after_the_third_review_stays_unreviewed
+// cargo test --test runs a_repair_after_the_second_review_stays_unreviewed
 #[test]
-fn a_repair_after_the_third_review_stays_unreviewed() {
+fn a_repair_after_the_second_review_stays_unreviewed() {
     let mut script = vec![];
-    for problem in ["The comma is missing", "The name is missing", "The full stop is missing"] {
+    for problem in ["The comma is missing", "The name is missing"] {
         script.extend([bash("echo goodbye >> greeting.txt"), Reply::Text("Changed the greeting."), verdict(&[problem])]);
     }
     script.extend([bash("echo . >> greeting.txt"), Reply::Text("Added the full stop."), Reply::Text("Nothing to change.")]);
@@ -626,10 +635,10 @@ fn a_repair_after_the_third_review_stays_unreviewed() {
     // Modulator stops the first process, and the harness the resumed one. Both must name the limit.
     let runs = [project.run(&provider, &[]).end(), project.resume(&provider, &project.checkout(), &[]).end()];
     for (code, result) in runs {
-        assert_eq!((code, &result["reviews"], &result["reviewed"]), (3, &json!(3), &json!(false)), "{result}");
-        assert!(result["reason"].as_str().unwrap().contains("three reviews"), "{result}");
+        assert_eq!((code, &result["reviews"], &result["reviewed"]), (3, &json!(2), &json!(false)), "{result}");
+        assert!(result["reason"].as_str().unwrap().contains("two reviews"), "{result}");
     }
-    assert_eq!(provider.requests().len(), 12, "a resumed run gets no fourth review");
+    assert_eq!(provider.requests().len(), 9, "a resumed run gets no third review");
 }
 
 // cargo test --test runs a_review_pass_does_not_cover_restored_findings
