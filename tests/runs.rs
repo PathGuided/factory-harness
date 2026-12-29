@@ -549,6 +549,24 @@ fn work_with_an_open_finding_is_not_finished() {
     assert!(result["reason"].as_str().unwrap().contains("Say farewell instead"), "{result}");
 }
 
+// cargo test --test runs a_missing_file_finding_requires_a_repair_and_another_review
+#[test]
+fn a_missing_file_finding_requires_a_repair_and_another_review() {
+    let (_root, project, provider) = setup_review(vec![
+        bash("mv greeting.txt old.txt"),
+        Reply::Text("Changed the greeting."),
+        verdict(&["Restore the missing greeting.txt"]),
+        bash("echo goodbye > greeting.txt"),
+        Reply::Text("Restored the greeting."),
+        verdict(&[]),
+    ]);
+    // This model profile enables Modulator's finding filter by default.
+    let args = ["run", "../spec.md", "--model", "example/mistral-5-nano", "--provider", "example", "--run-dir", "../run"];
+    let (code, result) = Run::spawn(project.command(&provider, &project.checkout(), &args)).end();
+    assert_eq!((code, &result["reviewed"], &result["reviews"]), (0, &json!(true), &json!(2)), "{result}");
+    assert_eq!(project.read("checkout/greeting.txt"), "goodbye\n");
+}
+
 #[test]
 fn an_interrupted_review_is_repeated_and_never_counts_as_a_pass() {
     // Operator redirect during review #1 cancels it and repeats the review with the new instruction.
@@ -612,8 +630,7 @@ fn a_review_does_not_cover_an_instruction_that_came_after_it_started() {
 fn resume_cannot_exceed_the_review_limit() {
     let report = || Reply::Text("Changed the greeting.");
     let interrupt = || Reply::Error(400, "No such model", None);
-    let (_root, project, provider) =
-        setup_review(vec![edit(), report(), interrupt(), report(), interrupt(), report(), verdict(&[])]);
+    let (_root, project, provider) = setup_review(vec![edit(), report(), interrupt(), report(), interrupt(), report(), verdict(&[])]);
     assert_eq!(project.run(&provider, &[]).end().0, 7);
     let (code, result) = project.resume(&provider, &project.checkout(), &[]).end();
     assert_eq!((code, &result["reviews"]), (7, &json!(2)), "{result}");
