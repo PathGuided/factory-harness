@@ -336,11 +336,35 @@ impl Project {
         Run::spawn(self.command(provider, &self.checkout(), &args))
     }
 
+    pub fn run_detached(&self, provider: &Provider, extra: &[&str]) -> Run {
+        let (spec, run_dir) = (self.root.join("spec.md"), self.run_dir());
+        let mut args = vec![
+            "run",
+            spec.to_str().unwrap(),
+            "--model",
+            "example/model",
+            "--provider",
+            "example",
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--detached",
+        ];
+        args.extend(extra);
+        Run::spawn_null_stdin(self.command(provider, &self.checkout(), &args))
+    }
+
     pub fn resume(&self, provider: &Provider, cwd: &Path, extra: &[&str]) -> Run {
         let run_dir = self.run_dir();
         let mut args = vec!["resume", run_dir.to_str().unwrap()];
         args.extend(extra);
         Run::spawn(self.command(provider, cwd, &args))
+    }
+
+    pub fn resume_detached(&self, provider: &Provider, cwd: &Path, extra: &[&str]) -> Run {
+        let run_dir = self.run_dir();
+        let mut args = vec!["resume", run_dir.to_str().unwrap(), "--detached"];
+        args.extend(extra);
+        Run::spawn_null_stdin(self.command(provider, cwd, &args))
     }
 }
 
@@ -365,6 +389,15 @@ pub struct Run {
 impl Run {
     pub fn spawn(mut command: Command) -> Self {
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the harness starts");
+        Self::from_child(child.stdin.take(), child)
+    }
+
+    pub fn spawn_null_stdin(mut command: Command) -> Self {
+        let child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the harness starts");
+        Self::from_child(None, child)
+    }
+
+    fn from_child(stdin: Option<ChildStdin>, mut child: Child) -> Self {
         let (sender, events) = channel();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         std::thread::spawn(move || {
@@ -374,7 +407,7 @@ impl Run {
                 }
             }
         });
-        Self { stdin: child.stdin.take(), stderr: child.stderr.take(), child, events, seen: vec![] }
+        Self { stdin, stderr: child.stderr.take(), child, events, seen: vec![] }
     }
 
     /// Read events until one matches.

@@ -3,7 +3,8 @@
 This page is for programs that start, watch and control runs. The [README](../README.md) shows the common cases.
 
 - **stdout** carries events: one JSON object per line.
-- **stdin** accepts commands: one JSON object per line, up to 1 MB. Closing stdin does not stop a run. It only means that no command or answer can arrive.
+- **stdin** accepts commands: one JSON object per line, up to 1 MB. Closing stdin does not stop a run. It only means that no command or answer can arrive, unless `--detached` is set.
+- **`control.jsonl`** (with `--detached`) accepts the same one-JSON-object-per-line commands appended to `<run-dir>/control.jsonl`, allowing a run to keep going and accept commands or decision answers after stdin closes or a parent disconnects. On `resume --detached`, reading starts at the current end of `control.jsonl` so earlier commands are not replayed.
 - **stderr** has short lines for people. Do not parse them.
 
 If a run cannot start, for example because the checkout has uncommitted changes, stdout stays empty, stderr says why, and the exit code is `2`.
@@ -60,7 +61,7 @@ During a review, `steer` waits until the review ends, and then goes to the agent
 
 `steer`, `follow_up` and `abort` messages become part of the task, so finish checks see them as requirements.
 
-`SIGTERM`, `SIGINT` and `SIGHUP` save the run and end it as `cancelled`. Allow a few seconds before you kill the process.
+`SIGTERM`, `SIGINT` and `SIGHUP` save the run and end it as `cancelled`. With `--detached`, `SIGHUP` is ignored while `SIGTERM` and `SIGINT` still save and cancel the run. Allow a few seconds before you kill the process.
 
 ## Answers
 
@@ -137,6 +138,7 @@ A `reason` can have parts of files and the output of checks.
 | File | Content |
 | --- | --- |
 | `events.jsonl` | The complete record. Resume reads nothing else except the bundle it names, and the logs of subagents that were running when the process died, for their cost. |
+| `control.jsonl` | With `--detached`, append-only JSONL command channel watched by the running harness (`steer`, `follow_up`, `abort`, `answer`, `get_state`). |
 | `files-<commit>.bundle` | A Git bundle with the changed files. Only the newest is kept. |
 | `status.json` | With `--steps`, the [current state](#status-of-the-steps) for other programs. Resume does not read it. |
 | `review-<number>/` | The reviewer's copy of the checkout while a review runs. With `--shell-user`, the copy and its scratch files live under a temporary directory in `/tmp` so the run folder can stay private. |

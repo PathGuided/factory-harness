@@ -2548,3 +2548,105 @@ fn shell_user_steps_in_layers() {
     assert_eq!(std::fs::read_to_string(project.checkout().join("one")).unwrap(), "1000\n");
     assert!(!project.checkout().join("greeting.txt").exists());
 }
+
+fn append_control_line(project: &Project, line: &str) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(project.run_dir().join("control.jsonl")).unwrap();
+    writeln!(file, "{line}").unwrap();
+    file.flush().unwrap();
+}
+
+#[test]
+fn detached_run_completes_with_null_stdin_and_ignores_sighup() {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let (_root, project, provider) = setup(vec![edit(), Reply::PausedText(ready_tx, go_rx, "Changed the greeting while detached.")]);
+    let mut run = project.run_detached(&provider, &[]);
+    ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Sending SIGHUP must not stop a detached run.
+    let status = std::process::Command::new("kill").args(["-HUP", &run.child.id().to_string()]).status().unwrap();
+    assert!(status.success());
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(run.child.try_wait().unwrap().is_none(), "detached run must survive SIGHUP");
+    go_tx.send(()).unwrap();
+    let (code, result) = run.end();
+    assert_eq!((code, &result["report"]), (0, &json!("Changed the greeting while detached.")), "{result}");
+}
+
+#[test]
+fn detached_run_receives_steer_and_abort_from_control_jsonl() {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let (_root, project, provider) = setup(vec![edit(), Reply::PausedText(ready_tx, go_rx, "First pass."), Reply::Hang]);
+    let mut run = project.run_detached(&provider, &[]);
+    ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Malformed lines in control.jsonl must be ignored without disrupting valid commands.
+    append_control_line(&project, "{not valid json");
+    append_control_line(&project, &json!({ "type": "steer", "id": "ctl-steer", "message": "Also mention punctuation." }).to_string());
+    let response = run.until(|event| event["type"] == "response" && event["id"] == "ctl-steer");
+    assert_eq!(response["success"], true, "{response}");
+    go_tx.send(()).unwrap();
+    run.until(|event| event["type"] == "delta" && event["text"] == "Thinking about it");
+    let conversation = provider.last_conversation();
+    assert!(conversation.contains("[operator] Also mention punctuation."), "{conversation}");
+    append_control_line(&project, &json!({ "type": "abort", "id": "ctl-abort" }).to_string());
+    let (code, result) = run.end();
+    assert_eq!((code, &result["outcome"]), (130, &json!("cancelled")), "{result}");
+}
+
+#[test]
+fn detached_run_resolves_decision_via_control_jsonl_with_null_stdin() {
+    let (_root, project, provider) =
+        setup(vec![edit(), call("request_decision", decision()), Reply::Text("Kept the greetings via control file.")]);
+    let mut run = project.run_detached(&provider, &[]);
+    let wait = run.event("decision_wait");
+    assert_eq!(wait.get("until"), Some(&Value::Null), "{wait}");
+    // Stdin is /dev/null, yet --detached keeps waiting for an answer via control.jsonl.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(run.child.try_wait().unwrap().is_none(), "detached run must wait for control.jsonl answer");
+    let id = wait["request_id"].clone();
+    append_control_line(
+        &project,
+        &json!({ "type": "answer", "id": "ans-1", "request_id": id, "choice": 1, "text": "Keep them for now.", "by": "Sam" }).to_string(),
+    );
+    let response = run.until(|event| event["type"] == "response" && event["id"] == "ans-1");
+    assert_eq!(response["success"], true, "{response}");
+    let (code, result) = run.end();
+    assert_eq!((code, &result["report"]), (0, &json!("Kept the greetings via control file.")), "{result}");
+    let conversation = provider.last_conversation();
+    assert!(conversation.contains("choice 1, \"Keep them\". Keep them for now."), "{conversation}");
+}
+
+#[test]
+fn detached_resume_skips_prior_control_jsonl_lines_and_reads_new_ones() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let control_mode = |path: &std::path::Path| path.metadata().unwrap().permissions().mode() & 0o777;
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let (_root, project, provider) =
+        setup(vec![edit(), Reply::Hang, Reply::PausedText(ready_tx, go_rx, "Resumed cleanly."), Reply::Text("Handled the new steer too.")]);
+    let mut first = project.run_detached(&provider, &[]);
+    first.until(|event| event["type"] == "delta" && event["text"] == "Thinking about it");
+    let control = project.run_dir().join("control.jsonl");
+    assert_eq!(control_mode(&control), 0o600);
+    append_control_line(&project, &json!({ "type": "abort", "id": "old-abort" }).to_string());
+    let (code, result) = first.end();
+    assert_eq!((code, &result["outcome"]), (130, &json!("cancelled")), "{result}");
+
+    // A previous writer may have created the file with a permissive umask.
+    std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o644)).unwrap();
+    // Resume detached: the old abort line in control.jsonl must NOT be replayed,
+    // while a newly appended steer line IS received and acted on.
+    let mut resumed = project.resume_detached(&provider, &project.checkout(), &[]);
+    ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(control_mode(&control), 0o600);
+    append_control_line(&project, &json!({ "type": "steer", "id": "new-steer", "message": "Confirm after resume." }).to_string());
+    let response = resumed.until(|event| event["type"] == "response" && event["id"] == "new-steer");
+    assert_eq!(response["success"], true, "{response}");
+    go_tx.send(()).unwrap();
+    let (code, result) = resumed.end();
+    assert_eq!((code, &result["report"]), (0, &json!("Handled the new steer too.")), "{result}");
+    let conversation = provider.last_conversation();
+    assert!(conversation.contains("[operator] Confirm after resume."), "{conversation}");
+}
