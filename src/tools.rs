@@ -90,6 +90,8 @@ pub async fn bash(identity: Identity, cwd: PathBuf, workbench: Option<PathBuf>, 
     command.arg("-c").arg(script).current_dir(cwd);
     if let Some(wb) = workbench {
         command.env("WORKBENCH", &wb).env("MODULATOR_WORKBENCH", &wb);
+    } else {
+        command.env_remove("WORKBENCH").env_remove("MODULATOR_WORKBENCH");
     }
     let mut run = capture(command, timeout_s).await;
     let note = match run.exit_code {
@@ -247,12 +249,20 @@ fn run_file_tool(request: &Value) -> Result<String, String> {
     let input = &request["input"];
     let shown = text(input, "path")?;
     let cwd = PathBuf::from(text(request, "cwd")?);
-    let mut allowed = vec![cwd.clone()];
-    if tool == "read" {
-        allowed.push(text(request, "readable")?.into());
-    }
-    allowed.extend(request["workbench"].as_str().map(PathBuf::from));
-    allowed.extend(request["probes"].as_str().map(PathBuf::from));
+    let allowed = if let Some(root) = request["workbench"].as_str().map(PathBuf::from) {
+        // A workbench call has no access to the checkout or to stored outputs.
+        if root.canonicalize().ok().as_ref() != Some(&root) {
+            return Err("The workbench is unavailable.".into());
+        }
+        vec![root]
+    } else {
+        let mut allowed = vec![cwd.clone()];
+        if tool == "read" {
+            allowed.push(text(request, "readable")?.into());
+        }
+        allowed.extend(request["probes"].as_str().map(PathBuf::from));
+        allowed
+    };
     let path = confine(&cwd.join(&shown), &allowed).ok_or(format!("{shown} is outside the working directory. Use bash."))?;
     // Opening a pipe or a device can wait forever.
     match fs::metadata(&path) {
@@ -449,15 +459,24 @@ mod tests {
         }));
         assert!(read_wb.unwrap().contains("console.log(2);"));
 
+        std::os::unix::fs::symlink(&checkout, workbench.join("link")).unwrap();
+        for path in [workbench.join("link/file"), workbench.join("../scratch/nope.txt")] {
+            let outside = run_file_tool(&json!({
+                "cwd": checkout, "readable": scratch, "workbench": workbench,
+                "tool": "write", "input": { "path": path, "content": "x" },
+            }));
+            assert!(outside.is_err());
+        }
+
         // Scratch remains read-only: read succeeds, write is rejected.
         let read_scratch = run_file_tool(&json!({
-            "cwd": checkout, "readable": scratch, "workbench": workbench, "probes": null,
+            "cwd": checkout, "readable": scratch, "workbench": null, "probes": null,
             "tool": "read", "input": { "path": scratch.join("offloaded.txt") },
         }));
         assert!(read_scratch.unwrap().contains("output line"));
 
         let write_scratch = run_file_tool(&json!({
-            "cwd": checkout, "readable": scratch, "workbench": workbench, "probes": null,
+            "cwd": checkout, "readable": scratch, "workbench": null, "probes": null,
             "tool": "write", "input": { "path": scratch.join("nope.txt"), "content": "x" },
         }));
         assert!(write_scratch.is_err());

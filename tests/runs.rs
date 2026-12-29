@@ -361,6 +361,39 @@ fn a_reminder_is_a_message_of_its_own_and_can_come_back_after_it_was_shortened_a
     assert_eq!(last[4]["role"], "user");
 }
 
+// cargo test --test runs builder_workbench_survives_compaction_and_resume
+#[test]
+fn builder_workbench_survives_compaction_and_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let project = Project::new(root.path());
+    let workbench = project.run_dir().join("workbench");
+    let provider = Provider::new(vec![
+        edit(),
+        call("write", json!({ "path": workbench.join("probe"), "content": "echo pending" })),
+        call("edit", json!({ "path": workbench.join("probe"), "edits": [{ "oldText": "pending", "newText": "measured" }] })),
+        bash(r#"bash "$WORKBENCH/probe" > "$MODULATOR_WORKBENCH/baseline""#),
+        print("FIRST"),
+        print("SECOND"),
+        Reply::Error(400, "This endpoint's maximum context length is 8192 tokens.", None),
+        Reply::Text("Measured."),
+        call("read", json!({ "path": workbench.join("baseline") })),
+        Reply::Text("Checked the baseline."),
+    ]);
+    let (code, result) = project.run(&provider, &[]).end();
+    assert_eq!(code, 0, "{result}");
+    let requests = provider.requests();
+    assert!(text(&requests[0]["messages"][0]).contains(workbench.to_str().unwrap()));
+    let record = &requests.last().unwrap()["messages"][2]["content"];
+    assert!(record.as_str().unwrap().contains(r#""baseline""#), "{record}");
+    assert_eq!(project.read("run/workbench/baseline"), "measured\n");
+    let (code, result) = project.resume(&provider, &project.clone_checkout("clone"), &["--message", "Read the baseline."]).end();
+    assert_eq!(code, 0, "{result}");
+    let requests = provider.requests();
+    let messages = &requests.last().unwrap()["messages"];
+    assert_eq!(&messages[2]["content"], record);
+    assert!(text(messages.as_array().unwrap().last().unwrap()).contains("measured"));
+}
+
 #[test]
 fn a_run_that_outgrows_the_window_is_shortened_and_resumes_as_the_model_saw_it() {
     let root = tempfile::tempdir().unwrap();
@@ -717,6 +750,36 @@ fn a_review_pass_does_not_cover_restored_findings() {
     assert_eq!((code, &result["reviewed"], &result["reviews"]), (3, &json!(false), &json!(2)), "{result}");
 }
 
+// cargo test --test runs shell_user_can_reach_a_nested_workbench -- --ignored
+#[test]
+#[ignore = "requires root in a Linux container"]
+fn shell_user_can_reach_a_nested_workbench() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let project = Project::new(root.path());
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    let checkout = project.checkout();
+    assert!(std::process::Command::new("chown").args(["-R", "1000:1000"]).arg(&checkout).status().unwrap().success());
+    let run_dir = project.root.join("nested/run");
+    let provider = Provider::new(vec![
+        edit(),
+        call("write", json!({ "path": run_dir.join("workbench/probe"), "content": "echo measured" })),
+        Reply::Text("Saved the probe."),
+        bash(r#"test ! -r "$WORKBENCH/../events.jsonl" && bash "$WORKBENCH/probe" > "$WORKBENCH/baseline""#),
+        Reply::Text("Ran the probe."),
+    ]);
+    let path = run_dir.to_str().unwrap();
+    for args in
+        [vec!["run", "../spec.md", "--model", "example/model", "--run-dir", path], vec!["resume", path, "--message", "Run the probe."]]
+    {
+        let mut command = project.command(&provider, &checkout, &args);
+        command.args(["--shell-user", "1000:1000"]);
+        let (code, result) = Run::spawn(command).end();
+        assert_eq!(code, 0, "{result}");
+    }
+    assert_eq!(project.read("nested/run/workbench/baseline"), "measured\n");
+}
+
 // In a disposable Linux container as root, with the binary accessible to uid 1000:
 // cargo test --test runs shell_user_reviews_with_a_private_run_parent -- --ignored
 #[test]
@@ -730,6 +793,8 @@ fn shell_user_reviews_with_a_private_run_parent() {
     let checkout = project.checkout();
     assert!(std::process::Command::new("chown").args(["-R", "1000:1000"]).arg(&checkout).status().unwrap().success());
     let run_dir = project.root.join("private/run");
+    std::fs::create_dir(project.root.join("private")).unwrap();
+    std::fs::set_permissions(project.root.join("private"), std::fs::Permissions::from_mode(0o700)).unwrap();
     let provider = Provider::new(vec![
         bash("echo goodbye > greeting.txt"),
         Reply::Text("Changed the greeting."),
@@ -1015,6 +1080,8 @@ fn shell_user_subagents_with_a_private_run_parent() {
     let checkout = project.checkout();
     assert!(std::process::Command::new("chown").args(["-R", "1000:1000"]).arg(&checkout).status().unwrap().success());
     let run_dir = project.root.join("private/run");
+    std::fs::create_dir(project.root.join("private")).unwrap();
+    std::fs::set_permissions(project.root.join("private"), std::fs::Permissions::from_mode(0o700)).unwrap();
     let provider = Provider::new(vec![
         delegate(&["first"]),
         part(

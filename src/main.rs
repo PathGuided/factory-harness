@@ -431,7 +431,10 @@ async fn start(
         .join(&run_id),
     };
     let text = |error: std::io::Error| format!("Cannot use {}: {error}", run_dir.display());
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&run_dir).map_err(text)?;
+    // A separate shell user needs search permission through newly created parents.
+    // Leave existing operator directories alone.
+    let mode = if identity.0.is_some() { 0o711 } else { 0o700 };
+    std::fs::DirBuilder::new().recursive(true).mode(mode).create(&run_dir).map_err(text)?;
     let run_dir = run_dir.canonicalize().map_err(text)?;
     if run_dir.starts_with(&workspace.root) {
         return Err("The run folder must be outside the checkout.".into());
@@ -614,6 +617,26 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
     Ok(assemble(saved, log, workspace, client, offers, run_dir, limits, identity, commands, detached, Some(resume_note))?.run().await)
 }
 
+fn builder_workbench(run_dir: &Path, identity: Identity) -> Result<Option<PathBuf>, String> {
+    let path = run_dir.join("workbench");
+    let problem = |error: std::io::Error| format!("Cannot prepare {}: {error}", path.display());
+    std::fs::create_dir_all(&path).map_err(problem)?;
+    if path.is_symlink() {
+        return Err(format!("{} must be a directory, not a symlink.", path.display()));
+    }
+    if let Some((uid, gid)) = identity.0 {
+        let mut test = identity.command("test");
+        test.arg("-x").arg(run_dir);
+        if !process::run(test, None, Duration::from_secs(60)).is_ok_and(|run| run.code == 0) {
+            note(&format!("No workbench. The shell user cannot reach {}.", run_dir.display()));
+            return Ok(None);
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(problem)?;
+        std::os::unix::fs::chown(&path, Some(uid), Some(gid)).map_err(problem)?;
+    }
+    Ok(Some(path))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble(
     saved: Saved,
@@ -629,22 +652,19 @@ fn assemble(
     resume_note: Option<String>,
 ) -> Result<Session, String> {
     let scratch = run_dir.join("scratch");
-    let workbench = run_dir.join("workbench");
     std::fs::create_dir_all(&scratch).map_err(|error| format!("Cannot create {}: {error}", scratch.display()))?;
-    std::fs::create_dir_all(&workbench).map_err(|error| format!("Cannot create {}: {error}", workbench.display()))?;
-    if let Some((uid, gid)) = identity.0 {
-        // The shell user reads long outputs from `scratch` and can write probes/baselines into `workbench`.
-        for (path, mode) in [(&run_dir, 0o711), (&scratch, 0o755), (&workbench, 0o755)] {
+    if identity.0.is_some() {
+        for (path, mode) in [(&run_dir, 0o711), (&scratch, 0o755)] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| error.to_string())?;
         }
-        std::os::unix::fs::chown(&workbench, Some(uid), Some(gid)).map_err(|error| error.to_string())?;
     }
+    let is_witness = limits.probes.is_some();
+    let workbench = if is_witness { None } else { builder_workbench(&run_dir, identity)? };
     let part_of = limits.part_of.take();
     if (limits.subagents > 0 || !saved.steps.is_empty()) && !workspace.can_merge() {
         return Err("--subagents and --steps need Git 2.38 or later.".into());
     }
     let mut declarations = tools::declarations(limits.subagents);
-    let is_witness = limits.probes.is_some();
     declarations.retain(|tool| match tool["function"]["name"].as_str() {
         Some("request_decision") => part_of.is_none(),
         Some("edit") => !is_witness,
@@ -672,7 +692,7 @@ fn assemble(
         &json!({
             // A missing file can be the defect. Never turn a review into a pass by dropping its findings.
             "disabledRules": ["fagan-grounded-review"],
-            "role": if is_witness { "review" } else { "build" }, "reviewDepth": is_witness as u8, "selfReview": part_of.is_none() && saved.self_review, "hasSecondLook": saved.second_look_model.is_some(), "cwd": workspace.root, "repoPath": part_of.as_ref().unwrap_or(&workspace.root), "stacks": saved.stacks, "scratchDir": scratch, "workbenchDir": if is_witness { Value::Null } else { json!(workbench) },
+            "role": if is_witness { "review" } else { "build" }, "reviewDepth": is_witness as u8, "selfReview": part_of.is_none() && saved.self_review, "hasSecondLook": saved.second_look_model.is_some(), "cwd": workspace.root, "repoPath": part_of.as_ref().unwrap_or(&workspace.root), "stacks": saved.stacks, "scratchDir": scratch, "workbenchDir": workbench,
             "model": format!("openrouter/{}", saved.model.id), "sessionId": saved.run_id, "tools": names, "saved": state,
         }),
     )?;
@@ -690,7 +710,7 @@ fn assemble(
     let (root, start_text) = (workspace.root.to_string_lossy(), started["startText"].as_str().unwrap_or(""));
     let system = match &limits.probes {
         Some(probes) => session::witness_prompt(&root, probes, start_text),
-        None => system_prompt(&root, start_text, limits.subagents > 0, part_of.is_some()),
+        None => system_prompt(&root, start_text, limits.subagents > 0, part_of.is_some(), workbench.as_deref()),
     };
     let (snapshot, bundle) = saved.snapshot.map_or((None, None), |(snapshot, bundle, _)| (Some(snapshot), Some(bundle)));
     Ok(Session {
@@ -703,7 +723,7 @@ fn assemble(
             offer,
             root: workspace.root.clone(),
             scratch,
-            workbench: (!is_witness).then_some(workbench),
+            workbench,
             system,
             tools: declarations,
             messages: saved.conversation,

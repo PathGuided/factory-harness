@@ -177,13 +177,13 @@ pub struct Session {
     pub report: String,
 }
 
-pub fn system_prompt(cwd: &str, start_text: &str, subagents: bool, is_part: bool) -> String {
+pub fn system_prompt(cwd: &str, start_text: &str, subagents: bool, is_part: bool, workbench: Option<&Path>) -> String {
     let (who, tools, end, report) = if is_part {
         (
             "You are one of several agents that work on parts of a task. Nobody will answer questions, so decide and continue.",
             "bash, read, edit and write",
             "ends your part",
-            "Do the part you are given. If it needs an authority that you lack, such as deploying or deleting data that someone may need, leave that out and say so. If the task says that a document decides what you must build, and you have searched and cannot find it, do not guess what it says: leave out what depends on it, and name the document in your report. Files that Git ignores, such as installed dependencies, are not in this copy. Change nothing outside it. Leave your changes uncommitted in the working tree; they are merged with the other parts. When your part is done and checked, reply with a short report for the main agent: what you found or changed, which checks you ran and their results, and anything incomplete.",
+            "Do the part you are given. If it needs an authority that you lack, such as deploying or deleting data that someone may need, leave that out and say so. If the task says that a document decides what you must build, and you have searched and cannot find it, do not guess what it says: leave out what depends on it, and name the document in your report. Files that Git ignores, such as installed dependencies, are not in this copy. Change only this copy and your workbench if provided. Leave your changes uncommitted in the working tree; they are merged with the other parts. When your part is done and checked, reply with a short report for the main agent: what you found or changed, which checks you ran and their results, and anything incomplete.",
         )
     } else {
         (
@@ -193,13 +193,37 @@ pub fn system_prompt(cwd: &str, start_text: &str, subagents: bool, is_part: bool
             "Implement the spec you are given. Leave your changes uncommitted in the working tree; they are compared with the starting commit. When the work is done and checked, reply with a short report: what changed, which checks you ran and their results, any decision you made that the spec left open, and anything incomplete.",
         )
     };
+    let files = match workbench {
+        Some(path) => format!(
+            "Use read, edit and write in the checkout and in your persistent workbench at {}. Keep reusable probes and baselines there. Use absolute paths for workbench files. In bash, WORKBENCH and MODULATOR_WORKBENCH point to that directory.",
+            path.display()
+        ),
+        None => "Use read, edit and write for files in that directory and bash for anything else.".into(),
+    };
     [
         &format!("You are working alone in {cwd}. {who}"),
-        &format!("Your tools are {tools}. Use read, edit and write for files in that directory and bash for anything else. Each command starts in a fresh shell in that directory. Set timeout_s for slow commands, and redirect the output of anything you leave running in the background. Exit codes are reported for you. {CHECK_HINT}"),
+        &format!("Your tools are {tools}. {files} Each command starts in a fresh shell in the checkout. Set timeout_s for slow commands, and redirect the output of anything you leave running in the background. Exit codes are reported for you. {CHECK_HINT}"),
         &format!("A reply without a tool call {end}."),
         report,
         start_text,
     ].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
+/// Keep the record small even when a probe has produced a large directory.
+fn workbench_listing(path: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(path).ok()?;
+    let mut names = Vec::new();
+    let mut remaining = 1024;
+    for entry in entries.take(20).flatten() {
+        let name = json!(entry.file_name().to_string_lossy()).to_string();
+        if name.len() > remaining {
+            break;
+        }
+        remaining -= name.len();
+        names.push(name);
+    }
+    names.sort();
+    (!names.is_empty()).then(|| format!("[harness] Workbench entries (partial listing, names only): {}", names.join(", ")))
 }
 
 fn review_prompt(cwd: &str, instructions: &str, start_text: &str) -> String {
@@ -588,7 +612,7 @@ impl Session {
             }
             known => known,
         };
-        let result = self.engine(
+        let mut result = self.engine(
             "shorten",
             json!({
                 "messages": self.agent.messages, "window": window, "note": note, "cwd": self.agent.root, "startCommit": self.start_commit,
@@ -597,6 +621,15 @@ impl Session {
         )?;
         let shortened = !result.is_null();
         if shortened {
+            // The bundled engine does not yet list workbench files. Save the same
+            // inventory in the compaction event that the builder sees on this turn.
+            if let Some(list) = self.agent.workbench.as_deref().and_then(workbench_listing) {
+                if let Some(blocks) = result["inserted"][0]["content"].as_array_mut() {
+                    let extra = list.len().div_ceil(3) as u64;
+                    blocks.push(json!({ "type": "text", "text": list }));
+                    result["tokens"] = json!(result["tokens"].as_u64().unwrap_or(0) + extra);
+                }
+            }
             let inserted = result["inserted"].as_array().cloned().unwrap_or_default();
             shorten(&mut self.agent.messages, inserted, result["kept"].as_u64().unwrap_or(0) as usize);
             self.agent.context = result["tokens"].as_u64().unwrap_or(0);
@@ -671,6 +704,18 @@ impl Session {
             return reject("Not run. Call bash with a non-empty \"command\" string.");
         }
 
+        // Modulator handles checkout files and offloaded outputs. The builder's
+        // workbench is a separate root, confined by the helper as the shell user.
+        if matches!(name.as_str(), "read" | "write" | "edit") {
+            if let Some(root) =
+                self.agent.workbench.clone().filter(|root| input["path"].as_str().is_some_and(|p| Path::new(p).starts_with(root)))
+            {
+                self.record("tool_start", json!({ "call_id": call["id"], "tool": name }))?;
+                let run = tools::file_tool(self.identity, &self.agent.root, &self.agent.scratch, Some(&root), None, &name, &input);
+                return Ok((blocks(&run.text), run.is_error, None));
+            }
+        }
+
         let checked = self.engine("toolCall", json!({ "toolCallId": call["id"], "toolName": name, "input": input }))?;
         if let Some(reason) = checked["blocked"].as_str() {
             return reject(reason);
@@ -703,15 +748,8 @@ impl Session {
             event["details"] = json!({ "truncation": { "truncated": run.truncated } });
             (run.text, run.exit_code != Some(0))
         } else {
-            let run = tools::file_tool(
-                self.identity,
-                &self.agent.root,
-                &self.agent.scratch,
-                self.agent.workbench.as_deref(),
-                self.limits.probes.as_deref(),
-                &name,
-                &input,
-            );
+            let run =
+                tools::file_tool(self.identity, &self.agent.root, &self.agent.scratch, None, self.limits.probes.as_deref(), &name, &input);
             (run.text, run.is_error)
         };
         event["content"] = blocks(&text);

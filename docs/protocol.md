@@ -143,6 +143,7 @@ A `reason` can have parts of files and the output of checks.
 | `status.json` | With `--steps`, the [current state](#status-of-the-steps) for other programs. Resume does not read it. |
 | `review-<number>/` | The reviewer's copy of the checkout while a review runs. With `--shell-user`, the copy and its scratch files live under a temporary directory in `/tmp` so the run folder can stay private. |
 | `subagents/<number>/` | The run folder of a subagent, with the same files as this one. `<number>.md` beside it has its instructions. |
+| `workbench/` | Builder probes and baselines that persist across compaction and resume. File tools use the absolute path. Bash exposes it as `WORKBENCH` and `MODULATOR_WORKBENCH`. With `--shell-user`, existing parent directories must allow traversal for the workbench to be available. |
 | `scratch/` | Long outputs that Modulator stored for the agent. After a move to another machine, the agent may refer to a path that no longer exists. |
 
 If a subagent cannot save its final files, or is killed, its changes are left out. The `subagent_end` event gives the location of its files in `changes`. Recover them before removing that folder. From a layer, it holds only what the subagent changed, and a deleted file appears as a device file. If the shell user cannot reach the run folder, the files are in the container’s temporary directory and last only as long as the container.
