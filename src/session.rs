@@ -209,23 +209,6 @@ pub fn system_prompt(cwd: &str, start_text: &str, subagents: bool, is_part: bool
     ].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
-/// Keep the record small even when a probe has produced a large directory.
-fn workbench_listing(path: &Path) -> Option<String> {
-    let entries = std::fs::read_dir(path).ok()?;
-    let mut names = Vec::new();
-    let mut remaining = 1024;
-    for entry in entries.take(20).flatten() {
-        let name = json!(entry.file_name().to_string_lossy()).to_string();
-        if name.len() > remaining {
-            break;
-        }
-        remaining -= name.len();
-        names.push(name);
-    }
-    names.sort();
-    (!names.is_empty()).then(|| format!("[harness] Workbench entries (partial listing, names only): {}", names.join(", ")))
-}
-
 fn review_prompt(cwd: &str, instructions: &str, start_text: &str) -> String {
     [
         &format!("You are working alone in {cwd}. Nobody will answer questions, so decide and continue."),
@@ -612,7 +595,7 @@ impl Session {
             }
             known => known,
         };
-        let mut result = self.engine(
+        let result = self.engine(
             "shorten",
             json!({
                 "messages": self.agent.messages, "window": window, "note": note, "cwd": self.agent.root, "startCommit": self.start_commit,
@@ -621,15 +604,6 @@ impl Session {
         )?;
         let shortened = !result.is_null();
         if shortened {
-            // The bundled engine does not yet list workbench files. Save the same
-            // inventory in the compaction event that the builder sees on this turn.
-            if let Some(list) = self.agent.workbench.as_deref().and_then(workbench_listing) {
-                if let Some(blocks) = result["inserted"][0]["content"].as_array_mut() {
-                    let extra = list.len().div_ceil(3) as u64;
-                    blocks.push(json!({ "type": "text", "text": list }));
-                    result["tokens"] = json!(result["tokens"].as_u64().unwrap_or(0) + extra);
-                }
-            }
             let inserted = result["inserted"].as_array().cloned().unwrap_or_default();
             shorten(&mut self.agent.messages, inserted, result["kept"].as_u64().unwrap_or(0) as usize);
             self.agent.context = result["tokens"].as_u64().unwrap_or(0);

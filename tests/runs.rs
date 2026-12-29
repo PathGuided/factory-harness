@@ -384,7 +384,10 @@ fn builder_workbench_survives_compaction_and_resume() {
     let requests = provider.requests();
     assert!(text(&requests[0]["messages"][0]).contains(workbench.to_str().unwrap()));
     let record = &requests.last().unwrap()["messages"][2]["content"];
-    assert!(record.as_str().unwrap().contains(r#""baseline""#), "{record}");
+    let record_text = record.as_str().unwrap();
+    assert!(record_text.contains("[harness] Persistent workbench artifacts:"), "{record}");
+    assert!(record_text.contains("baseline") && record_text.contains("measured"), "{record}");
+    assert!(record_text.contains("Post-compaction re-anchor:"), "{record}");
     assert_eq!(project.read("run/workbench/baseline"), "measured\n");
     let (code, result) = project.resume(&provider, &project.clone_checkout("clone"), &["--message", "Read the baseline."]).end();
     assert_eq!(code, 0, "{result}");
