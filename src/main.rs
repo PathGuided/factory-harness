@@ -629,12 +629,15 @@ fn assemble(
     resume_note: Option<String>,
 ) -> Result<Session, String> {
     let scratch = run_dir.join("scratch");
+    let workbench = run_dir.join("workbench");
     std::fs::create_dir_all(&scratch).map_err(|error| format!("Cannot create {}: {error}", scratch.display()))?;
-    if identity.0.is_some() {
-        // The shell user reads long outputs from `scratch`, and nothing else.
-        for (path, mode) in [(&run_dir, 0o711), (&scratch, 0o755)] {
+    std::fs::create_dir_all(&workbench).map_err(|error| format!("Cannot create {}: {error}", workbench.display()))?;
+    if let Some((uid, gid)) = identity.0 {
+        // The shell user reads long outputs from `scratch` and can write probes/baselines into `workbench`.
+        for (path, mode) in [(&run_dir, 0o711), (&scratch, 0o755), (&workbench, 0o755)] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| error.to_string())?;
         }
+        std::os::unix::fs::chown(&workbench, Some(uid), Some(gid)).map_err(|error| error.to_string())?;
     }
     let part_of = limits.part_of.take();
     if (limits.subagents > 0 || !saved.steps.is_empty()) && !workspace.can_merge() {
@@ -669,7 +672,7 @@ fn assemble(
         &json!({
             // A missing file can be the defect. Never turn a review into a pass by dropping its findings.
             "disabledRules": ["fagan-grounded-review"],
-            "role": if is_witness { "review" } else { "build" }, "reviewDepth": is_witness as u8, "selfReview": part_of.is_none() && saved.self_review, "hasSecondLook": saved.second_look_model.is_some(), "cwd": workspace.root, "repoPath": part_of.as_ref().unwrap_or(&workspace.root), "stacks": saved.stacks, "scratchDir": scratch,
+            "role": if is_witness { "review" } else { "build" }, "reviewDepth": is_witness as u8, "selfReview": part_of.is_none() && saved.self_review, "hasSecondLook": saved.second_look_model.is_some(), "cwd": workspace.root, "repoPath": part_of.as_ref().unwrap_or(&workspace.root), "stacks": saved.stacks, "scratchDir": scratch, "workbenchDir": if is_witness { Value::Null } else { json!(workbench) },
             "model": format!("openrouter/{}", saved.model.id), "sessionId": saved.run_id, "tools": names, "saved": state,
         }),
     )?;
@@ -700,6 +703,7 @@ fn assemble(
             offer,
             root: workspace.root.clone(),
             scratch,
+            workbench: (!is_witness).then_some(workbench),
             system,
             tools: declarations,
             messages: saved.conversation,

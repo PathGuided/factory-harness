@@ -85,9 +85,12 @@ pub struct BashRun {
 }
 
 /// Run one command. Dropping the future kills everything the command started.
-pub async fn bash(identity: Identity, cwd: PathBuf, script: String, timeout_s: u64) -> BashRun {
+pub async fn bash(identity: Identity, cwd: PathBuf, workbench: Option<PathBuf>, script: String, timeout_s: u64) -> BashRun {
     let mut command = identity.command("bash");
     command.arg("-c").arg(script).current_dir(cwd);
+    if let Some(wb) = workbench {
+        command.env("WORKBENCH", &wb).env("MODULATOR_WORKBENCH", &wb);
+    }
     let mut run = capture(command, timeout_s).await;
     let note = match run.exit_code {
         _ if !run.started => String::new(),
@@ -200,8 +203,19 @@ impl Capture {
 
 /// Run a file tool in a helper process as the shell user, so the operating system
 /// applies the same permissions to it as to `bash`.
-pub fn file_tool(identity: Identity, cwd: &Path, readable: &Path, probes: Option<&Path>, tool: &str, input: &Value) -> Outcome {
-    let request = json!({ "cwd": cwd, "readable": readable, "probes": probes, "tool": tool, "input": input }).to_string();
+pub fn file_tool(
+    identity: Identity,
+    cwd: &Path,
+    readable: &Path,
+    workbench: Option<&Path>,
+    probes: Option<&Path>,
+    tool: &str,
+    input: &Value,
+) -> Outcome {
+    let request = json!({
+        "cwd": cwd, "readable": readable, "workbench": workbench, "probes": probes, "tool": tool, "input": input,
+    })
+    .to_string();
     let run = std::env::current_exe().and_then(|program| {
         let mut command = identity.command(&program.to_string_lossy());
         command.arg("file-tool").current_dir(cwd);
@@ -237,6 +251,7 @@ fn run_file_tool(request: &Value) -> Result<String, String> {
     if tool == "read" {
         allowed.push(text(request, "readable")?.into());
     }
+    allowed.extend(request["workbench"].as_str().map(PathBuf::from));
     allowed.extend(request["probes"].as_str().map(PathBuf::from));
     let path = confine(&cwd.join(&shown), &allowed).ok_or(format!("{shown} is outside the working directory. Use bash."))?;
     // Opening a pipe or a device can wait forever.
@@ -401,6 +416,51 @@ mod tests {
             assert_eq!(confine(&inside.join(path), &allowed), None, "{path}");
         }
         assert!(confine(&inside.join("new/dir/file"), &allowed).is_some());
+    }
+
+    #[test]
+    fn file_tools_allow_writable_workbench_while_keeping_scratch_read_only() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        let scratch = root.join("scratch");
+        let workbench = root.join("workbench");
+        for dir in [&checkout, &scratch, &workbench] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(scratch.join("offloaded.txt"), "output line\n").unwrap();
+
+        let probe_path = workbench.join("probe.mjs");
+        let wrote = run_file_tool(&json!({
+            "cwd": checkout, "readable": scratch, "workbench": workbench, "probes": null,
+            "tool": "write", "input": { "path": probe_path, "content": "console.log(1);\n" },
+        }));
+        assert!(wrote.is_ok(), "{wrote:?}");
+
+        let edited = run_file_tool(&json!({
+            "cwd": checkout, "readable": scratch, "workbench": workbench, "probes": null,
+            "tool": "edit", "input": { "path": probe_path, "edits": [{ "oldText": "1", "newText": "2" }] },
+        }));
+        assert!(edited.is_ok(), "{edited:?}");
+
+        let read_wb = run_file_tool(&json!({
+            "cwd": checkout, "readable": scratch, "workbench": workbench, "probes": null,
+            "tool": "read", "input": { "path": probe_path },
+        }));
+        assert!(read_wb.unwrap().contains("console.log(2);"));
+
+        // Scratch remains read-only: read succeeds, write is rejected.
+        let read_scratch = run_file_tool(&json!({
+            "cwd": checkout, "readable": scratch, "workbench": workbench, "probes": null,
+            "tool": "read", "input": { "path": scratch.join("offloaded.txt") },
+        }));
+        assert!(read_scratch.unwrap().contains("output line"));
+
+        let write_scratch = run_file_tool(&json!({
+            "cwd": checkout, "readable": scratch, "workbench": workbench, "probes": null,
+            "tool": "write", "input": { "path": scratch.join("nope.txt"), "content": "x" },
+        }));
+        assert!(write_scratch.is_err());
     }
 
     #[test]

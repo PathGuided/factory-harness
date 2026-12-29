@@ -101,6 +101,8 @@ pub struct Agent {
     pub root: PathBuf,
     /// Long outputs that it can read.
     pub scratch: PathBuf,
+    /// Persistent git-clean directory where the builder can write/run probes and baselines.
+    pub workbench: Option<PathBuf>,
     pub system: String,
     pub tools: Vec<Value>,
     pub messages: Vec<Value>,
@@ -590,6 +592,7 @@ impl Session {
             "shorten",
             json!({
                 "messages": self.agent.messages, "window": window, "note": note, "cwd": self.agent.root, "startCommit": self.start_commit,
+                "workbenchDir": self.agent.workbench,
             }),
         )?;
         let shortened = !result.is_null();
@@ -680,7 +683,9 @@ impl Session {
         let (text, is_error) = if name == "bash" {
             let script = input["command"].as_str().unwrap_or("").to_string();
             let timeout = input["timeout_s"].as_f64().map_or(120, |seconds| seconds.clamp(1., 86400.) as u64);
-            let run = self.attend(tools::bash(self.identity, self.agent.root.clone(), script.clone(), timeout)).await?;
+            let run = self
+                .attend(tools::bash(self.identity, self.agent.root.clone(), self.agent.workbench.clone(), script.clone(), timeout))
+                .await?;
             if run.timed_out {
                 self.killed.retain(|(command, _)| *command != script);
                 self.killed.push((script, timeout));
@@ -698,7 +703,15 @@ impl Session {
             event["details"] = json!({ "truncation": { "truncated": run.truncated } });
             (run.text, run.exit_code != Some(0))
         } else {
-            let run = tools::file_tool(self.identity, &self.agent.root, &self.agent.scratch, self.limits.probes.as_deref(), &name, &input);
+            let run = tools::file_tool(
+                self.identity,
+                &self.agent.root,
+                &self.agent.scratch,
+                self.agent.workbench.as_deref(),
+                self.limits.probes.as_deref(),
+                &name,
+                &input,
+            );
             (run.text, run.is_error)
         };
         event["content"] = blocks(&text);
@@ -1031,6 +1044,7 @@ impl Session {
             offer: self.review_offer.clone(),
             root: copy.into(),
             scratch,
+            workbench: None,
             system: review_prompt(&copy.to_string_lossy(), text("reviewPrompt"), text("startText")),
             tools,
             messages: vec![],
