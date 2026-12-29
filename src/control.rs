@@ -1,9 +1,13 @@
-//! Commands from the operator: one JSON object per line on stdin.
+//! Commands from the operator: one JSON object per line on stdin, or from `<run-dir>/control.jsonl` in detached mode.
 use serde_json::Value;
-use std::io::{BufRead, Read};
-use tokio::sync::mpsc::{channel, Receiver};
+use std::fs::File;
+use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 const MAX_LINE: u64 = 1 << 20;
+const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -46,7 +50,14 @@ pub fn parse(line: &str) -> Command {
 
 /// Read stdin on its own thread. The channel closes when stdin does.
 pub fn listen() -> Receiver<Command> {
+    listen_with_file(None, 0, false)
+}
+
+/// Read commands from stdin and, when given, from an append-only JSONL file (`<run-dir>/control.jsonl`).
+/// When `ignore_stdin_eof` is true, closing stdin does not close the returned channel.
+pub fn listen_with_file(control_path: Option<PathBuf>, initial_offset: u64, ignore_stdin_eof: bool) -> Receiver<Command> {
     let (sender, receiver) = channel(64);
+    let stdin_sender = sender.clone();
     std::thread::spawn(move || {
         let mut input = std::io::stdin().lock();
         loop {
@@ -56,10 +67,139 @@ pub fn listen() -> Receiver<Command> {
                 _ => break,
             }
             let line = String::from_utf8_lossy(&line);
-            if !line.trim().is_empty() && sender.blocking_send(parse(&line)).is_err() {
+            if !line.trim().is_empty() && stdin_sender.blocking_send(parse(&line)).is_err() {
                 break;
             }
         }
     });
+    if let Some(path) = control_path {
+        std::thread::spawn(move || watch_file(path, initial_offset, sender));
+    } else if ignore_stdin_eof {
+        std::thread::spawn(move || {
+            while !sender.is_closed() {
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        });
+    }
     receiver
+}
+
+fn watch_file(path: PathBuf, initial_offset: u64, sender: Sender<Command>) {
+    let mut offset = initial_offset;
+    let mut pending = Vec::new();
+    let mut oversized = false;
+    while !sender.is_closed() {
+        if let Ok(mut file) = File::open(&path) {
+            if let Ok(meta) = file.metadata() {
+                let len = meta.len();
+                if len < offset {
+                    offset = 0;
+                    pending.clear();
+                    oversized = false;
+                }
+                if len > offset && file.seek(SeekFrom::Start(offset)).is_ok() {
+                    let mut chunk = Vec::new();
+                    if file.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
+                        offset += chunk.len() as u64;
+                        if !feed_control_bytes(&chunk, &mut pending, &mut oversized, &sender) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if sender.is_closed() {
+            break;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn feed_control_bytes(chunk: &[u8], pending: &mut Vec<u8>, oversized: &mut bool, sender: &Sender<Command>) -> bool {
+    for &byte in chunk {
+        if *oversized {
+            if byte == b'\n' {
+                *oversized = false;
+            }
+            continue;
+        }
+        if byte == b'\n' {
+            let raw = std::mem::take(pending);
+            let line = String::from_utf8_lossy(&raw);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if serde_json::from_str::<Value>(trimmed).is_err() {
+                crate::note("ignoring malformed JSON line in control.jsonl");
+                continue;
+            }
+            if sender.blocking_send(parse(trimmed)).is_err() {
+                return false;
+            }
+        } else {
+            if pending.len() as u64 >= MAX_LINE {
+                pending.clear();
+                *oversized = true;
+                crate::note("ignoring control.jsonl line larger than 1 MB");
+                continue;
+            }
+            pending.push(byte);
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn control_file_buffers_partial_lines_and_ignores_malformed_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.jsonl");
+        let (sender, mut receiver) = channel(16);
+        let watch_path = path.clone();
+        std::thread::spawn(move || watch_file(watch_path, 0, sender));
+
+        // Write a partial line first; nothing should be emitted until newline arrives.
+        std::fs::write(&path, r#"{"type":"steer","#).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(receiver.try_recv().is_err());
+
+        // Complete the line, append a malformed line, then append a valid abort line.
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, r#""message":"Keep going"}}"#).unwrap();
+        writeln!(file, "not valid json {{").unwrap();
+        writeln!(file, r#"{{"type":"abort"}}"#).unwrap();
+        file.flush().unwrap();
+
+        let first = receiver.blocking_recv().unwrap();
+        assert_eq!(first.action, Ok(Action::Steer("Keep going".into())));
+        let second = receiver.blocking_recv().unwrap();
+        assert_eq!(second.action, Ok(Action::Abort(None)));
+    }
+
+    #[test]
+    fn control_file_initial_offset_skips_earlier_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.jsonl");
+        std::fs::write(&path, "{\"type\":\"abort\"}\n").unwrap();
+        let offset = std::fs::metadata(&path).unwrap().len();
+
+        let (sender, mut receiver) = channel(16);
+        let watch_path = path.clone();
+        std::thread::spawn(move || watch_file(watch_path, offset, sender));
+
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(receiver.try_recv().is_err());
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, r#"{{"type":"steer","message":"Fresh after resume"}}"#).unwrap();
+        file.flush().unwrap();
+
+        let command = receiver.blocking_recv().unwrap();
+        assert_eq!(command.action, Ok(Action::Steer("Fresh after resume".into())));
+    }
 }

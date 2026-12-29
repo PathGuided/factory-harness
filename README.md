@@ -113,7 +113,7 @@ Send one JSON object per line. Add an `id` to match the response to the command.
 | `{"type":"answer", ...}` | Answers a [decision request](#decisions-answer-now-or-next-week). |
 | `{"type":"get_state"}` | Returns the status, turns, cost and queued messages. |
 
-A message is saved before the harness confirms it, so a confirmed message survives a crash. See the [protocol](docs/protocol.md) for every event and field.
+A message is saved before the harness confirms it, so a confirmed message survives a crash. With `--detached`, the harness ignores `SIGHUP`, stays alive when stdin is closed, and also reads appended JSONL commands from `<run-dir>/control.jsonl` (starting at the end of the file on `resume`). See the [protocol](docs/protocol.md) for every event and field.
 
 ---
 
@@ -438,6 +438,7 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `--subagents <n>` | `0` | Let the agent use up to this many [subagents](#subagents) at once. `resume` keeps the number of the run. |
 | `--parallel <n>` | `4` | How many [steps](#steps) can run at once. `resume` keeps the number of the run. |
 | `--shell-user <uid>:<gid>` | the current user | Run commands and file tools as this user. |
+| `--detached` | off | Keep running when stdin closes or `SIGHUP` arrives, and read commands from `<run-dir>/control.jsonl`. |
 
 `resume` keeps the models, providers and stacks of the run, and its `--subagents` unless you give another number. The other limits start again from zero, so `--budget` applies to each process alone. `total_cost_usd` in the result is what the whole run has cost so far.
 

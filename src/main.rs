@@ -164,23 +164,46 @@ struct Options {
     /// Run commands and file tools as <uid>:<gid>. Needs root
     #[arg(long)]
     shell_user: Option<String>,
+    /// Keep running when stdin closes or SIGHUP arrives, and read commands from <run-dir>/control.jsonl
+    #[arg(long)]
+    detached: bool,
 }
 
-pub struct Signals([(&'static str, Signal); 3]);
+pub struct Signals {
+    term: Signal,
+    int: Signal,
+    hup: Option<Signal>,
+}
 
 impl Signals {
-    fn new() -> Result<Self, String> {
+    fn new(ignore_hup: bool) -> Result<Self, String> {
         let on = |kind| signal(kind).map_err(|error| error.to_string());
-        Ok(Self([
-            ("SIGTERM", on(SignalKind::terminate())?),
-            ("SIGINT", on(SignalKind::interrupt())?),
-            ("SIGHUP", on(SignalKind::hangup())?),
-        ]))
+        if ignore_hup {
+            unsafe {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            }
+        }
+        Ok(Self {
+            term: on(SignalKind::terminate())?,
+            int: on(SignalKind::interrupt())?,
+            hup: (!ignore_hup).then(|| on(SignalKind::hangup())).transpose()?,
+        })
     }
 
     pub async fn next(&mut self) -> &'static str {
-        let [a, b, c] = &mut self.0;
-        tokio::select! { _ = a.1.recv() => a.0, _ = b.1.recv() => b.0, _ = c.1.recv() => c.0 }
+        let hup = async {
+            match &mut self.hup {
+                Some(hup) => {
+                    hup.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = self.term.recv() => "SIGTERM",
+            _ = self.int.recv() => "SIGINT",
+            _ = hup => "SIGHUP",
+        }
     }
 }
 
@@ -222,6 +245,13 @@ fn main() {
         let mut key = String::new();
         let _ = std::io::stdin().read_line(&mut key);
         std::env::set_var("OPENROUTER_API_KEY", key.trim());
+    }
+    if matches!(&task, Task::Run { options, .. } if options.detached && options.part_of.is_none())
+        || matches!(&task, Task::Resume { options, .. } if options.detached)
+    {
+        unsafe {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        }
     }
     // Keeps other processes of the same user from reading the API key out of /proc.
     #[cfg(target_os = "linux")]
@@ -381,11 +411,14 @@ async fn start(
     }
     let self_review = review.is_some() || witness.is_none();
     let review_model = review.unwrap_or_else(|| model.clone());
+    let detached = options.detached && limits.part_of.is_none();
     // A part can lose its parent while the provider is still looking up the model.
-    let mut commands = control::listen();
+    let mut part_commands = limits.part_of.is_some().then(control::listen);
     let (client, offers) = tokio::select! {
         result = connect(&model, &review_model, [witness.as_ref(), second_look.as_ref()]) => result?,
-        _ = commands.recv(), if limits.part_of.is_some() => return Err("The run that started this part ended.".into()),
+        _ = async { part_commands.as_mut().unwrap().recv().await }, if part_commands.is_some() => {
+            return Err("The run that started this part ended.".into())
+        }
     };
 
     let run_dir = match run_dir {
@@ -407,6 +440,11 @@ async fn start(
         return Err(format!("{} is not empty. Use `resume` to continue a saved run.", run_dir.display()));
     }
     let (log, _) = Log::open(&run_dir.join("events.jsonl"))?;
+    let commands = match part_commands {
+        Some(commands) => commands,
+        None if detached => control::listen_with_file(Some(run_dir.join("control.jsonl")), 0, true),
+        None => control::listen(),
+    };
     let name = |model: &Model| json!({ "id": model.id, "providers": model.pins, "reasoning": model.reasoning });
     let event = json!({
         "format": saved::FORMAT, "run_id": run_id, "version": env!("CARGO_PKG_VERSION"), "engine": engine::versions(),
@@ -452,7 +490,7 @@ async fn start(
         last: now_ms(),
         outcome: None,
     };
-    let mut session = assemble(saved, log, workspace, client, offers, run_dir, limits, identity, commands, None)?;
+    let mut session = assemble(saved, log, workspace, client, offers, run_dir, limits, identity, commands, detached, None)?;
     session.log.event("run_start", event)?;
     if let Some(after) = &options.after {
         session.log.event("continued", json!({ "run_dir": after, "messages": session.agent.messages }))?;
@@ -464,7 +502,10 @@ async fn start(
 
 async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, options: Options) -> Result<Value, String> {
     let (mut limits, identity) = limits(&options)?;
+    let detached = options.detached && limits.part_of.is_none();
     let run_dir = run_dir.canonicalize().map_err(|_| format!("There is no run folder at {}.", run_dir.display()))?;
+    let control_path = run_dir.join("control.jsonl");
+    let initial_control_offset = if detached { std::fs::metadata(&control_path).map(|m| m.len()).unwrap_or(0) } else { 0 };
     let path = run_dir.join("events.jsonl");
     if !path.exists() {
         return Err(format!("There is no saved run in {}.", run_dir.display()));
@@ -570,7 +611,12 @@ async fn resume(run_dir: &Path, answer: Option<&Path>, message: Option<String>, 
         saved.queue.push(saved::Queued { id: Value::Null, text, follow_up: false });
     }
     note(&format!("run {} resumed from {}", saved.run_id, run_dir.display()));
-    Ok(assemble(saved, log, workspace, client, offers, run_dir, limits, identity, control::listen(), Some(resume_note))?.run().await)
+    let commands = if detached {
+        control::listen_with_file(Some(control_path), initial_control_offset, true)
+    } else {
+        control::listen()
+    };
+    Ok(assemble(saved, log, workspace, client, offers, run_dir, limits, identity, commands, detached, Some(resume_note))?.run().await)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -584,6 +630,7 @@ fn assemble(
     mut limits: Limits,
     identity: Identity,
     commands: tokio::sync::mpsc::Receiver<control::Command>,
+    detached: bool,
     resume_note: Option<String>,
 ) -> Result<Session, String> {
     let scratch = run_dir.join("scratch");
@@ -686,7 +733,7 @@ fn assemble(
         start_commit: saved.start_commit,
         commands,
         listening: true,
-        signals: Signals::new()?,
+        signals: Signals::new(detached)?,
         instructions: saved.instructions,
         queue: saved.queue,
         pending: saved.pending,
