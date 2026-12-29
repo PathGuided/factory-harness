@@ -49,6 +49,31 @@ fn a_finish_with_unchecked_code_is_refused_until_a_check_passes() {
     assert!(refusal["content"].as_str().unwrap().contains("Go code has no passing check"), "{refusal}");
 }
 
+// cargo test --test runs repeated_failures_keep_the_diff_stat_but_skip_an_oversized_patch
+#[test]
+fn repeated_failures_keep_the_diff_stat_but_skip_an_oversized_patch() {
+    let fail = || bash("node -e 'throw new Error(\"FAIL greeting\")'");
+    let (_root, project, provider) = setup(vec![
+        bash(r#"node -e 'require("fs").writeFileSync("generated.js", "export const oversized = 1;\n//" + "x".repeat(2100000))'"#),
+        call("write", json!({ "path": "greeting.txt", "content": "farewell\n" })),
+        fail(),
+        call("write", json!({ "path": "greeting.txt", "content": "goodbye\n" })),
+        fail(),
+        Reply::Text("Changed the greeting. The check still fails."),
+    ]);
+    let checkout = project.checkout();
+    std::fs::write(checkout.join("generated.js"), "").unwrap();
+    project.git(&checkout, &["add", "generated.js"]);
+    project.git(&checkout, &["commit", "-qm", "Track generated output"]);
+    // This profile includes the worktree snapshot after repeated failures.
+    let args = ["run", "../spec.md", "--model", "deepseek/deepseek-v4.1-flash-1214", "--provider", "example", "--run-dir", "../run"];
+    let (code, result) = Run::spawn(project.command(&provider, &checkout, &args)).end();
+    assert_eq!(code, 0, "{result}");
+    let conversation = provider.last_conversation();
+    let (_, snapshot) = conversation.split_once("Clean worktree fact projection").expect("diff snapshot");
+    assert!(snapshot.contains("generated.js") && !snapshot.contains("export const oversized"), "{snapshot}");
+}
+
 #[test]
 fn a_run_that_ignores_a_failing_check_is_not_finished() {
     let (_root, project, provider) = setup(vec![write_go(), Reply::Text("Done."), Reply::Text("Done anyway.")]);

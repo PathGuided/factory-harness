@@ -138,6 +138,7 @@ fn code(error: &std::io::Error) -> &'static str {
         Some(libc::EPERM) => "EPERM",
         Some(libc::ENAMETOOLONG) => "ENAMETOOLONG",
         Some(libc::ETIMEDOUT) => "ETIMEDOUT",
+        Some(libc::ENOBUFS) => "ENOBUFS",
         _ => "EIO",
     }
 }
@@ -293,11 +294,14 @@ fn host<'js>(ctx: &Ctx<'js>, identity: Identity, cwd: &Path) -> rquickjs::Result
                            cwd: String,
                            env: HashMap<String, String>,
                            input: Option<String>,
-                           timeout: u32| {
+                           timeout: u32,
+                           capture: List<(u32, bool, bool)>| {
         let mut command = identity.command(&file);
         command.args(args).current_dir(cwd).envs(env);
         let timeout = Duration::from_millis(if timeout == 0 { 60_000 } else { timeout.into() });
-        match process::run(command, input.as_ref().map(|text| text.as_bytes()), timeout) {
+        let List((max_buffer, ignore_stdout, ignore_stderr)) = capture;
+        let capture = process::Capture { max_bytes: max_buffer as usize, ignore_stdout, ignore_stderr };
+        match process::run_with_capture(command, input.as_ref().map(|text| text.as_bytes()), timeout, capture) {
             Ok(run) => List((None, run.code, String::from_utf8_lossy(&run.stdout).into_owned(), run.stderr)),
             Err(error) => List((Some(code(&error)), -1, String::new(), error.to_string())),
         }
@@ -461,17 +465,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
         let engine = Engine::load(Identity::default(), &root).unwrap();
-        let out: Json = engine
-            .context
-            .with(|ctx| {
-                let module = Module::declare(
-                    ctx.clone(),
-                    "test_spawn_sync",
-                    r#"
-                    import { spawnSync, execFileSync, spawn } from 'node:child_process';
+        let out: Json = engine.context.with(|ctx| {
+            let module = Module::declare(
+                ctx.clone(),
+                "test_spawn_sync",
+                r#"
+                    import { spawnSync, spawn } from 'node:child_process';
                     const ok = spawnSync('sh', ['-c', 'printf hello; printf err >&2'], {
                       encoding: 'utf8',
                       stdio: ['ignore', 'pipe', 'ignore'],
+                      maxBuffer: 5,
+                    });
+                    const overflow = spawnSync('sh', ['-c', 'printf é; printf abc >&2; sleep 5'], {
+                      maxBuffer: 4, timeout: 1000,
                     });
                     const fail = spawnSync('sh', ['-c', 'printf out; printf oops >&2; exit 3'], {
                       encoding: 'utf8',
@@ -486,6 +492,8 @@ mod tests {
                       okStatus: ok.status,
                       okStdout: ok.stdout,
                       okStderr: ok.stderr,
+                      overflowCode: overflow.error?.code,
+                      overflowStatus: overflow.status,
                       failStatus: fail.status,
                       failStdout: fail.stdout,
                       failStderr: fail.stderr,
@@ -501,16 +509,18 @@ mod tests {
                       asyncError,
                     });
                     "#,
-                )
-                .unwrap();
-                let (module, done) = module.eval().unwrap();
-                done.finish::<()>().unwrap();
-                let text: String = module.namespace().unwrap().get("report").unwrap();
-                serde_json::from_str(&text).unwrap()
-            });
+            )
+            .unwrap();
+            let (module, done) = module.eval().unwrap();
+            done.finish::<()>().unwrap();
+            let text: String = module.namespace().unwrap().get("report").unwrap();
+            serde_json::from_str(&text).unwrap()
+        });
         assert_eq!(out["okStatus"], 0, "{out}");
         assert_eq!(out["okStdout"], "hello", "{out}");
         assert_eq!(out["okStderr"], Json::Null, "{out}");
+        assert_eq!(out["overflowCode"], "ENOBUFS", "{out}");
+        assert_eq!(out["overflowStatus"], Json::Null, "{out}");
         assert_eq!(out["failStatus"], 3, "{out}");
         assert_eq!(out["failStdout"], "out", "{out}");
         assert_eq!(out["failStderr"], "oops", "{out}");
@@ -578,8 +588,7 @@ mod tests {
                 )
                 .unwrap();
             let turn_end = engine.call("turnEnd", &Json::Null).unwrap();
-            if res.to_string().contains("Clean worktree fact projection")
-                || turn_end.to_string().contains("Clean worktree fact projection")
+            if res.to_string().contains("Clean worktree fact projection") || turn_end.to_string().contains("Clean worktree fact projection")
             {
                 saw_charnov = true;
             }
