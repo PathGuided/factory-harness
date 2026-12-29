@@ -243,12 +243,37 @@ pub fn file_tool_main() -> i32 {
     result.is_err() as i32
 }
 
+/// Automatic compaction previews must not follow links or wait on a pipe.
+pub fn preview(root: &Path, path: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const LIMIT: u64 = 512 * 1024;
+    let skip = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    if !path.starts_with(root) || path.canonicalize()? != path || !path.is_file() {
+        return Err(skip());
+    }
+    let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(skip());
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT || bytes.contains(&0) {
+        return Err(skip());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn run_file_tool(request: &Value) -> Result<String, String> {
     let text = |value: &Value, name: &str| value[name].as_str().map(String::from).ok_or(format!("\"{name}\" must be a string."));
     let tool = text(request, "tool")?;
     let input = &request["input"];
     let shown = text(input, "path")?;
     let cwd = PathBuf::from(text(request, "cwd")?);
+    if tool == "preview" {
+        let root = request["workbench"].as_str().map(Path::new).unwrap_or(&cwd);
+        return preview(root, Path::new(&shown)).map_err(|error| error.to_string());
+    }
     let allowed = if let Some(root) = request["workbench"].as_str().map(PathBuf::from) {
         // A workbench call has no access to the checkout or to stored outputs.
         if root.canonicalize().ok().as_ref() != Some(&root) {

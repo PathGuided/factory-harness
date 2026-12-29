@@ -35,6 +35,11 @@ export const accessSync = (path, mode = 0) => { check(host.access(pathOf(path), 
 
 export function readFileSync(path, options) {
   const encoding = typeof options === 'string' ? options : options?.encoding;
+  if (host.compaction) {
+    if (host.compaction.remaining-- <= 0) throw new Error('Compaction preview limit reached');
+    const text = check(host.preview(pathOf(path), host.compaction.workbench), path);
+    return encoding ? text : Buffer.from(text);
+  }
   if (encoding) return check(host.readText(pathOf(path)), path);
   return Buffer.from(check(host.readBytes(pathOf(path)), path));
 }

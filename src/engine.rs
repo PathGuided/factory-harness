@@ -103,14 +103,23 @@ impl Engine {
         self.context.with(|ctx| {
             let run = || -> rquickjs::Result<Option<String>> {
                 let function: Function = self.exports.clone().restore(&ctx)?.get(name)?;
-                let mut result: Value = function.call((ctx.json_parse(input.to_string())?,))?;
+                let input = ctx.json_parse(input.to_string())?;
+                let mut result: Value = if name == "shorten" {
+                    let shorten: Function = ctx.globals().get("__shorten")?;
+                    shorten.call((function, input))?
+                } else {
+                    function.call((input,))?
+                };
                 if let Some(promise) = result.as_promise() {
                     result = Promise::finish(promise)?;
                 }
                 ctx.json_stringify(result)?.map(|text| text.to_string()).transpose()
             };
             let text = run().catch(&ctx).map_err(|error| format!("The rule engine failed in {name}: {error}"))?;
-            Ok(text.map_or(Json::Null, |text| serde_json::from_str(&text).expect("JSON from the engine")))
+            text.map(|text| serde_json::from_str(&text))
+                .transpose()
+                .map(|value| value.unwrap_or(Json::Null))
+                .map_err(|error| format!("Invalid JSON from the rule engine in {name}: {error}"))
         })
     }
 }
@@ -266,6 +275,18 @@ fn host<'js>(ctx: &Ctx<'js>, identity: Identity, cwd: &Path) -> rquickjs::Result
     host.set("arch", if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" })?;
     host.set("pid", std::process::id())?;
 
+    let checkout = std::path::PathBuf::from(&cwd);
+    provide!("preview", move |path: String, workbench: Option<String>| {
+        let path = Path::new(&path);
+        let workbench = workbench.as_deref().map(Path::new).filter(|dir| path.starts_with(dir));
+        let root = workbench.unwrap_or(&checkout);
+        if identity.0.is_none() {
+            return reply(crate::tools::preview(root, path));
+        }
+        let input = serde_json::json!({ "path": path });
+        let result = crate::tools::file_tool(identity, &checkout, &checkout, workbench, None, "preview", &input);
+        reply(if result.is_error { Err(missing()) } else { Ok(result.text) })
+    });
     provide!("cwd", move || cwd.clone());
     provide!("env", move || env.clone());
     provide!("warn", |text: String| crate::note(text.trim_end()));
@@ -470,7 +491,10 @@ mod tests {
                 ctx.clone(),
                 "test_spawn_sync",
                 r#"
-                    import { spawnSync, spawn } from 'node:child_process';
+                    import { execFileSync, spawnSync, spawn } from 'node:child_process';
+                    let execOverflow;
+                    try { execFileSync('sh', ['-c', 'printf hello'], { maxBuffer: 4 }); }
+                    catch (error) { execOverflow = error.code; }
                     const ok = spawnSync('sh', ['-c', 'printf hello; printf err >&2'], {
                       encoding: 'utf8',
                       stdio: ['ignore', 'pipe', 'ignore'],
@@ -489,6 +513,7 @@ mod tests {
                     let asyncError = null;
                     try { spawn('sh', ['-c', 'true']); } catch (e) { asyncError = e.message; }
                     export const report = JSON.stringify({
+                      execOverflow,
                       okStatus: ok.status,
                       okStdout: ok.stdout,
                       okStderr: ok.stderr,
@@ -516,6 +541,7 @@ mod tests {
             let text: String = module.namespace().unwrap().get("report").unwrap();
             serde_json::from_str(&text).unwrap()
         });
+        assert_eq!(out["execOverflow"], "ENOBUFS", "{out}");
         assert_eq!(out["okStatus"], 0, "{out}");
         assert_eq!(out["okStdout"], "hello", "{out}");
         assert_eq!(out["okStderr"], Json::Null, "{out}");

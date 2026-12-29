@@ -1,7 +1,7 @@
 // The functions the Rust harness calls. Each takes and returns plain JSON values.
 // `scripts/update-engine.sh` bundles this file with Modulator and the decision-request checker.
 import { startModulator } from '@modulator/src/harness/modulator.mjs';
-import { changedFiles, compact, compactAt, isTooLong, noteRequest } from '@modulator/src/harness/compaction.mjs';
+import { buildCompactionWorkbenchBlock, changedFiles, compact, compactAt, isTooLong, noteRequest, worktreeHunks } from '@modulator/src/harness/compaction.mjs';
 import { REVIEW_PROMPT, splitReport } from '@modulator/src/harness/review.mjs';
 import { parseSession } from '@modulator/src/harness/saved-session.mjs';
 import { listFindings } from '@modulator/src/adapters/pi/isolated-review.mjs';
@@ -17,6 +17,7 @@ import { checkRequest } from '@decision-requests/src/request.mjs';
 let session = null;
 let role = null;
 let sessionId = null;
+let savedWorkbenchDir = null;
 // The finish attempt that waits for a review, and how to answer it.
 let finishing = null;
 let askForReview = null;
@@ -31,6 +32,7 @@ const signal = () => new AbortController().signal;
 /** `saved` is `{ startCommit, task, messages }` from an earlier process. */
 export async function start({ saved, tools, disabledRules: optionDisabledRules = [], ...options }) {
   ({ role, sessionId } = options);
+  savedWorkbenchDir = options.workbenchDir ?? null;
   const envDisabledRules = (process.env.MODULATOR_DISABLE_RULES ?? '')
     .split(',')
     .map(id => id.trim())
@@ -180,7 +182,7 @@ export async function shortenAt({ window, tokens }) {
 export async function tooLong(reason) { return isTooLong(reason); }
 
 /** Replace older steps with a record of them. Returns null when nothing can go. */
-export async function shorten({ messages, window, note, cwd, startCommit }) {
+export async function shorten({ messages, window, note, cwd, startCommit, workbenchDir = null }) {
   // Modulator calls the decision tool "ask". Only use that name while it
   // records old steps. Recent calls must keep the name sent to the model.
   const decisions = messages.flatMap(message => message.role === 'assistant'
@@ -188,7 +190,14 @@ export async function shorten({ messages, window, note, cwd, startCommit }) {
   for (const call of decisions) call.name = 'ask';
   const reminders = new WeakMap(messages.filter(message => message.reminderCalls)
     .map(message => [message, { call_ids: message.reminderCalls }]));
-  const result = compact(messages, { window, role, note, reminders, changed: changedFiles(cwd, startCommit) });
+  const wbDir = workbenchDir ?? savedWorkbenchDir;
+  const workbench = role === 'build' && wbDir ? buildCompactionWorkbenchBlock(wbDir) : '';
+  const result = compact(messages, {
+    window, role, note, reminders,
+    changed: changedFiles(cwd, startCommit),
+    hunks: worktreeHunks(cwd, startCommit),
+    workbench,
+  });
   for (const call of decisions) call.name = 'request_decision';
   if (!result) return null;
   // The most recent results may have been cut to a per-tool allowance.

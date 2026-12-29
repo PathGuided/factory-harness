@@ -3746,6 +3746,7 @@ var BUILTIN_GUARDS = Object.freeze([
   guard("acquire-release-guard", "Show exits that do not release a lock or handle", HOOK_HOSTS, {
     excludeTraits: { buildTempo: ["heavy_marathoner"] }
   }),
+  guard("caller-frame-mutation-guard", "Show caller-owned collections or objects aliased without cloning and mutated across operations or rollbacks"),
   guard("dimensional-guard", "Show values passed on in another unit", HOOK_HOSTS, {
     defaultEnabled: false
   }),
@@ -3768,6 +3769,11 @@ var BUILTIN_GUARDS = Object.freeze([
   guard("cross-clause-reuse-check", "Remind prolific happy-path testers to verify reused-instance state reset after errors", HOOK_HOSTS, {
     traits: {
       specInterpretation: ["literal_compartmentalizer"],
+      selfTestDiscipline: ["happy_path_prolific"]
+    }
+  }),
+  guard("workbench-compaction-bridge", "Surface persistent workbench scripts/baselines across compaction and trigger a subsystem diff + falsification probe after green tests", HOOK_HOSTS, {
+    traits: {
       selfTestDiscipline: ["happy_path_prolific"]
     }
   }),
@@ -5326,7 +5332,8 @@ function tokenizeShellSegment(seg, syntax, { redirections = true } = {}) {
       inToken = true;
       continue;
     }
-    if (syntax && ch === "$" && /[\w${(@#?!*$'"-]/.test(seg[i + 1] ?? "")) {
+    const closesDoubleQuote = quote === '"' && seg[i + 1] === '"';
+    if (syntax && ch === "$" && !closesDoubleQuote && /[\w${(@#?!*$'"-]/.test(seg[i + 1] ?? "")) {
       const envValue = quote && RE_ENV_ASSIGN.test(cur) && unwrapCommand([...tokens, cur]).invocation.length === 0;
       const pnpmLocation = quote && (PNPM_LOCATION.test(cur) || PNPM_LOCATION_NAME.test(tokens.at(-1))) && /^\$(?:[a-z_]\w*|\{[a-z_]\w*\})/i.test(seg.slice(i)) && /(?:^|\/)pnpm(?:\.cmd|\.exe|\.ps1)?$/i.test(unwrapCommand(tokens).invocation[0] ?? "");
       if (/^--?p(?:roject)?$/i.test(tokens.at(-1)) || cur.startsWith("--project=") || pnpmLocation && !PNPM_LOCATION.test(cur)) {
@@ -17827,6 +17834,7 @@ import { lstatSync as lstatSync9, readFileSync as readFileSync10 } from "node:fs
 import { isAbsolute as isAbsolute7 } from "node:path";
 var MAX_FILE_BYTES2 = 512 * 1024;
 var POSITIVE_EXEC_QUOTE_RE = /\b(?:executes|evaluates|returns|checks|computes|calls|runs|performs|uses)\s+`([^`]{5,})`/gi;
+var SCALAR_RESULT_RE = /^(?:undefined|null|true|false|NaN|[+-]?Infinity|[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?|".*"|'.*')$/i;
 var NEGATED_ABSENCE_RE = /\b(?:without|missing|lacks)\s+(?:checking|calling|guarding|enforcing|handling)?\s*`([^`]{5,})`/gi;
 function collapseWs(s) {
   return String(s ?? "").replace(/\s+/g, " ").trim();
@@ -17886,8 +17894,14 @@ function groundReviewFindingOnDisk(cwd, finding) {
   const windowNorm = collapseWs(lines.slice(winStart - 1, winEnd).join(`
 `));
   for (const m of evidence.matchAll(POSITIVE_EXEC_QUOTE_RE)) {
-    if (/\b(?:never|not|no longer|neither|nor)\s*$/i.test(evidence.slice(0, m.index)))
+    const prefix = evidence.slice(0, m.index);
+    const clause = prefix.split(/[.!?;,]|\b(?:but|yet|however)\b/i).at(-1);
+    if (/\b(?:never|not|cannot|no longer|neither|nor|[a-z]+n['’]t)\b/i.test(clause))
       continue;
+    if (/^(?:returns|computes|evaluates)\b/i.test(m[0])) {
+      if (!/\bline\s+\d+\s*$/i.test(prefix) || SCALAR_RESULT_RE.test(m[1].trim()))
+        continue;
+    }
     if (!windowIncludesSnippet(windowNorm, m[1])) {
       return { grounded: false, reason: "contradicted-execution-quote", quote: m[1] };
     }
@@ -20606,7 +20620,7 @@ ${reason}`;
   };
 }
 // @modulator/src/adapters/pi/pi-hooks.mjs
-import { join as join41, resolve as resolve26 } from "node:path";
+import { join as join43, resolve as resolve27 } from "node:path";
 
 // @modulator/src/adapters/stack-signals.mjs
 import { closeSync as closeSync2, lstatSync as lstatSync12, openSync as openSync2, readSync as readSync2 } from "node:fs";
@@ -30488,10 +30502,41 @@ var NODE_VALUE_OPTIONS = new Set([
 ]);
 var VITEST_VALUE_OPTIONS = new Set(["-c", "--config", "--reporter", "--maxWorkers", "--environment"]);
 var TEST_PATH = /^([^-].*?(?:\.(?:test|spec)\.[cm]?[jt]sx?|_test\.exs|_test\.py|_test\.go))(?:::.+|:\d+)?$/;
-function classifyVerifiedTestsFromCommand(command) {
+function loggedNodeTest(command, cwd) {
+  if (!cwd || !command || command.length > 4096 || !command.includes("=$?") || /[^\x20-\x7e]/.test(command))
+    return null;
+  const list = splitShellCommand(command);
+  if (!list || list.nested)
+    return null;
+  const parts = list.commands;
+  if (parts.length === 5 && parts[0].operator === "&&" && /^cd \/[\w./-]+$/.test(parts[0].text) && parts[0].text === `cd ${cwd}`)
+    parts.shift();
+  if (parts.length !== 4 || parts.slice(0, 3).some((part) => part.operator !== ";") || parts[3].operator)
+    return null;
+  const [run, save, display, finish] = parts.map((part) => part.text);
+  const status = /^(rc|code|exit_code|test_status)=\$\?$/.exec(save)?.[1];
+  if (!status || finish !== `exit $${status}` && finish !== `exit "$${status}"`)
+    return null;
+  const match = /^((?:npm_config_offline=true )?node --test(?: [\w.][\w./-]*)*) > (\/[\w./-]+) 2>&1$/.exec(run);
+  if (!match)
+    return null;
+  const [, runner, log] = match;
+  if (log.split("/").includes("..") || /^tail -(?:n )?\d+ (.+)$/.exec(display)?.[1] !== log)
+    return null;
+  try {
+    const file = lstatSync26(log);
+    if (!file.isFile() || file.nlink !== 1 || !isPathOutsideCheckout(log, checkoutRoot(cwd)))
+      return null;
+  } catch {
+    return null;
+  }
+  return parseShellCommand(runner);
+}
+function classifyVerifiedTestsFromCommand(command, cwd) {
   const testPaths = new Set;
   let isTestRun = false;
-  for (const { tokens, masked, expands, dynamicPath } of parseShellCommand(command)?.segments ?? []) {
+  const parsed = parseShellCommand(command) ?? loggedNodeTest(command, cwd);
+  for (const { tokens, masked, expands, dynamicPath } of parsed?.segments ?? []) {
     if (masked || expands || dynamicPath)
       continue;
     const run = testInvocation(tokens);
@@ -33545,7 +33590,7 @@ ${rows.join(`
 }
 
 // @modulator/src/adapters/pi/ochiai-test-triage.mjs
-import { spawnSync as spawnSync2 } from "node:child_process";
+import { execFileSync as execFileSync7 } from "node:child_process";
 import { isAbsolute as isAbsolute11, relative as relative18, sep as sep5 } from "node:path";
 import { fileURLToPath as fileURLToPath6 } from "node:url";
 var RE_DIFF_FILE = /^\+\+\+\s+b\/(.+)$/;
@@ -33565,19 +33610,24 @@ function stackPath(raw, cwd) {
 function collectModifiedDiffHunks(cwd) {
   if (!cwd)
     return [];
-  const res = spawnSync2("git", ["diff", "--no-ext-diff", "--no-color", "-U0", "HEAD", "--"], {
-    cwd,
-    encoding: "utf8",
-    timeout: 3000,
-    maxBuffer: 2 * 1024 * 1024,
-    detached: !hangupStopsRun,
-    stdio: ["ignore", "pipe", "ignore"]
-  });
-  if (res.status !== 0 || !res.stdout)
+  let stdout = "";
+  try {
+    stdout = execFileSync7("git", ["diff", "--no-ext-diff", "--no-color", "-U0", "HEAD", "--"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 3000,
+      maxBuffer: 2 * 1024 * 1024,
+      detached: !hangupStopsRun,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+  } catch {
+    return [];
+  }
+  if (!stdout)
     return [];
   const hunks = [];
   let curFile = null;
-  for (const rawLine of res.stdout.split(`
+  for (const rawLine of stdout.split(`
 `)) {
     const fm = rawLine.match(RE_DIFF_FILE);
     if (fm) {
@@ -33703,7 +33753,7 @@ function buildOchiaiFailingTestNote({
 }
 
 // @modulator/src/adapters/pi/timeout-liveness-triage.mjs
-import { spawnSync as spawnSync3 } from "node:child_process";
+import { execFileSync as execFileSync8 } from "node:child_process";
 var RE_DIFF_FILE2 = /^\+\+\+\s+b\/(.+)$/;
 var RE_DIFF_HUNK2 = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@/;
 function detectInflightSpanFromPartialOutput(rawText) {
@@ -33754,19 +33804,24 @@ function detectInflightSpanFromPartialOutput(rawText) {
 function findModifiedLivenessHunks(cwd) {
   if (!cwd)
     return [];
-  const res = spawnSync3("git", ["diff", "--no-ext-diff", "--no-color", "-U0", "HEAD", "--"], {
-    cwd,
-    encoding: "utf8",
-    timeout: 3000,
-    maxBuffer: 2 * 1024 * 1024,
-    detached: !hangupStopsRun,
-    stdio: ["ignore", "pipe", "ignore"]
-  });
-  if (res.status !== 0 || !res.stdout)
+  let stdout = "";
+  try {
+    stdout = execFileSync8("git", ["diff", "--no-ext-diff", "--no-color", "-U0", "HEAD", "--"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 3000,
+      maxBuffer: 2 * 1024 * 1024,
+      detached: !hangupStopsRun,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+  } catch {
+    return [];
+  }
+  if (!stdout)
     return [];
   const rawHunks = [];
   let curFile = null;
-  for (const rawLine of res.stdout.split(`
+  for (const rawLine of stdout.split(`
 `)) {
     const fm = rawLine.match(RE_DIFF_FILE2);
     if (fm) {
@@ -33855,36 +33910,36 @@ function buildTimeoutLivenessNote({ cwd, command = "", rawText = "" }) {
 }
 
 // @modulator/src/adapters/pi/charnov-oscillation-reset.mjs
-import { spawnSync as spawnSync4 } from "node:child_process";
+import { execFileSync as execFileSync9 } from "node:child_process";
 var RE_DIFF_FILE3 = /^\+\+\+\s+b\/(.+)$/;
 var RE_ADDED_DECL = /^\+\s*(?:export\s+(?:default\s+)?(?:async\s+function|function|class|const|interface|type)|(?:async\s+)?function\s+[A-Za-z_$]|class\s+[A-Za-z_$]|pub\s+(?:async\s+)?(?:fn|struct|enum)|func\s+|def\s+)([^\n{;]{0,90})/;
+function runGit3(cwd, args, maxBuffer) {
+  try {
+    return execFileSync9("git", args, {
+      cwd,
+      encoding: "utf8",
+      timeout: 3000,
+      maxBuffer,
+      detached: !hangupStopsRun,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+  } catch {
+    return "";
+  }
+}
 function buildCharnovOscillationSnapshot(cwd) {
   if (!cwd)
     return "";
-  const stat2 = spawnSync4("git", ["diff", "--no-ext-diff", "--no-color", "--stat", "HEAD", "--"], {
-    cwd,
-    encoding: "utf8",
-    timeout: 3000,
-    maxBuffer: 1024 * 1024,
-    detached: !hangupStopsRun,
-    stdio: ["ignore", "pipe", "ignore"]
-  });
-  const statLines = (stat2.status === 0 && stat2.stdout ? stat2.stdout.trim().split(`
+  const statOut = runGit3(cwd, ["diff", "--no-ext-diff", "--no-color", "--stat", "HEAD", "--"], 1024 * 1024);
+  const statLines = (statOut ? statOut.trim().split(`
 `) : []).filter(Boolean).slice(0, 8);
   if (statLines.length === 0)
     return "";
-  const u0 = spawnSync4("git", ["diff", "--no-ext-diff", "--no-color", "-U0", "HEAD", "--"], {
-    cwd,
-    encoding: "utf8",
-    timeout: 3000,
-    maxBuffer: 2 * 1024 * 1024,
-    detached: !hangupStopsRun,
-    stdio: ["ignore", "pipe", "ignore"]
-  });
+  const u0Out = runGit3(cwd, ["diff", "--no-ext-diff", "--no-color", "-U0", "HEAD", "--"], 2 * 1024 * 1024);
   const declsByFile = new Map;
-  if (u0.status === 0 && u0.stdout) {
+  if (u0Out) {
     let curFile = null;
-    for (const ln of u0.stdout.split(`
+    for (const ln of u0Out.split(`
 `)) {
       const fm = ln.match(RE_DIFF_FILE3);
       if (fm) {
@@ -34062,6 +34117,786 @@ function buildCrossClauseReuseNote({ cwd, editedSources = [], reported = new Set
   };
 }
 
+// @modulator/src/adapters/pi/caller-frame-guard.mjs
+import { execFileSync as execFileSync10 } from "node:child_process";
+import { existsSync as existsSync11, lstatSync as lstatSync33, readdirSync as readdirSync27, readFileSync as readFileSync37 } from "node:fs";
+import { extname as extname22, join as join41 } from "node:path";
+var JS_EXTS12 = new Set([".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx"]);
+var SKIP_DIRS19 = new Set([".git", "node_modules", "dist", "build", "coverage", ".next", "vendor", "tmp"]);
+var MAX_TEST_FILES2 = 64;
+var MAX_SCAN_BYTES13 = 160 * 1024;
+var OUT_PARAM_NAME_RE = /^(?:out|dest|sink|targetBuf|outputBuf|into)[A-Z_]|^(?:out|dest|sink)$/i;
+var OUT_FN_NAME_RE = /\b(?:writeInto|appendTo|drainInto|copyInto|fillBuffer)\s*\(/;
+var CONTROL_KEYWORDS = new Set(["if", "for", "while", "switch", "catch", "return", "throw"]);
+var INPLACE_MUTATION_METHODS = [
+  "push",
+  "pop",
+  "shift",
+  "unshift",
+  "splice",
+  "sort",
+  "reverse",
+  "fill",
+  "copyWithin",
+  "set",
+  "add",
+  "delete",
+  "clear"
+];
+var INPLACE_METHOD_RE_SRC = `(?:${INPLACE_MUTATION_METHODS.join("|")})`;
+function escapeRe(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function stripLineComment(line) {
+  const idx = line.indexOf("//");
+  return idx === -1 ? line : line.slice(0, idx);
+}
+function normalizeRel(p) {
+  return String(p ?? "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
+}
+function isJsSourcePath(relPath) {
+  const rel = normalizeRel(relPath);
+  return Boolean(rel) && JS_EXTS12.has(extname22(rel).toLowerCase()) && !isTestFilePath(rel);
+}
+function splitTopLevelValueBranches(rhsExpr) {
+  const s = String(rhsExpr ?? "").trim().replace(/;$/, "").trim();
+  if (!s)
+    return [];
+  if (s.startsWith("(") && s.endsWith(")")) {
+    let d = 0;
+    let wrapped = true;
+    for (let i = 0;i < s.length; i += 1) {
+      if (s[i] === "(")
+        d += 1;
+      else if (s[i] === ")")
+        d -= 1;
+      if (d === 0 && i < s.length - 1) {
+        wrapped = false;
+        break;
+      }
+    }
+    if (wrapped)
+      return splitTopLevelValueBranches(s.slice(1, -1));
+  }
+  let depth = 0;
+  let quote = null;
+  let qIdx = -1;
+  let colonIdx = -1;
+  const coalescingSplits = [];
+  for (let i = 0;i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === "\\")
+        i += 1;
+      else if (ch === quote)
+        quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{")
+      depth += 1;
+    else if (ch === ")" || ch === "]" || ch === "}")
+      depth -= 1;
+    else if (depth === 0) {
+      if (ch === "?" && s[i + 1] !== "?" && s[i + 1] !== "." && qIdx === -1) {
+        qIdx = i;
+      } else if (ch === ":" && qIdx !== -1 && colonIdx === -1) {
+        colonIdx = i;
+      } else if (qIdx === -1 && (ch === "?" && s[i + 1] === "?" || ch === "|" && s[i + 1] === "|")) {
+        coalescingSplits.push(i);
+        i += 1;
+      }
+    }
+  }
+  if (qIdx !== -1 && colonIdx !== -1) {
+    return [
+      ...splitTopLevelValueBranches(s.slice(qIdx + 1, colonIdx)),
+      ...splitTopLevelValueBranches(s.slice(colonIdx + 1))
+    ];
+  }
+  if (coalescingSplits.length > 0) {
+    const parts = [];
+    let prev = 0;
+    for (const idx of coalescingSplits) {
+      parts.push(...splitTopLevelValueBranches(s.slice(prev, idx)));
+      prev = idx + 2;
+    }
+    parts.push(...splitTopLevelValueBranches(s.slice(prev)));
+    return parts;
+  }
+  return [s];
+}
+function detectCallerFrameMutationHazards(filePath, content) {
+  const rel = normalizeRel(filePath);
+  if (!isJsSourcePath(rel))
+    return [];
+  const raw = String(content ?? "");
+  if (!raw || OUT_FN_NAME_RE.test(raw))
+    return [];
+  const lines = raw.split(/\r?\n/);
+  const cleanLines = lines.map(stripLineComment);
+  const paramNames = new Set;
+  const fnHeaderRe = /(?:^\s*(?:export\s+)?(?:async\s+)?function\s+[A-Za-z_$][\w$]*|^\s*(?:async\s+)?([A-Za-z_$][\w$]*))\s*(?:<[^>{]*>)?\s*\(([^)]*)\)\s*(?::\s*[^{]+)?\{|(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>/gm;
+  let fm;
+  while ((fm = fnHeaderRe.exec(raw)) !== null) {
+    const methodName = fm[1];
+    if (methodName && CONTROL_KEYWORDS.has(methodName))
+      continue;
+    const rawParams = fm[2] ?? fm[3] ?? "";
+    for (const part of rawParams.split(",")) {
+      const cleaned = part.trim().replace(/^\.\.\./, "").split("=")[0].split(":")[0].trim();
+      if (!cleaned)
+        continue;
+      if (cleaned.startsWith("{")) {
+        const inner = cleaned.replace(/^\{|\}$/g, "");
+        for (const field of inner.split(",")) {
+          const kv = field.trim().split(":");
+          const local = (kv[1] ?? kv[0]).trim().split("=")[0].trim();
+          if (/^[A-Za-z_$][\w$]*$/.test(local) && !OUT_PARAM_NAME_RE.test(local)) {
+            paramNames.add(local);
+          }
+        }
+      } else if (/^[A-Za-z_$][\w$]*$/.test(cleaned) && !OUT_PARAM_NAME_RE.test(cleaned)) {
+        paramNames.add(cleaned);
+      }
+    }
+  }
+  if (paramNames.size === 0)
+    return [];
+  const ingressBindings = [];
+  for (let idx = 0;idx < cleanLines.length; idx += 1) {
+    let stmt = cleanLines[idx].trim();
+    if (!stmt)
+      continue;
+    let lookahead = idx;
+    while (lookahead + 1 < cleanLines.length && lookahead - idx < 4 && !stmt.endsWith(";") && !stmt.endsWith("{") && !stmt.endsWith("}") && /^(?:\?|:|\?\?|\|\|)/.test(cleanLines[lookahead + 1].trim())) {
+      lookahead += 1;
+      stmt = `${stmt} ${cleanLines[lookahead].trim()}`;
+    }
+    const assignM = /^(?:((?:this|[A-Za-z_$][\w$]*)\.[A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*))\s*=\s*(.+?);?$/.exec(stmt);
+    if (!assignM)
+      continue;
+    const target = assignM[1] ?? assignM[2];
+    const rhs = assignM[3];
+    const branches = splitTopLevelValueBranches(rhs);
+    for (const p of paramNames) {
+      const pEsc = escapeRe(p);
+      const rawBranchRe = new RegExp(`^(${pEsc}(?:(?:\\?\\.|\\.)[A-Za-z_$][\\w$]*)?)$`);
+      const leakedBranch = branches.find((br) => rawBranchRe.test(br.trim()));
+      if (!leakedBranch)
+        continue;
+      const extExpr = leakedBranch.trim().replace(/\?\./g, ".");
+      if (/\.(?:id|name|mode|kind|type|limit|max\w*|min\w*|timeout\w*|strict|enabled|flag|count|index|offset|ttl|separator|delimiter|table|role|step|depth|entityId|startStep|allowCredentials)$/i.test(extExpr)) {
+        continue;
+      }
+      ingressBindings.push({
+        target,
+        extExpr,
+        ingressLine: idx + 1
+      });
+      break;
+    }
+  }
+  const hazards = [];
+  const recordedKeys = new Set;
+  for (const bind of ingressBindings) {
+    const targets = new Set([bind.target]);
+    const tEsc = escapeRe(bind.target);
+    const aliasRe = new RegExp(`\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${tEsc}(?=\\s*(?:[;,}]|$))`);
+    for (const ln of cleanLines) {
+      const am = aliasRe.exec(ln);
+      if (am)
+        targets.add(am[1]);
+    }
+    let mutationLine = null;
+    let mutationOp = null;
+    let rebindLine = null;
+    for (let idx = 0;idx < cleanLines.length; idx += 1) {
+      if (idx + 1 === bind.ingressLine)
+        continue;
+      const ln = cleanLines[idx];
+      for (const t of targets) {
+        const te = escapeRe(t);
+        const mutM = new RegExp(`\\b${te}(?:\\.[A-Za-z_$][\\w$]*)?\\s*\\.\\s*(${INPLACE_METHOD_RE_SRC})\\s*\\(`).exec(ln);
+        const assignMutM = new RegExp(`\\bObject\\.assign\\s*\\(\\s*${te}\\b|\\b${te}\\s*\\[[^\\]]+\\]\\s*=[^=]`).exec(ln);
+        if (!mutationLine && (mutM || assignMutM)) {
+          mutationLine = idx + 1;
+          mutationOp = mutM ? `.${mutM[1]}()` : "in-place property/index write";
+        }
+      }
+      if (!rebindLine && bind.target.includes(".") && idx + 1 > bind.ingressLine && new RegExp(`^\\s*${tEsc}\\s*=\\s*[^=]`).test(ln)) {
+        rebindLine = idx + 1;
+      }
+    }
+    if (mutationLine !== null) {
+      const key = `${bind.target}:${bind.extExpr}`;
+      if (!recordedKeys.has(key)) {
+        recordedKeys.add(key);
+        hazards.push({
+          filePath: rel,
+          target: bind.target,
+          extExpr: bind.extExpr,
+          ingressLine: bind.ingressLine,
+          mutationLine,
+          mutationOp,
+          rebindLine
+        });
+      }
+    }
+  }
+  const directMutation = new RegExp(`(?<![\\w$.])([A-Za-z_$][\\w$]*)(\\.[A-Za-z_$][\\w$]*)?\\s*\\.\\s*(${INPLACE_METHOD_RE_SRC})\\s*\\(`, "g");
+  for (const [idx, ln] of cleanLines.entries()) {
+    for (const [, root, field, method] of ln.matchAll(directMutation)) {
+      if (!paramNames.has(root) || root === "this" || root === "state" || root === "self")
+        continue;
+      const extExpr = root + (field ?? "");
+      const key = `${extExpr}:${extExpr}`;
+      if (recordedKeys.has(key))
+        continue;
+      recordedKeys.add(key);
+      hazards.push({
+        filePath: rel,
+        target: extExpr,
+        extExpr,
+        ingressLine: idx + 1,
+        mutationLine: idx + 1,
+        mutationOp: `.${method}()`,
+        rebindLine: null
+      });
+    }
+  }
+  return hazards;
+}
+function extractBalancedCalls(text) {
+  const calls = [];
+  const headRe = /\b(?:new\s+)?([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)?)\s*\(/g;
+  let m;
+  while ((m = headRe.exec(text)) !== null) {
+    const callee = m[1].replace(/\s+/g, "");
+    const openIdx = m.index + m[0].length - 1;
+    let depth = 1;
+    let i = openIdx + 1;
+    let quote = null;
+    while (i < text.length && depth > 0) {
+      const ch = text[i];
+      if (quote) {
+        if (ch === "\\")
+          i += 1;
+        else if (ch === quote)
+          quote = null;
+      } else if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+      } else if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+      }
+      i += 1;
+    }
+    if (depth === 0) {
+      calls.push({
+        callee,
+        start: m.index,
+        end: i,
+        argsText: text.slice(openIdx + 1, i - 1)
+      });
+    }
+  }
+  return calls;
+}
+function hasRetainedCallerReferenceTest(testTexts = []) {
+  const nonSutPrefixes = /^(?:assert(?:\.|$)|expect$|console(?:\.|$)|test$|it$|describe$|structuredClone$|Array\.|Object\.|JSON\.)/;
+  for (const content of testTexts) {
+    const clean = String(content ?? "").replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\r\n]*/g, " ");
+    const calls = extractBalancedCalls(clean);
+    const declRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:\[|\{|new\s+(?:Map|Set|Array)\s*\(|Array\.from\s*\()/g;
+    let dm;
+    while ((dm = declRe.exec(clean)) !== null) {
+      const varName = dm[1];
+      const declPos = dm.index;
+      const vRe = new RegExp(`\\b${escapeRe(varName)}\\b`);
+      const carrierNames = new Set([varName]);
+      const wrapperRe = new RegExp(`\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*\\{[^}]*\\b${escapeRe(varName)}\\b[^}]*\\}`, "g");
+      let wm;
+      while ((wm = wrapperRe.exec(clean)) !== null) {
+        if (wm.index > declPos)
+          carrierNames.add(wm[1]);
+      }
+      const carrierRes = [...carrierNames].map((n) => new RegExp(`\\b${escapeRe(n)}\\b`));
+      const sutCall = calls.find((c) => c.start > declPos && !nonSutPrefixes.test(c.callee) && carrierRes.some((re) => re.test(c.argsText)));
+      if (!sutCall)
+        continue;
+      const postAssert = calls.some((c) => c.start > sutCall.end && /^(?:assert(?:\.(?:deepEqual|deepStrictEqual|equal|strictEqual|notEqual|notStrictEqual|ok))?|expect)$/.test(c.callee) && vRe.test(c.argsText));
+      if (postAssert)
+        return true;
+    }
+  }
+  return false;
+}
+function buildCallerFrameMutationNote(cwd, editedRelPath, beforeText, afterText) {
+  if (!cwd || !editedRelPath || afterText == null)
+    return null;
+  const rel = normalizeRel(editedRelPath);
+  if (!isJsSourcePath(rel))
+    return null;
+  const beforeKeys = new Set(detectCallerFrameMutationHazards(rel, beforeText ?? "").map((h) => `${h.filePath}:${h.target}:${h.extExpr}:${h.mutationOp}`));
+  const fresh = detectCallerFrameMutationHazards(rel, afterText).filter((h) => !beforeKeys.has(`${h.filePath}:${h.target}:${h.extExpr}:${h.mutationOp}`));
+  if (fresh.length === 0)
+    return null;
+  const key = fresh.map((h) => `${h.filePath}:${h.target}:${h.extExpr}`).sort().join("|");
+  const lines = [
+    "[Caller-frame ownership] Potential caller-owned reference aliasing across in-place mutation:",
+    ...fresh.slice(0, 2).map((h) => {
+      const rebindClause = h.rebindLine ? ` Line L${h.rebindLine} later rebinds \`${h.target}\` on restore/reset, restoring internal state while leaving the caller's \`${h.extExpr}\` reference mutated.` : "";
+      return `  - ${h.filePath}:L${h.ingressLine} binds external \`${h.extExpr}\` without detaching it, and L${h.mutationLine} mutates \`${h.target}\` via \`${h.mutationOp}\`.${rebindClause}`;
+    }),
+    "Detach externally supplied arrays/maps/sets/objects at ingress (or copy-on-write before mutating) so internal mutations and rollbacks never alter caller-held references."
+  ];
+  return { key, text: lines.join(`
+`) };
+}
+function collectTestAndWorkbenchTexts(cwd, workbenchDir) {
+  const texts = [];
+  const stack = [""];
+  while (stack.length > 0 && texts.length < MAX_TEST_FILES2) {
+    const relDir = stack.pop();
+    const absDir = relDir ? join41(cwd, relDir) : cwd;
+    let entries2;
+    try {
+      entries2 = readdirSync27(absDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries2) {
+      if (ent.isSymbolicLink())
+        continue;
+      const rel = relDir ? `${relDir}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        if (!SKIP_DIRS19.has(ent.name) && !ent.name.startsWith("."))
+          stack.push(rel);
+        continue;
+      }
+      if (!ent.isFile() || !JS_EXTS12.has(extname22(ent.name).toLowerCase()))
+        continue;
+      if (!isTestFilePath(rel))
+        continue;
+      try {
+        const abs = join41(cwd, rel);
+        if (lstatSync33(abs).size <= MAX_SCAN_BYTES13)
+          texts.push(readFileSync37(abs, "utf8"));
+      } catch {
+        continue;
+      }
+      if (texts.length >= MAX_TEST_FILES2)
+        break;
+    }
+  }
+  if (workbenchDir && typeof workbenchDir === "string" && existsSync11(workbenchDir)) {
+    try {
+      for (const ent of readdirSync27(workbenchDir, { withFileTypes: true }).slice(0, 24)) {
+        if (!ent.isFile() || ent.isSymbolicLink())
+          continue;
+        if (!JS_EXTS12.has(extname22(ent.name).toLowerCase()))
+          continue;
+        const abs = join41(workbenchDir, ent.name);
+        if (lstatSync33(abs).size <= MAX_SCAN_BYTES13)
+          texts.push(readFileSync37(abs, "utf8"));
+      }
+    } catch {}
+  }
+  return texts;
+}
+function resolveModifiedJsSources(cwd, editedSources = []) {
+  const out = new Set(editedSources.map(normalizeRel).filter(isJsSourcePath));
+  if (out.size > 0)
+    return [...out];
+  try {
+    const diffOut = execFileSync10("git", ["diff", "--no-ext-diff", "--name-only", "HEAD", "--"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 2000,
+      detached: !hangupStopsRun,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    const untrackedOut = execFileSync10("git", ["ls-files", "--others", "--exclude-standard"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 2000,
+      detached: !hangupStopsRun,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    for (const line of `${diffOut}
+${untrackedOut}`.split(`
+`)) {
+      if (isJsSourcePath(line))
+        out.add(normalizeRel(line));
+    }
+  } catch {}
+  return [...out];
+}
+var SNAPSHOT_OR_ROLLBACK_RE = /\b(?:snapshot|restore|rollback|revert|reset|withScoped|checkpoint|undo)\w*\s*\(/i;
+function buildUnverifiedCallerReferenceTestNote({ cwd, editedSources = [], workbenchDir = null } = {}) {
+  if (!cwd)
+    return null;
+  const sources = resolveModifiedJsSources(cwd, editedSources);
+  if (sources.length === 0)
+    return null;
+  const flaggedFiles = [];
+  const activeHazards = [];
+  for (const rel of sources.slice(0, 20)) {
+    const text = readSmallFileInsideCheckout(cwd, rel, MAX_SCAN_BYTES13)?.text;
+    if (!text)
+      continue;
+    const hazards = detectCallerFrameMutationHazards(rel, text);
+    if (hazards.length > 0) {
+      flaggedFiles.push(rel);
+      activeHazards.push(...hazards);
+      continue;
+    }
+    const hasMutatingMethod = new RegExp(`\\.(?:${INPLACE_METHOD_RE_SRC})\\s*\\(`).test(text);
+    if (hasMutatingMethod && SNAPSHOT_OR_ROLLBACK_RE.test(text)) {
+      flaggedFiles.push(rel);
+    }
+  }
+  if (flaggedFiles.length === 0)
+    return null;
+  const verificationTexts = collectTestAndWorkbenchTexts(cwd, workbenchDir);
+  if (hasRetainedCallerReferenceTest(verificationTexts))
+    return null;
+  const whereHint = workbenchDir ? `in your test suite or a standalone probe in \`${workbenchDir}\`` : "in your test suite";
+  const hazardLine = activeHazards.length > 0 ? ` Active source hazard: ${activeHazards[0].filePath}:L${activeHazards[0].ingressLine} (\`${activeHazards[0].extExpr}\` -> \`${activeHazards[0].target}\` mutated at L${activeHazards[0].mutationLine}).` : "";
+  return {
+    key: `caller-ref:${flaggedFiles.sort().join(",")}`,
+    text: `[Caller-frame reference check] Passing tests exercise ${flaggedFiles.slice(0, 3).join(", ")}, but no test retains an external caller-owned array/collection/object reference across the operation or rollback and verifies both its identity and contents afterward.${hazardLine} Add a check ${whereHint} holding \`const callerRef = [...]\` across the call/rollback and asserting \`assert.deepStrictEqual(callerRef, expectedOriginal)\`.`
+  };
+}
+
+// @modulator/src/adapters/pi/workbench-falsifier.mjs
+import { execFileSync as execFileSync11 } from "node:child_process";
+import { existsSync as existsSync12, mkdirSync as mkdirSync5, readdirSync as readdirSync28, readFileSync as readFileSync38, statSync as statSync9 } from "node:fs";
+import { dirname as dirname16, extname as extname23, join as join42, relative as relative19, resolve as resolve26, sep as sep6 } from "node:path";
+var WORKBENCH_MANIFEST_MARK = "[harness] Persistent workbench artifacts:";
+var EXEC_EXTS = new Set([
+  ".mjs",
+  ".js",
+  ".cjs",
+  ".ts",
+  ".mts",
+  ".cts",
+  ".py",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".ps1",
+  ".rb",
+  ".go",
+  ".rs",
+  ".ex",
+  ".exs",
+  ".pl",
+  ".lua",
+  ".php"
+]);
+var SOURCE_EXTS4 = new Set([
+  ...EXEC_EXTS,
+  ".jsx",
+  ".tsx",
+  ".java",
+  ".kt",
+  ".kts",
+  ".c",
+  ".h",
+  ".cc",
+  ".cpp",
+  ".cxx",
+  ".hpp",
+  ".cs",
+  ".sql",
+  ".html",
+  ".css",
+  ".scss"
+]);
+var PROSE_NAME = /(?:todo|plan|journal|notes|checklist|progress|summary)/i;
+var CORPUS_DIRS = new Set(["fixtures", "fixture", "corpus", "samples", "testdata", "test-fixtures", "test_data", "goldens", "snapshots"]);
+var RE_DIFF_FILE4 = /^\+\+\+\s+b\/(.+)$/;
+var COMMON_DECLARATIONS = [
+  /^export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|interface|type)\b/,
+  /^pub(?:\([^)]+\))?\s+(?:async\s+)?(?:fn|struct|enum|trait)\b/,
+  /^(?:func\s+(?:\([^)]+\)\s+)?[A-Z]|type\s+[A-Z]\w*\s+(?:struct|interface)\b)/,
+  /^(?:(?:async\s+)?def|class|defmodule|function)\s+[A-Za-z_]/,
+  /^public\s+(?:static\s+|final\s+|abstract\s+|async\s+)*(?:class\b|interface\b|enum\b|record\b|struct\b|fun\b|function\b|void\b|[A-Za-z_][\w<>[\]?]*\s+[A-Za-z_])/
+];
+function isDeclaration(file, line) {
+  if (COMMON_DECLARATIONS.some((pattern) => pattern.test(line)))
+    return true;
+  switch (extname23(file).toLowerCase()) {
+    case ".c":
+    case ".h":
+    case ".cc":
+    case ".cpp":
+    case ".cxx":
+    case ".hpp":
+      return /^(?!(?:return|static|throw)\b)(?:(?:extern|inline|const|unsigned|signed)\s+)*[\w:]+\s+[*&]*[\w:]+\s*\(/.test(line);
+    case ".kt":
+    case ".kts":
+      return /^(?:suspend\s+)?fun\s+\w+/.test(line);
+    case ".sql":
+      return /^create\s+(?:or\s+replace\s+)?(?:table|view|function|procedure|index|trigger)\b/i.test(line);
+    case ".sh":
+    case ".bash":
+    case ".zsh":
+      return /^[A-Za-z_]\w*\s*\(\s*\)\s*(?:\{|$)/.test(line);
+    case ".ps1":
+      return /^function\s+[\w-]+/i.test(line);
+    default:
+      return false;
+  }
+}
+function provisionWorkbenchDir(scratchDir, { workbenchDir, cwd } = {}) {
+  const target = workbenchDir ?? (typeof scratchDir === "string" && scratchDir && join42(scratchDir, "workbench"));
+  if (!target || typeof target !== "string")
+    return null;
+  const dir = resolve26(target);
+  try {
+    if (cwd && !isPathOutsideCheckout(dir, checkoutRoot(cwd)))
+      return null;
+    mkdirSync5(dir, { recursive: true, mode: 448 });
+    return dir;
+  } catch {
+    return null;
+  }
+}
+function buildWorkbenchManifest(workbenchDir, { maxFiles = 16, maxChars = 1600 } = {}) {
+  const empty = { summary: "", files: [], counts: { executable: 0, empirical: 0, prose: 0 } };
+  if (!workbenchDir || typeof workbenchDir !== "string" || !existsSync12(workbenchDir))
+    return empty;
+  const files2 = [];
+  function walk(dir, depth) {
+    if (depth > 3 || files2.length >= maxFiles * 2)
+      return;
+    let entries2 = [];
+    try {
+      entries2 = readdirSync28(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry3 of entries2) {
+      if (files2.length >= maxFiles * 2)
+        break;
+      if (entry3.name.startsWith(".") || entry3.name === "node_modules")
+        continue;
+      const full = join42(dir, entry3.name);
+      if (entry3.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (entry3.isFile()) {
+        let bytes2 = 0;
+        try {
+          bytes2 = statSync9(full).size;
+        } catch {
+          continue;
+        }
+        const rel = relative19(workbenchDir, full).split(sep6).join("/");
+        const ext = extname23(rel).toLowerCase();
+        let kind = "empirical";
+        if (EXEC_EXTS.has(ext))
+          kind = "executable";
+        else if (ext === ".md" && PROSE_NAME.test(rel))
+          kind = "prose";
+        let firstLine = "";
+        if (bytes2 > 0 && bytes2 <= 512 * 1024) {
+          try {
+            firstLine = readFileSync38(full, "utf8").split(/\r?\n/).find((l) => l.trim())?.trim().slice(0, 72).toWellFormed() ?? "";
+          } catch {}
+        }
+        files2.push({ rel, kind, bytes: bytes2, firstLine });
+      }
+    }
+  }
+  walk(workbenchDir, 0);
+  files2.sort((a, b) => a.rel.localeCompare(b.rel));
+  const counts = {
+    executable: files2.filter((f) => f.kind === "executable").length,
+    empirical: files2.filter((f) => f.kind === "empirical").length,
+    prose: files2.filter((f) => f.kind === "prose").length
+  };
+  if (files2.length === 0)
+    return empty;
+  const lines = [`${WORKBENCH_MANIFEST_MARK} (${workbenchDir})`];
+  for (const f of files2.slice(0, maxFiles)) {
+    const preview = f.firstLine ? ` — ${f.firstLine}` : "";
+    const line = `  - [${f.kind}] ${f.rel} (${f.bytes}B)${preview}`;
+    if (lines.join(`
+`).length + line.length + 1 > maxChars)
+      break;
+    lines.push(line);
+  }
+  if (files2.length > lines.length - 1)
+    lines.push("  ... more files omitted");
+  return { summary: lines.join(`
+`).slice(0, maxChars).toWellFormed(), files: files2, counts };
+}
+function runGit4(cwd, args, maxBuffer = 1024 * 1024) {
+  try {
+    return execFileSync11("git", args, {
+      cwd,
+      encoding: "utf8",
+      timeout: 3000,
+      maxBuffer,
+      detached: !hangupStopsRun,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+  } catch {
+    return "";
+  }
+}
+function buildDiffAndInventoryMirror(cwd, { maxChars = 1400 } = {}) {
+  if (!cwd)
+    return "";
+  const statOut = runGit4(cwd, ["diff", "--no-ext-diff", "--no-color", "--stat", "HEAD", "--"]).trim();
+  const u0Out = runGit4(cwd, ["diff", "--no-ext-diff", "--no-color", "-U0", "HEAD", "--"], 2 * 1024 * 1024);
+  const untrackedOut = runGit4(cwd, ["ls-files", "--others", "--exclude-standard"]).trim();
+  const modifiedFiles = new Set;
+  const modifiedDecls = new Map;
+  let curFile = null;
+  for (const line of u0Out.split(`
+`)) {
+    const fm = RE_DIFF_FILE4.exec(line);
+    if (fm) {
+      curFile = fm[1].trim().replace(/^"|"$/g, "");
+      modifiedFiles.add(curFile);
+      continue;
+    }
+    if (!curFile || !line.startsWith("+") || line.startsWith("+++"))
+      continue;
+    const added = line.slice(1).trim();
+    if (isDeclaration(curFile, added)) {
+      const list = modifiedDecls.get(curFile) ?? [];
+      const sig = added.replace(/\s*\{\s*$/, "").slice(0, 88);
+      if (list.length < 3 && !list.includes(sig))
+        list.push(sig);
+      modifiedDecls.set(curFile, list);
+    }
+  }
+  const untracked = untrackedOut.split(`
+`).filter(Boolean);
+  for (const path of untracked)
+    modifiedFiles.add(path);
+  if (!statOut && modifiedFiles.size === 0)
+    return "";
+  const touchedDirs = new Set;
+  for (const f of modifiedFiles) {
+    if (isTestFilePath(f))
+      continue;
+    const d = dirname16(f);
+    if (d && d !== ".")
+      touchedDirs.add(d);
+  }
+  const untouchedSiblings = [];
+  for (const relDir of [...touchedDirs].sort().slice(0, 6)) {
+    const absDir = join42(cwd, relDir);
+    let entries2 = [];
+    try {
+      entries2 = readdirSync28(absDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries2) {
+      if (!e.isFile() || e.name.startsWith("."))
+        continue;
+      const rel = `${relDir}/${e.name}`;
+      if (!modifiedFiles.has(rel) && !isTestFilePath(rel) && SOURCE_EXTS4.has(extname23(e.name).toLowerCase())) {
+        untouchedSiblings.push(rel);
+      }
+    }
+  }
+  untouchedSiblings.sort();
+  const corpusPaths = [];
+  function scanCorpus(dir, depth) {
+    if (depth > 2 || corpusPaths.length >= 4)
+      return;
+    let entries2 = [];
+    try {
+      entries2 = readdirSync28(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries2) {
+      if (!e.isDirectory() || e.name === ".git" || e.name === "node_modules")
+        continue;
+      const full = join42(dir, e.name);
+      const rel = relative19(cwd, full).split(sep6).join("/");
+      if (CORPUS_DIRS.has(e.name.toLowerCase())) {
+        corpusPaths.push(rel);
+      } else {
+        scanCorpus(full, depth + 1);
+      }
+    }
+  }
+  scanCorpus(cwd, 0);
+  const lines = [];
+  if (statOut) {
+    lines.push("Current worktree diff summary:");
+    for (const l of statOut.split(`
+`).slice(0, 8))
+      lines.push(`  ${l.trim()}`);
+  }
+  if (untracked.length)
+    lines.push(`Untracked files: ${untracked.slice(0, 8).join(", ")}`);
+  if (modifiedDecls.size > 0) {
+    lines.push("Modified declarations:");
+    for (const [f, sigs] of [...modifiedDecls.entries()].slice(0, 4)) {
+      lines.push(`  - ${f}: ${sigs.join(" | ")}`);
+    }
+  }
+  if (untouchedSiblings.length > 0) {
+    lines.push(`Untouched sibling modules in edited dirs: ${untouchedSiblings.slice(0, 8).join(", ")}`);
+  }
+  if (corpusPaths.length > 0) {
+    lines.push(`Fixture/corpus dirs discovered: ${corpusPaths.join(", ")}`);
+  }
+  const joined = lines.join(`
+`);
+  return joined.length <= maxChars ? joined : `${joined.slice(0, maxChars - 16)}
+... [truncated]`;
+}
+function buildCompactionWorkbenchBlock(workbenchDir, { maxChars = 1800 } = {}) {
+  if (!workbenchDir)
+    return "";
+  const manifest = buildWorkbenchManifest(workbenchDir, { maxChars: Math.max(400, maxChars - 240) });
+  const parts = [];
+  if (manifest.summary) {
+    parts.push(manifest.summary);
+  } else {
+    parts.push(`${WORKBENCH_MANIFEST_MARK} (${workbenchDir}) — empty so far (use this external dir for reusable verification scripts and saved baselines without dirtying git).`);
+  }
+  parts.push("Post-compaction re-anchor: re-read the original task requirements above verbatim before editing, check any untouched sibling modules, and re-run saved workbench scripts or baselines to verify ground truth on disk.");
+  return parts.join(`
+`).slice(0, maxChars).toWellFormed();
+}
+function buildWorkbenchFalsificationNote({ cwd, workbenchDir, phase = "green_milestone", includeManifest = true }) {
+  const mirror = buildDiffAndInventoryMirror(cwd);
+  const inventory = workbenchDir && (includeManifest || !mirror) ? buildWorkbenchManifest(workbenchDir).summary : "";
+  if (!mirror && !inventory)
+    return null;
+  const targetHint = workbenchDir ? `in \`${workbenchDir}\` (outside git)` : "in a temporary script outside git";
+  const lines = [
+    phase === "post_compaction" ? "[workbench-compaction-bridge] Context was compacted. Before continuing edits, re-read the original task requirements verbatim and verify ground truth on disk:" : "[workbench-falsification-check] Unit tests pass, but happy-path tests often miss corpus, stateful, leak, or cross-module defects. Before finishing:"
+  ];
+  if (mirror)
+    lines.push(mirror);
+  if (includeManifest && inventory)
+    lines.push(inventory);
+  lines.push(`Action: re-read every clause in the task specification verbatim, then write/run ONE standalone disproving probe ${targetHint} exercising the hardest untried cases (real fixture/corpus files if present, adversarial multi-step/rollback/error reuse, observable resource/timer/listener cleanup, or cross-module parity across untouched sibling files). Fix any discrepancy and re-run tests.`);
+  return {
+    key: `${phase}:${workbenchDir ?? "none"}:${mirror.slice(0, 80)}`,
+    text: lines.join(`
+`)
+  };
+}
+
 // @modulator/src/adapters/pi/pi-hooks.mjs
 var MAX_GUARD_NOTES = 4;
 var EDIT_GUARDS = Object.entries({
@@ -34075,6 +34910,7 @@ var EDIT_GUARDS = Object.entries({
   "acquire-release-guard": (cwd, path, _, next) => buildAcquireReleaseExitNote(cwd, path, next),
   "dimensional-guard": buildDimensionalSeamNote,
   "hoare-shared-guard": (cwd, path, _, next) => buildHoareSharedMutableNote(cwd, path, next),
+  "caller-frame-mutation-guard": buildCallerFrameMutationNote,
   "sink-taint-guard": buildCrossFileSinkTaintNote,
   "gray-async-toctou-guard": buildGrayAsyncToctouNote
 });
@@ -34113,6 +34949,15 @@ function reminderCarriers(entries2) {
     })
   ]);
 }
+function hasWorkbenchManifest(entries2) {
+  return entries2.some((entry3, index) => {
+    if (entry3.type === "compaction") {
+      return index === 0 && entry3.summary?.includes(WORKBENCH_MANIFEST_MARK);
+    }
+    const content = entry3.message?.content ?? entry3.content;
+    return extractTextFromContent(content).includes(WORKBENCH_MANIFEST_MARK);
+  });
+}
 function boundedCallId(id) {
   const value = String(id);
   return value.length > 128 ? sha256Prefixed(value) : value;
@@ -34133,7 +34978,7 @@ function passingTailAfterEdit(command, cwd) {
     if (readShellCommand(text).edits === null)
       return false;
     const target = /^(?:echo|printf|cat)\s[^>]*>>?\s*([./][\w./-]*)$/.exec(text)?.[1];
-    return !target || index > 0 || !isPathOutsideCheckout(resolve26(cwd, target), checkoutRoot(cwd));
+    return !target || index > 0 || !isPathOutsideCheckout(resolve27(cwd, target), checkoutRoot(cwd));
   });
   if (edit < 0)
     return null;
@@ -34299,6 +35144,8 @@ function createPiHookController({
   secondLookRunner = null,
   witness = null,
   specVerifier = null,
+  workbenchDir: explicitWorkbenchDir = null,
+  scratchDir: controllerScratchDir = null,
   disabledRules = [],
   onReviewSkipped = (message) => process.stderr.write(`modulator: ${message}
 `),
@@ -34388,6 +35235,7 @@ function createPiHookController({
   const fisheyeOutlinesSeen = new Set;
   const guardKeysSeen = new Map;
   const packCoveredBanners = new Set;
+  let postCompactionWorkbench = null;
   const rothermelEditedSinceCheck = new Set;
   const rothermelAllEditedSources = new Set;
   const rothermelLastCheckedContent = new Map;
@@ -34400,6 +35248,12 @@ function createPiHookController({
   let hasEditedFile = false;
   const observedFailedTestCommands = new Map;
   const guardOn = (id) => isGuardEnabled(id, { model, disabledRules });
+  const workbenchEnabled = () => role === "build" && adapter.getMode() === "active" && guardOn("workbench-compaction-bridge");
+  function getWorkbenchDir() {
+    if (!workbenchEnabled())
+      return null;
+    return provisionWorkbenchDir(controllerScratchDir, { workbenchDir: explicitWorkbenchDir, cwd: sessionCwd });
+  }
   function addGuardNote(notes, id, build) {
     const seen = guardKeysSeen.get(id) ?? new Set;
     if (seen.size >= MAX_GUARD_NOTES || !guardOn(id))
@@ -34801,6 +35655,7 @@ function createPiHookController({
     storedReads.clear();
     fisheyeOutlinesSeen.clear();
     guardKeysSeen.clear();
+    postCompactionWorkbench = null;
     packCoveredBanners.clear();
     rothermelEditedSinceCheck.clear();
     rothermelAllEditedSources.clear();
@@ -34916,7 +35771,8 @@ function createPiHookController({
     if (!started || !sessionManager?.buildContextEntries)
       return;
     const saved = reminderCarriers(sessionManager.getEntries());
-    const inContext = reminderCarriers(sessionManager.buildContextEntries());
+    const context = sessionManager.buildContextEntries();
+    const inContext = reminderCarriers(context);
     const isLost = (carrier) => saved.has(carrier) && !inContext.has(carrier);
     const lost = engine.getRecords().filter(({ session_id, role: from, opportunity, delivery }) => {
       if (session_id !== sessionId || opportunity.action_type !== "tell" || delivery.prompt_position === "start_prefix" || !["proposed", "delivered"].includes(delivery.status))
@@ -34930,6 +35786,7 @@ function createPiHookController({
     compactedReminders = [...new Set(seqs)];
     adapter.forgetStartRules(sessionId, compactedReminders);
     startedRoles.clear();
+    postCompactionWorkbench = workbenchEnabled() ? { anchored: hasWorkbenchManifest(context) } : null;
   }
   function restore(events, turns) {
     turn = turns;
@@ -35087,14 +35944,22 @@ function createPiHookController({
       return;
     }
     const startSections = adapter.getStartPrefixSections(sessionId);
-    if (Object.keys(startSections).length > 0) {
+    const wbDir = getWorkbenchDir();
+    const combinedSections = {
+      ...startSections,
+      ...wbDir ? {
+        workbench: `A persistent scratch workbench directory is available at \`${wbDir}\` (outside git) for reusable verification scripts, probes, or captured baseline outputs without dirtying git status.`
+      } : {}
+    };
+    if (Object.keys(combinedSections).length > 0) {
       if (!event.systemPromptOptions)
         event.systemPromptOptions = {};
       event.systemPromptOptions.sections = {
         ...event.systemPromptOptions.sections ?? {},
-        ...startSections
+        ...combinedSections
       };
-      settleTells(null);
+      if (Object.keys(startSections).length > 0)
+        settleTells(null);
     }
     const start = await startSwitchedRole(ctx);
     if (!specVerifier?.startOnTurn)
@@ -35496,14 +36361,23 @@ function createPiHookController({
           editedFilesSinceLastVerify.clear();
       }
     }
+    const afterCompaction = role === "build" && currentMode === "active" && !cancelled && postCompactionWorkbench;
+    if (afterCompaction) {
+      postCompactionWorkbench = null;
+      if (!afterCompaction.anchored) {
+        const wbBlock = buildCompactionWorkbenchBlock(getWorkbenchDir());
+        if (wbBlock)
+          allNotes.push(wbBlock);
+      }
+    }
     if (role === "build" && currentMode === "active" && SHELL_TOOLS.has(toolName) && !cancelled && !timedOut) {
       const testRuns = Array.isArray(observations.test_runs) ? observations.test_runs : [];
       const ranTests = (passed) => testRuns.some((tr) => tr.passed === passed && analyzeVerificationCommand(tr.command, { cwd: sessionCwd })?.testRunSegments.some((run) => run.kind === "test_run" && !["lint", "typecheck"].includes(run.scriptName)));
       if (isError && rawText) {
         addGuardNote(allNotes, "ochiai-failing-test-triage", () => ranTests(false) && buildOchiaiFailingTestNote({ cwd: sessionCwd, rawText, passedCaseHistory }));
-      } else if (!isError && allSessionEditedPaths.size > 0) {
+      } else if (!isError && hasEditedFile) {
         addGuardNote(allNotes, "cross-clause-reuse-check", () => {
-          if (!ranTests(true))
+          if (!allSessionEditedPaths.size || !ranTests(true))
             return null;
           const note = buildCrossClauseReuseNote({
             cwd: sessionCwd,
@@ -35513,6 +36387,24 @@ function createPiHookController({
           for (const name of note?.classes ?? [])
             reportedReuseClasses.add(name);
           return note;
+        });
+        addGuardNote(allNotes, "caller-frame-mutation-guard", () => {
+          if (!ranTests(true))
+            return null;
+          return buildUnverifiedCallerReferenceTestNote({
+            cwd: sessionCwd,
+            editedSources: [...allSessionEditedPaths],
+            workbenchDir: getWorkbenchDir()
+          });
+        });
+        addGuardNote(allNotes, "workbench-compaction-bridge", () => {
+          if (!ranTests(true))
+            return null;
+          return buildWorkbenchFalsificationNote({
+            cwd: sessionCwd,
+            workbenchDir: getWorkbenchDir(),
+            includeManifest: !afterCompaction
+          });
         });
       }
       for (const tr of testRuns) {
@@ -35624,7 +36516,7 @@ function createPiHookController({
       }
       const verifiedCommand = shellPassed && (tail ?? shellCommand);
       if (verifiedCommand) {
-        const cls = classifyVerifiedTestsFromCommand(verifiedCommand);
+        const cls = classifyVerifiedTestsFromCommand(verifiedCommand, sessionCwd);
         if (cls.isTestRun) {
           for (const rel of rothermelEditedSinceCheck) {
             const snap = readBoundedCheckoutText(sessionCwd, rel);
@@ -36657,6 +37549,7 @@ Then give your complete verdict again: call modulator_complete_review, or reply 
     attachToPi,
     onSessionStart,
     onSessionCompact,
+    getWorkbenchDir,
     restore,
     onModelSelect,
     onInput,
@@ -37191,6 +38084,14 @@ function updateLinkedRecords(obligation, recordStore, saveRecord, mutator) {
     saveRecord(next);
   }
 }
+function editMismatchKey(rule, event) {
+  if (rule.if_ignored || !event.path)
+    return null;
+  if (rule.when.detector !== "edit_did_not_match" || rule.expect.detector !== "edit_succeeded")
+    return null;
+  const target = gitPath(event);
+  return target ? `${rule.id} ${target}` : null;
+}
 function armOrResetObligation({
   session,
   obligationsMap,
@@ -37208,7 +38109,7 @@ function armOrResetObligation({
   if (!rule.expect)
     return null;
   const excerptSha = event.observations?.file_excerpts?.find((file) => file.path === event.path)?.content_sha256;
-  const key = detectorOrigin?.check ? `${rule.id} ${detectorOrigin.check}` : rule.id;
+  const key = detectorOrigin?.check ? `${rule.id} ${detectorOrigin.check}` : editMismatchKey(rule, event) ?? rule.id;
   const prev = obligationsMap.get(key);
   if (prev) {
     for (const oldRev of [prev.origin.diff_sha256, prev.origin.revision_sha256]) {
@@ -37223,11 +38124,10 @@ function armOrResetObligation({
     }
     if (!prev.cleared) {
       updateLinkedRecords(prev, recordStore, saveRecord, (rec) => {
-        const interrupted = hasInterruptingReason(rec.trace);
-        if (!interrupted && prev.deadlineTurn !== null && event.turn > prev.deadlineTurn) {
-          rec.response.status = "miss";
-        } else if (rec.response.status !== "unknown") {
-          rec.response.status = "incomplete";
+        if (rec.response.status !== "unknown") {
+          const expired = prev.deadlineTurn !== null && event.turn > prev.deadlineTurn;
+          const missed = expired || prev.sawNeedsFix && !prev.sawUnmeasured;
+          rec.response.status = missed && !hasInterruptingReason(rec.trace) ? "miss" : "incomplete";
         }
         rec.response.cleared_finish_gate = false;
         rec.response.detail = `Superseded by newer matching trigger at turn ${event.turn} (seq ${event.seq}).`;
@@ -37270,6 +38170,7 @@ function armOrResetObligation({
     cleared: false,
     clearedAtTurn: null,
     clearedStatus: null,
+    sawNeedsFix: false,
     sawUnknown: false,
     sawUnmeasured: false
   };
@@ -37511,6 +38412,8 @@ function evaluateObligationsForEvent({
       continue;
     }
     if (outcome.unknown) {
+      if (obl.sawNeedsFix && event.role === "build" && !event.review_result && event.finish_kind !== "review_verdict")
+        continue;
       obl.sawUnknown = true;
       updateLinkedRecords(obl, recordStore, saveRecord, (rec) => {
         rec.response.status = "unknown";
@@ -37533,6 +38436,9 @@ function evaluateObligationsForEvent({
           rec.response.detail = outcome.detail;
       });
       continue;
+    }
+    if (Object.hasOwn(rule.do, "review") && expect.detector === "findings_resolved" && event.review_result?.verdict === "needs-fix") {
+      obl.sawNeedsFix = true;
     }
     if (obl.deadlineTurn !== null && event.turn > obl.deadlineTurn) {
       updateLinkedRecords(obl, recordStore, saveRecord, (rec) => {
@@ -38533,11 +39439,25 @@ function createEngine({
       consumers: start.map((rec) => rec.opportunity.rule_id)
     };
   }
-  function shouldArmExpectation(actionType, status, reason) {
+  function shouldArmExpectation(rule, status, reason, obligations, event) {
     if (status === "selected")
       return true;
-    if (actionType === "review")
+    if (Object.hasOwn(rule.do, "review"))
       return false;
+    if (reason === "session_limit" && rule.limit?.per_session === 1 && !rule.if_ignored && rule.when.detector === "calls_made" && rule.expect.detector === "read_outside_diff")
+      return false;
+    if (reason === "session_limit" && rule.limit?.per_session === 1 && !rule.if_ignored && Object.hasOwn(rule.do, "refuse") && rule.when.detector === "blocking_findings_over" && rule.expect.detector === "findings_reassessed")
+      return false;
+    const editKey = editMismatchKey(rule, event);
+    const open = obligations.get(editKey ?? rule.id);
+    if ((reason === "cooldown" || reason === "session_limit") && !rule.if_ignored && open?.cleared === false) {
+      if (rule.when.detector === "single_call_streak" && rule.expect.detector === "batched_turn")
+        return false;
+      if (rule.when.detector === "shell_rewrote_source" && rule.expect.detector === "native_edit")
+        return false;
+      if (reason === "cooldown" && editKey)
+        return false;
+    }
     if (reason === "facts_unavailable")
       return true;
     return conflictResolution.message_cap_exempts_obligation_arming !== false && ARMABLE_SUPPRESSION_REASONS.has(reason);
@@ -38766,7 +39686,7 @@ function createEngine({
       }
       const recordId = boundedId2("obs", event.session_id, ++observerRecordCounter);
       let armedObligation = null;
-      if (rule.expect && shouldArmExpectation(info.action_type, decisionStatus, suppressionReason)) {
+      if (rule.expect && shouldArmExpectation(rule, decisionStatus, suppressionReason, session.observerObligations, event)) {
         armedObligation = armOrResetObligation({
           session,
           obligationsMap: session.observerObligations,
@@ -39030,9 +39950,9 @@ function createEngine({
             detectorFacts: trig.detectorFacts
           });
         }
-        const resolve27 = event.type === "start" ? resolveStartCandidates : resolveToolResultCandidates;
+        const resolve28 = event.type === "start" ? resolveStartCandidates : resolveToolResultCandidates;
         if (candidates.length)
-          resolvedOutcomes.push(...resolve27({ candidates, session, event, budgets, conflictResolution }));
+          resolvedOutcomes.push(...resolve28({ candidates, session, event, budgets, conflictResolution }));
       }
       const proposedActions = [];
       const emittedRecords = [];
@@ -39056,7 +39976,7 @@ function createEngine({
         let obligation = cand.obligation ?? null;
         if (obligation) {
           linkRecordToObligation(obligation, recordId);
-        } else if (rule.expect && shouldArmExpectation(cand.action_type, item.status, item.suppression_reason)) {
+        } else if (rule.expect && shouldArmExpectation(rule, item.status, item.suppression_reason, session.obligations, event)) {
           obligation = armOrResetObligation({
             session,
             obligationsMap: session.obligations,
@@ -41770,6 +42690,7 @@ async function startModulator({
   stacks: stacks2,
   stateDir,
   scratchDir,
+  workbenchDir = null,
   model,
   sessionId,
   reviewDepth,
@@ -41899,6 +42820,8 @@ async function startModulator({
     },
     observeElixir: resolution.activeRules.some(({ rule }) => rule.when?.detector === "elixir_source_edited" || rule.expect?.detector === "elixir_compile_or_test_passed_for_head"),
     fileRules: fileCheckRules(resolution.activeRules),
+    scratchDir,
+    workbenchDir,
     observeTypeScript: resolution.activeRules.some(({ rule }) => ["ts_source_edited", "node_esm_ts_import_error"].includes(rule.when?.detector) || ["ts_typecheck_passed_for_head", "esm_import_fixed_cleanly"].includes(rule.expect?.detector))
   });
   await controller.onSessionStart({ session_id: sessionId, role, mode, model, review_depth: reviewDepth }, { cwd });
@@ -41937,7 +42860,9 @@ async function startModulator({
 }
 
 // @modulator/src/harness/compaction.mjs
-import { execFileSync as execFileSync7 } from "node:child_process";
+import { execFileSync as execFileSync12 } from "node:child_process";
+import { readFileSync as readFileSync39 } from "node:fs";
+import { join as join44 } from "node:path";
 var CHARS_PER_TOKEN = 3;
 var ASSUMED_WINDOW = 128000;
 var START_AT = 0.8;
@@ -41997,9 +42922,46 @@ function compactAt(window, tokensAfterLast = 0) {
 function isTooLong(error) {
   return !/rate limit|too many requests|per minute/i.test(error) && /context.{0,20}(length|window|size)|(prompt|input|request|body).{0,30}too (long|large)|maximum (prompt|input|allowed)|too many tokens|token limit|request_too_large|reduce the length|exceeds the limit of \d|\b413\b/i.test(error);
 }
+var CHANGED_HUNK_MAX_CHARS = 2600;
 var HUNK_MARK = "[harness] Worktree diff hunks & untracked module contracts:";
+var RE_EXPORT_DECL = /^export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let)\s+([A-Za-z_$][\w$]*)/;
+function extractUntouchedExports(fileContent, diffForFile) {
+  const allExports = [];
+  for (const line of String(fileContent || "").split(/\r?\n/)) {
+    const m = RE_EXPORT_DECL.exec(line.trim());
+    if (m)
+      allExports.push(m[1]);
+  }
+  if (allExports.length <= 1)
+    return [];
+  return allExports.filter((sym) => !new RegExp(`\\b${sym}\\b`).test(diffForFile));
+}
+function summarizeUntrackedModule(rawContent, maxLines = 14) {
+  const lines = String(rawContent || "").split(/\r?\n/);
+  const kept = [];
+  let inReturnObj = false;
+  for (const raw of lines) {
+    const t = raw.trim();
+    if (!t || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*"))
+      continue;
+    if (/^export\s+/.test(t)) {
+      kept.push(`  ${t.slice(0, 120)}`);
+    } else if (/^return\s*\{/.test(t)) {
+      kept.push(`    ${t.slice(0, 120)}`);
+      if (!t.includes("}"))
+        inReturnObj = true;
+    } else if (inReturnObj) {
+      kept.push(`      ${t.slice(0, 120)}`);
+      if (t.includes("}"))
+        inReturnObj = false;
+    }
+    if (kept.length >= maxLines)
+      break;
+  }
+  return kept;
+}
 function changedFiles(cwd, base = "HEAD") {
-  const git = (...args) => execFileSync7("git", args, {
+  const git = (...args) => execFileSync12("git", args, {
     cwd,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
@@ -42013,6 +42975,86 @@ function changedFiles(cwd, base = "HEAD") {
 `);
   } catch {
     return null;
+  }
+}
+function worktreeHunks(cwd, base = "HEAD", { maxChars = CHANGED_HUNK_MAX_CHARS } = {}) {
+  const gitRaw = (...args) => execFileSync12("git", args, {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  try {
+    const sections = [HUNK_MARK];
+    let used = HUNK_MARK.length;
+    const rawDiff = gitRaw("diff", "-U1", "--no-color", base).trim();
+    if (rawDiff && used < maxChars - 100) {
+      const chunksByFile = rawDiff.split(/^diff --git /m).filter(Boolean);
+      const renderedChunks = [];
+      for (const chunk of chunksByFile) {
+        const lines = chunk.trimEnd().split(`
+`);
+        const header2 = lines[0] || "";
+        const pathMatch = /^a\/(.+?)\s+b\/(.+)$/.exec(header2);
+        const relPath = pathMatch ? pathMatch[2] : "";
+        const bodyLines = lines.slice(1).filter((l) => !l.startsWith("index ") && !l.startsWith("--- ") && !l.startsWith("+++ "));
+        let rendered = `diff --git ${header2}
+${bodyLines.join(`
+`)}`;
+        if (relPath) {
+          try {
+            const fullCurrent = readFileSync39(join44(cwd, relPath), "utf8");
+            const untouched = extractUntouchedExports(fullCurrent, bodyLines.join(`
+`));
+            if (untouched.length > 0) {
+              rendered += `
+  [untouched exports in ${relPath}: ${untouched.join(", ")}]`;
+            }
+          } catch {}
+        }
+        renderedChunks.push(rendered);
+      }
+      const hunkSection = `
+${renderedChunks.join(`
+`)}`;
+      const budget = Math.max(0, Math.floor((maxChars - used) * 0.65));
+      if (budget > 90) {
+        const clipped = hunkSection.length <= budget ? hunkSection : `${hunkSection.slice(0, budget - 24)}
+... [hunks truncated]`;
+        sections.push(clipped);
+        used += clipped.length;
+      }
+    }
+    const added = gitRaw("ls-files", "--others", "--exclude-standard", "--full-name", ":/").split(`
+`).map((s) => s.trim()).filter(Boolean);
+    if (added.length > 0 && used < maxChars - 80) {
+      const uEntries = [];
+      for (const rel of added.slice(0, 6)) {
+        try {
+          const raw = readFileSync39(join44(cwd, rel), "utf8");
+          if (raw.includes("\x00"))
+            continue;
+          const sigs = summarizeUntrackedModule(raw, 14);
+          if (sigs.length > 0) {
+            uEntries.push(`${rel} (new exports & return shape):
+${sigs.join(`
+`)}`);
+          }
+        } catch {}
+      }
+      if (uEntries.length > 0) {
+        const uSection = `
+Untracked (new) module contracts:
+${uEntries.join(`
+`)}`;
+        const room = maxChars - used;
+        const clipped = uSection.length <= room ? uSection : `${uSection.slice(0, Math.max(0, room - 18))}...`;
+        sections.push(clipped);
+      }
+    }
+    return sections.length > 1 ? sections.join("").slice(0, maxChars) : "";
+  } catch {
+    return "";
   }
 }
 var tail = (text, length) => text.slice(-length).toWellFormed();
@@ -42042,7 +43084,7 @@ function stepsOf(messages, reminders) {
     if (message.role === "toolResult" || reminders?.has(message))
       return [];
     if (isRecord(message))
-      return blocksOf(message).slice(1, -1).filter((block) => !ledgerEntries.has(block) && !block.text?.startsWith(HUNK_MARK)).map(({ text }) => text);
+      return blocksOf(message).slice(1, -1).filter((block) => !ledgerEntries.has(block) && !block.text?.startsWith(HUNK_MARK) && !block.text?.startsWith(WORKBENCH_MANIFEST_MARK)).map(({ text }) => text);
     return blocksOf(message).flatMap((block) => {
       if (block.type === "thinking") {
         const thought = block.thinking.trim();
@@ -42236,7 +43278,7 @@ ${kept.join(`
   }
   return { slices, attempts };
 }
-function compact(messages, { window, role = "build", note = "", changed = null, reminders, hunks = "" }) {
+function compact(messages, { window, role = "build", note = "", changed = null, reminders, hunks = "", workbench = "" }) {
   const chars = (window || ASSUMED_WINDOW) * CHARS_PER_TOKEN;
   const replies = messages.flatMap(({ role: from }, index) => from === "assistant" ? [index] : []);
   if (!replies.length)
@@ -42269,7 +43311,8 @@ ${changed}` : "Git shows no change since the starting commit.")
 `);
   const end = `[harness] The latest steps follow in full. Carry on with the work in progress, and do not start again. If the task refers to other documents, read them again when you need them. ${TEXT[role].end}`;
   const hunkBlock = typeof hunks === "string" && hunks.trim() ? [hunks.trim()] : [];
-  const record = { role: "user", content: [header2, ...steps, ...hunkBlock, end].map((text) => ({ type: "text", text })), timestamp: Date.now() };
+  const workbenchBlock = typeof workbench === "string" && workbench.trim() ? [workbench.trim()] : [];
+  const record = { role: "user", content: [header2, ...steps, ...hunkBlock, ...workbenchBlock, end].map((text) => ({ type: "text", text })), timestamp: Date.now() };
   const block = ledger && record.content.find((b) => b.text === ledger);
   if (block)
     ledgerEntries.set(block, entries2);
@@ -42680,6 +43723,7 @@ function checkRequest(request) {
 var session = null;
 var role = null;
 var sessionId = null;
+var savedWorkbenchDir = null;
 var finishing = null;
 var askForReview = null;
 var answerReview = null;
@@ -42690,13 +43734,14 @@ var reminder = null;
 var signal = () => new AbortController().signal;
 async function start({ saved, tools: tools2, disabledRules: optionDisabledRules = [], ...options }) {
   ({ role, sessionId } = options);
+  savedWorkbenchDir = options.workbenchDir ?? null;
   const envDisabledRules = (process.env.MODULATOR_DISABLE_RULES ?? "").split(",").map((id) => id.trim()).filter(Boolean);
   const disabledRules = [...new Set([...envDisabledRules, ...optionDisabledRules])];
   session = await startModulator({
     mode: "active",
     fileTools: true,
-    reviewRunner: ({ reviewBrief }) => new Promise((resolve27) => {
-      answerReview = resolve27;
+    reviewRunner: ({ reviewBrief }) => new Promise((resolve28) => {
+      answerReview = resolve28;
       askForReview({ review: { brief: reviewBrief ?? "" } });
     }),
     createReviewWorkspace: ({ cwd }) => {
@@ -42750,8 +43795,8 @@ async function toolResult(event) {
 }
 async function finish({ report, requirements }) {
   const { brief, rejections } = splitReport(report);
-  const review = new Promise((resolve27) => {
-    askForReview = resolve27;
+  const review = new Promise((resolve28) => {
+    askForReview = resolve28;
   });
   finishing = session.controller.onFinishAttempt({
     finish_kind: "stop",
@@ -42834,12 +43879,22 @@ async function shortenAt({ window, tokens }) {
 async function tooLong(reason) {
   return isTooLong(reason);
 }
-async function shorten({ messages, window, note, cwd, startCommit }) {
+async function shorten({ messages, window, note, cwd, startCommit, workbenchDir = null }) {
   const decisions = messages.flatMap((message) => message.role === "assistant" ? message.content.filter((block) => block.type === "toolCall" && block.name === "request_decision") : []);
   for (const call of decisions)
     call.name = "ask";
   const reminders = new WeakMap(messages.filter((message) => message.reminderCalls).map((message) => [message, { call_ids: message.reminderCalls }]));
-  const result = compact(messages, { window, role, note, reminders, changed: changedFiles(cwd, startCommit) });
+  const wbDir = workbenchDir ?? savedWorkbenchDir;
+  const workbench = role === "build" && wbDir ? buildCompactionWorkbenchBlock(wbDir) : "";
+  const result = compact(messages, {
+    window,
+    role,
+    note,
+    reminders,
+    changed: changedFiles(cwd, startCommit),
+    hunks: worktreeHunks(cwd, startCommit),
+    workbench
+  });
   for (const call of decisions)
     call.name = "request_decision";
   if (!result)

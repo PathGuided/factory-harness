@@ -3,6 +3,22 @@
 {
   const host = globalThis.__host;
 
+  // Compaction inspects files opportunistically, including untracked build outputs.
+  // Limit the number of file reads even when the Git diff lists thousands of paths.
+  globalThis.__shorten = async (shorten, input) => {
+    host.compaction = { remaining: 64, workbench: input.workbenchDir ?? null };
+    try {
+      const result = await shorten(input);
+      // A clipped hunk may end between the two UTF-16 units of one character.
+      for (const block of result?.inserted[0].content ?? []) {
+        if (typeof block.text === 'string') block.text = block.text.toWellFormed();
+      }
+      return result;
+    } finally {
+      delete host.compaction;
+    }
+  };
+
   class Buffer extends Uint8Array {
     static from(value, encoding) {
       const bytes = typeof value !== 'string' ? value

@@ -384,7 +384,10 @@ fn builder_workbench_survives_compaction_and_resume() {
     let requests = provider.requests();
     assert!(text(&requests[0]["messages"][0]).contains(workbench.to_str().unwrap()));
     let record = &requests.last().unwrap()["messages"][2]["content"];
-    assert!(record.as_str().unwrap().contains(r#""baseline""#), "{record}");
+    let record_text = record.as_str().unwrap();
+    assert!(record_text.contains("[harness] Persistent workbench artifacts:"), "{record}");
+    assert!(record_text.contains("baseline") && record_text.contains("measured"), "{record}");
+    assert!(record_text.contains("Post-compaction re-anchor:"), "{record}");
     assert_eq!(project.read("run/workbench/baseline"), "measured\n");
     let (code, result) = project.resume(&provider, &project.clone_checkout("clone"), &["--message", "Read the baseline."]).end();
     assert_eq!(code, 0, "{result}");
@@ -466,6 +469,30 @@ fn a_run_that_the_provider_refuses_as_too_long_is_shortened_and_continues() {
     let (code, result) = run.end();
     assert_eq!(code, 0, "{result}");
     assert!(!provider.last_conversation().contains("FIRSTx"));
+}
+
+// cargo test --test runs compaction_previews_only_small_regular_files_and_clips_unicode
+#[test]
+fn compaction_previews_only_small_regular_files_and_clips_unicode() {
+    // The export preview ends halfway through the emoji at UTF-16 unit 120.
+    let module = format!("{:<119}😀';", "export const greeting = '");
+    let (_root, project, provider) = setup(vec![
+        edit(),
+        bash("ln -s ../outside.js link.js && cp ../large.js artifact.js && cp ../module.js module.js"),
+        print("FIRST"),
+        print("SECOND"),
+        Reply::Error(400, "Maximum context length exceeded", None),
+        Reply::Text("Changed the greeting."),
+    ]);
+    std::fs::write(project.root.join("outside.js"), "export const outside = true;").unwrap();
+    std::fs::write(project.root.join("large.js"), format!("export const large = true;\n{}", " ".repeat(600_000))).unwrap();
+    std::fs::write(project.root.join("module.js"), module).unwrap();
+    let (code, result) = project.run(&provider, &[]).end();
+    assert_eq!(code, 0, "{result}");
+    let requests = provider.requests();
+    let record = text(&requests.last().unwrap()["messages"][2]);
+    assert!(record.contains("export const greeting") && record.contains('�'), "{record}");
+    assert!(!record.contains("export const outside") && !record.contains("export const large"), "{record}");
 }
 
 #[test]
