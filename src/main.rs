@@ -667,7 +667,9 @@ fn assemble(
         "start",
         // The operator approved the rules in the main checkout. The whole work is reviewed there too.
         &json!({
-            "role": if is_witness { "review" } else { "build" }, "reviewDepth": is_witness as u8, "selfReview": part_of.is_none() && saved.self_review, "cwd": workspace.root, "repoPath": part_of.as_ref().unwrap_or(&workspace.root), "stacks": saved.stacks, "scratchDir": scratch,
+            // A missing file can be the defect. Never turn a review into a pass by dropping its findings.
+            "disabledRules": ["fagan-grounded-review"],
+            "role": if is_witness { "review" } else { "build" }, "reviewDepth": is_witness as u8, "selfReview": part_of.is_none() && saved.self_review, "hasSecondLook": saved.second_look_model.is_some(), "cwd": workspace.root, "repoPath": part_of.as_ref().unwrap_or(&workspace.root), "stacks": saved.stacks, "scratchDir": scratch,
             "model": format!("openrouter/{}", saved.model.id), "sessionId": saved.run_id, "tools": names, "saved": state,
         }),
     )?;
