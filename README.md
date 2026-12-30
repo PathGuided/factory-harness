@@ -438,9 +438,16 @@ Rules from your repository's `.modulator/` folder work too. Approve them first w
 | `--subagents <n>` | `0` | Let the agent use up to this many [subagents](#subagents) at once. `resume` keeps the number of the run. |
 | `--parallel <n>` | `4` | How many [steps](#steps) can run at once. `resume` keeps the number of the run. |
 | `--shell-user <uid>:<gid>` | the current user | Run commands and file tools as this user. |
+| `--local-search` | off | Give the builder and reviewer read-only local search on `run` or `resume`. |
 | `--detached` | off | Keep running when stdin closes or `SIGHUP` arrives, and read commands from `<run-dir>/control.jsonl`. |
 
 `resume` keeps the models, providers and stacks of the run, and its `--subagents` unless you give another number. The other limits start again from zero, so `--budget` applies to each process alone. `total_cost_usd` in the result is what the whole run has cost so far.
+
+### Local search
+
+Factory Harness UI supplies absolute paths to trusted Bun and reader installations in `FACTORY_SEARCH_BUN` and `FACTORY_SEARCH_CLI`, a repository alias in `FACTORY_SEARCH_REPO`, and a loopback `PATHGUIDED_SEARCH_URL`, `PATHGUIDED_SEARCH_LOCAL_WORKSPACE` and read-only `PATHGUIDED_SEARCH_TOKEN`. Supply them again on resume. Commands and subagents receive none of these variables.
+
+The model gets paths and index freshness. The harness checks each file against the builder's checkout or the reviewer's copy before reporting line numbers. Changed files and documents outside the checkout are marked unverified. A failed search leaves file tools available. With `--shell-user`, the tool stays disabled because the reader installation is private to the launching user.
 
 ### Exit codes
 

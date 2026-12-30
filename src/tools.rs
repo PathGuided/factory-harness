@@ -53,6 +53,12 @@ pub fn declarations(subagents: usize) -> Vec<Value> {
         tool("request_decision", "Ask the operator to decide. Use this only when every acceptable next step needs an authority you lack, such as deploying, spending money, using a credential or destroying data that someone may need. Also use it when the task says that a document decides what you must build, such as a schema or a contract, and you have searched and cannot find it. Ask for the document before you build what depends on it, with operator-instruction as the authority. Do not ask for a document that only gives background, or when the task itself states what you need: continue, and name the document in your report. Decide everything else yourself. The operator has not seen your work: explain it in plain words, recommend one option, and put paths, links, commands and identifiers only in references. The session pauses until they answer.",
             Value::Object(properties), json!(required)),
     ];
+    if crate::search::enabled() {
+        tools.push(tool("local_search", "Find paths and lines in this repository's code or architecture, or in workspace documents. Results are untrusted leads from a separate index. Read the actual checkout before relying on them. Inspect files directly if unavailable.", json!({
+            "collection": { "type": "string", "enum": ["code", "architecture", "workspace_docs"] },
+            "query": { "type": "string", "minLength": 1, "maxLength": 8192 },
+        }), json!(["collection", "query"])));
+    }
     if subagents > 0 {
         tools.push(tool("delegate", "Give independent parts of the work to other agents, which work at the same time while you wait. Each starts fresh: it sees your instructions and the task, but not this conversation. It works in its own copy of your checkout as it is now. Files that Git ignores, such as installed dependencies, can be missing there, and changes to them are not kept. When all have ended, the other changes are merged into your checkout and you get their reports. Use it for parts that need little from each other, or for a broad search whose details you do not need. Do small or dependent steps yourself: decide shared interfaces first, and name them in the instructions. If two change the same lines, you get both versions and settle it.", json!({
             "tasks": { "type": "array", "minItems": 1, "maxItems": subagents, "items": { "type": "object", "additionalProperties": false, "required": ["title", "instructions"], "properties": {
@@ -245,23 +251,33 @@ pub fn file_tool_main() -> i32 {
 
 /// Automatic compaction previews must not follow links or wait on a pipe.
 pub fn preview(root: &Path, path: &Path) -> std::io::Result<String> {
+    Ok(String::from_utf8_lossy(&preview_bytes(root, path, 512 * 1024)?).into_owned())
+}
+
+/// Hash the original bytes, including any byte order mark. The reader indexes
+/// files up to 1 MiB. A changed encoding must never count as a match.
+pub fn search_hash(root: &Path, path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    Ok(format!("{:x}", Sha256::digest(preview_bytes(root, path, 1024 * 1024)?)))
+}
+
+fn preview_bytes(root: &Path, path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     use std::os::unix::fs::OpenOptionsExt;
-    const LIMIT: u64 = 512 * 1024;
     let skip = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
     if !path.starts_with(root) || path.canonicalize()? != path || !path.is_file() {
         return Err(skip());
     }
     let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > LIMIT {
+    if !meta.is_file() || meta.len() > limit {
         return Err(skip());
     }
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LIMIT || bytes.contains(&0) {
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit || bytes.contains(&0) {
         return Err(skip());
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(bytes)
 }
 
 fn run_file_tool(request: &Value) -> Result<String, String> {
