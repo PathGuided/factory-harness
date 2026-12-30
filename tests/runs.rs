@@ -2341,7 +2341,15 @@ fn a_step_continues_the_conversation_of_the_one_it_needs_that_has_seen_the_most(
     assert_eq!(conversation[4]["content"], "Report of two.");
     let news = task_of(&three);
     assert!(news.contains("Others changed these files since you last saw them:\n\none\n\nThe rest"), "{news}");
-    assert_eq!(three["messages"][0], two["messages"][0].to_string().replace("2-copy", "3-copy").parse::<Value>().unwrap());
+    assert_eq!(
+        three["messages"][0],
+        two["messages"][0]
+            .to_string()
+            .replace("2-copy", "3-copy")
+            .replace("/2/workbench", "/3/workbench")
+            .parse::<Value>()
+            .unwrap()
+    );
     // Each of the last two goes on from the third step, with all that it had seen.
     for title in ["Step 4: four", "Step 5: five"] {
         let request = first(title);

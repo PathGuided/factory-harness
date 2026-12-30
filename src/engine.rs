@@ -227,6 +227,7 @@ fn write(path: String, data: String, flag: String, mode: u32) -> std::io::Result
         "w" => options.create(true).truncate(true),
         "wx" => options.create_new(true),
         "a" => options.create(true).append(true),
+        "ax" => options.create_new(true).append(true),
         _ => return Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
     };
     options.open(path)?.write_all(data.as_bytes())
@@ -478,6 +479,41 @@ mod tests {
         let result = review_after_twenty_minutes(Some(5 * 60_000), false);
         assert_eq!(result["reviewed"], false, "{result}");
         assert!(result["blocked"].as_str().unwrap().contains("time budget"), "{result}");
+    }
+
+    // cargo test --bin factory-harness append_file_sync_shim_appends_without_truncating
+    #[test]
+    fn append_file_sync_shim_appends_without_truncating() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let target = root.join("events.jsonl");
+        let engine = Engine::load(Identity::default(), &root).unwrap();
+        let out: Json = engine.context.with(|ctx| {
+            let script = format!(
+                r#"
+                    import {{ appendFileSync, readFileSync }} from 'node:fs';
+                    const target = {target:?};
+                    appendFileSync(target, 'first\n');
+                    appendFileSync(target, 'second\n', 'utf8');
+                    appendFileSync(target, 'third\n', {{ flag: 'a', mode: 0o600 }});
+                    let axError = null;
+                    try {{ appendFileSync(target, 'nope\n', {{ flag: 'ax' }}); }}
+                    catch (error) {{ axError = error.code; }}
+                    export const report = JSON.stringify({{
+                      content: readFileSync(target, 'utf8'),
+                      axError,
+                    }});
+                "#,
+                target = target.to_string_lossy()
+            );
+            let module = Module::declare(ctx.clone(), "test_append_file_sync", script).unwrap();
+            let (module, done) = module.eval().unwrap();
+            done.finish::<()>().unwrap();
+            let report: String = module.get("report").unwrap();
+            serde_json::from_str(&report).unwrap()
+        });
+        assert_eq!(out["content"], "first\nsecond\nthird\n");
+        assert_eq!(out["axError"], "EEXIST");
     }
 
     // cargo test --bin factory-harness spawn_sync_shim_runs_synchronously
