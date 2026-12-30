@@ -177,6 +177,14 @@ pub struct Session {
     pub report: String,
 }
 
+fn search_prompt() -> &'static str {
+    if crate::search::enabled() {
+        "You can also use local_search to find code, architecture or workspace documents. Verify results in this checkout. If search fails, inspect the files directly."
+    } else {
+        ""
+    }
+}
+
 pub fn system_prompt(cwd: &str, start_text: &str, subagents: bool, is_part: bool, workbench: Option<&Path>) -> String {
     let (who, tools, end, report) = if is_part {
         (
@@ -203,6 +211,7 @@ pub fn system_prompt(cwd: &str, start_text: &str, subagents: bool, is_part: bool
     [
         &format!("You are working alone in {cwd}. {who}"),
         &format!("Your tools are {tools}. {files} Each command starts in a fresh shell in the checkout. Set timeout_s for slow commands, and redirect the output of anything you leave running in the background. Exit codes are reported for you. {CHECK_HINT}"),
+        search_prompt(),
         &format!("A reply without a tool call {end}."),
         report,
         start_text,
@@ -214,6 +223,7 @@ fn review_prompt(cwd: &str, instructions: &str, start_text: &str) -> String {
         &format!("You are working alone in {cwd}. Nobody will answer questions, so decide and continue."),
         &format!("Your tools are bash and read. Use read for files in that directory and bash for anything else. Each command starts in a fresh shell in that directory. Set timeout_s for slow commands, and redirect the output of anything you leave running in the background. Exit codes are reported for you. {CHECK_HINT}"),
         "Files that Git ignores, such as installed dependencies and build output, are not in this copy. Install what you need to run checks, and change nothing outside the copy.",
+        search_prompt(),
         "A reply without a tool call ends the review.",
         instructions,
         start_text,
@@ -721,6 +731,9 @@ impl Session {
             event["cancelled"] = json!(false);
             event["details"] = json!({ "truncation": { "truncated": run.truncated } });
             (run.text, run.exit_code != Some(0))
+        } else if name == "local_search" {
+            let run = self.attend(crate::search::query(self.identity, self.agent.root.clone(), &input)).await?;
+            (run.text, run.is_error)
         } else {
             let run =
                 tools::file_tool(self.identity, &self.agent.root, &self.agent.scratch, None, self.limits.probes.as_deref(), &name, &input);
@@ -1038,7 +1051,7 @@ impl Session {
             .and_then(|()| std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)))
             .map_err(|error| format!("Cannot create {}: {error}", scratch.display()))?;
         let mut tools = tools::declarations(0);
-        tools.retain(|tool| ["bash", "read"].iter().any(|name| tool["function"]["name"] == *name));
+        tools.retain(|tool| ["bash", "read", "local_search"].iter().any(|name| tool["function"]["name"] == *name));
         let engine = Engine::load(self.identity, copy)?;
         let started = engine.call(
             "start",

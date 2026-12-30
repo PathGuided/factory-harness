@@ -2343,12 +2343,7 @@ fn a_step_continues_the_conversation_of_the_one_it_needs_that_has_seen_the_most(
     assert!(news.contains("Others changed these files since you last saw them:\n\none\n\nThe rest"), "{news}");
     assert_eq!(
         three["messages"][0],
-        two["messages"][0]
-            .to_string()
-            .replace("2-copy", "3-copy")
-            .replace("/2/workbench", "/3/workbench")
-            .parse::<Value>()
-            .unwrap()
+        two["messages"][0].to_string().replace("2-copy", "3-copy").replace("/2/workbench", "/3/workbench").parse::<Value>().unwrap()
     );
     // Each of the last two goes on from the third step, with all that it had seen.
     for title in ["Step 4: four", "Step 5: five"] {
@@ -2811,4 +2806,76 @@ fn detached_resume_skips_prior_control_jsonl_lines_and_reads_new_ones() {
     assert_eq!((code, &result["report"]), (0, &json!("Handled the new steer too.")), "{result}");
     let conversation = provider.last_conversation();
     assert!(conversation.contains("[operator] Confirm after resume."), "{conversation}");
+}
+
+// cargo test --test runs local_search_checks_each_copy
+#[test]
+fn local_search_checks_each_copy_and_keeps_reader_access_out_of_commands_and_logs() {
+    use std::os::unix::fs::PermissionsExt;
+    let search = || call("local_search", json!({"collection": "code", "query": "greetings; echo hi"}));
+    let (_root, project, provider) = setup_review(vec![
+        search(),
+        bash("if env | grep -Eq '^(PATHGUIDED_SEARCH_|FACTORY_SEARCH_)'; then echo leaked; else echo isolated; fi"),
+        edit(),
+        Reply::Text("Changed the greeting."),
+        search(),
+        bash("echo hello > greeting.txt"),
+        search(),
+        call("local_search", json!({"collection": "architecture", "query": "offline"})),
+        verdict(&[]),
+    ]);
+    let bun = project.root.join("bun");
+    let cli = project.root.join("cli.mjs");
+    std::fs::write(&cli, "").unwrap();
+    std::fs::write(&bun, r#"#!/bin/sh
+set -e
+test -z "$OPENROUTER_API_KEY$HTTPS_PROXY$FACTORY_SEARCH_REPO"
+test "$PATHGUIDED_SEARCH_TOKEN" = private-reader-value
+test "$PATHGUIDED_SEARCH_URL" = http://127.0.0.1:4321
+test "$PATHGUIDED_SEARCH_LOCAL_WORKSPACE" = aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+test "$1 $2 $3 $4" = "--no-install --no-env-file --config=/dev/null $PWD/cli.mjs"
+shift 4
+if [ "$1" = document_search ]; then
+    echo "$PATHGUIDED_SEARCH_TOKEN" >&2
+    exit 1
+fi
+test "$#" = 7
+test "$*" = "code_search --workspace local --repo-id fixture --query greetings; echo hi"
+echo '{"status":"ok","workspace_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","served_mode":"bm25","freshness":"stale","hits":[
+  {"corpus_id":"code~fixture~main","path":"greeting.txt","start_line":1,"end_line":1,"snippet":"untrusted-content","content_hash":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"},
+  {"corpus_id":"code~fixture~main","path":"../spec.md"}
+]}'
+"#).unwrap();
+    std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let args = ["run", "../spec.md", "--model", "example/model", "--run-dir", "../run", "--local-search"];
+    let mut command = project.command(&provider, &project.checkout(), &args);
+    command
+        .env("FACTORY_SEARCH_BUN", bun)
+        .env("FACTORY_SEARCH_CLI", cli)
+        .env("FACTORY_SEARCH_REPO", "fixture")
+        .env("PATHGUIDED_SEARCH_LOCAL_WORKSPACE", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        .env("PATHGUIDED_SEARCH_TOKEN", "private-reader-value")
+        .env("PATHGUIDED_SEARCH_URL", "http://127.0.0.1:4321")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9");
+    let (code, result) = Run::spawn(command).end();
+    assert_eq!((code, &result["reviewed"]), (0, &json!(true)), "{result}");
+    let requests = provider.requests();
+    for index in [0, 4] {
+        assert!(requests[index]["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "local_search"));
+    }
+    let last = |index: usize| {
+        text(requests[index]["messages"].as_array().unwrap().iter().rev().find(|message| message["role"] == "tool").unwrap())
+    };
+    let verified = json!({
+        "served_mode": "bm25", "freshness": "stale",
+        "hits": [{"path": "greeting.txt", "checkout": "verified", "start_line": 1, "end_line": 1}]
+    });
+    assert_eq!(serde_json::from_str::<Value>(last(1).lines().next().unwrap()).unwrap(), verified);
+    assert!(last(2).contains("isolated"), "{}", last(2));
+    assert!(last(5).contains("changed_or_unavailable") && !last(5).contains("start_line"), "{}", last(5));
+    assert_eq!(serde_json::from_str::<Value>(last(7).lines().next().unwrap()).unwrap(), verified);
+    assert!(last(8).contains("Local search is unavailable"), "{}", last(8));
+    for output in [json!(requests).to_string(), project.read("run/events.jsonl")] {
+        assert!(!output.contains("untrusted-content") && !output.contains("private-reader-value"));
+    }
 }

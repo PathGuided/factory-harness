@@ -8,6 +8,7 @@ mod log;
 mod openrouter;
 mod process;
 mod saved;
+mod search;
 mod second_look;
 mod session;
 mod steps;
@@ -167,6 +168,9 @@ struct Options {
     /// Keep running when stdin closes or SIGHUP arrives, and read commands from <run-dir>/control.jsonl
     #[arg(long)]
     detached: bool,
+    /// Use the launcher's read-only local search service (disabled with --shell-user)
+    #[arg(long)]
+    local_search: bool,
 }
 
 pub struct Signals {
@@ -210,6 +214,17 @@ impl Signals {
 /// A line for a person. Stderr can be closed, which must not stop a run.
 pub fn note(text: &str) {
     let _ = writeln!(std::io::stderr(), "factory-harness: {text}");
+}
+
+// The UI installs its reader privately for the launching user. Never relax
+// those permissions or run the reader as root on behalf of a separate user.
+fn local_search_allowed(task: &Task) -> bool {
+    let options = match task {
+        Task::Run { options, .. } => options.as_ref(),
+        Task::Resume { options, .. } => options,
+        _ => return false,
+    };
+    options.local_search && options.part_of.is_none() && options.shell_user.is_none()
 }
 
 fn main() {
@@ -258,6 +273,7 @@ fn main() {
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0)
     };
+    search::init(local_search_allowed(&task));
     process::serve_as_init();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("an async runtime");
     let result = runtime.block_on(async {
@@ -777,4 +793,15 @@ fn assemble(
         killed: vec![],
         report: String::new(),
     })
+}
+
+// cargo test --bin factory-harness local_search_stays_private
+#[test]
+fn local_search_stays_private_when_commands_run_as_another_user() {
+    for mut args in [vec!["harness", "run", "spec.md", "--model", "example/model"], vec!["harness", "resume", "saved"]] {
+        args.push("--local-search");
+        assert!(local_search_allowed(&Cli::parse_from(&args).command));
+        args.extend(["--shell-user", "1000:1000"]);
+        assert!(!local_search_allowed(&Cli::parse_from(&args).command));
+    }
 }
