@@ -78,7 +78,12 @@ export const mkdirSync = (path, options = {}) => {
   check(host.mkdir(pathOf(path), options.recursive === true, options.mode ?? 0o777), path);
 };
 export const writeFileSync = (path, data, options = {}) => {
-  check(host.write(pathOf(path), String(data), options.flag ?? 'w', options.mode ?? 0o666), path);
+  const opts = typeof options === 'string' ? { encoding: options } : (options ?? {});
+  check(host.write(pathOf(path), String(data), opts.flag ?? 'w', opts.mode ?? 0o666), path);
+};
+export const appendFileSync = (path, data, options = {}) => {
+  const opts = typeof options === 'string' ? { encoding: options } : (options ?? {});
+  check(host.write(pathOf(path), String(data), opts.flag ?? 'a', opts.mode ?? 0o666), path);
 };
 export const renameSync = (from, to) => { check(host.rename(pathOf(from), pathOf(to)), from); };
 export const unlinkSync = path => { check(host.remove(pathOf(path), false), path); };
