@@ -127,6 +127,8 @@ enum Task {
     InShell {
         #[arg(long)]
         shell_user: Option<String>,
+        #[arg(long)]
+        sandbox_profile: Option<PathBuf>,
         #[arg(last = true)]
         args: Vec<std::ffi::OsString>,
     },
@@ -165,6 +167,9 @@ struct Options {
     /// Run commands and file tools as <uid>:<gid>. Needs root
     #[arg(long)]
     shell_user: Option<String>,
+    /// Wrap commands and file tools in a macOS Seatbelt (.sb) sandbox profile
+    #[arg(long)]
+    sandbox_profile: Option<PathBuf>,
     /// Keep running when stdin closes or SIGHUP arrives, and read commands from <run-dir>/control.jsonl
     #[arg(long)]
     detached: bool,
@@ -240,10 +245,10 @@ fn main() {
         note(&layer::enter(checkout, git_objects, upper, args));
         std::process::exit(1);
     }
-    if let Task::InShell { shell_user, args } = &task {
-        note(&match shell_user.as_deref().map(Identity::parse).transpose() {
+    if let Task::InShell { shell_user, sandbox_profile, args } = &task {
+        note(&match build_identity(shell_user.as_deref(), sandbox_profile.as_deref()) {
             Ok(identity) => {
-                let mut bash = identity.unwrap_or_default().command_in_group("bash");
+                let mut bash = identity.command_in_group("bash");
                 std::os::unix::process::CommandExt::exec(bash.args(args)).to_string()
             }
             Err(problem) => problem,
@@ -352,8 +357,20 @@ fn limits(options: &Options) -> Result<(Limits, Identity), String> {
         probes: options.probes.clone(),
         decision_wait,
     };
-    let identity = options.shell_user.as_deref().map(Identity::parse).transpose().map_err(|error| format!("--shell-user: {error}."))?;
-    Ok((limits, identity.unwrap_or_default()))
+    let identity = build_identity(options.shell_user.as_deref(), options.sandbox_profile.as_deref())?;
+    Ok((limits, identity))
+}
+
+fn build_identity(shell_user: Option<&str>, sandbox_profile: Option<&Path>) -> Result<Identity, String> {
+    let identity = shell_user
+        .map(Identity::parse)
+        .transpose()
+        .map_err(|error| format!("--shell-user: {error}."))?
+        .unwrap_or_default();
+    match sandbox_profile {
+        Some(path) => identity.with_sandbox_profile(path).map_err(|error| format!("--sandbox-profile: {error}.")),
+        None => Ok(identity),
+    }
 }
 
 struct Models {
@@ -449,7 +466,7 @@ async fn start(
     let text = |error: std::io::Error| format!("Cannot use {}: {error}", run_dir.display());
     // A separate shell user needs search permission through newly created parents.
     // Leave existing operator directories alone.
-    let mode = if identity.0.is_some() { 0o711 } else { 0o700 };
+    let mode = if identity.user.is_some() { 0o711 } else { 0o700 };
     std::fs::DirBuilder::new().recursive(true).mode(mode).create(&run_dir).map_err(text)?;
     let run_dir = run_dir.canonicalize().map_err(text)?;
     if run_dir.starts_with(&workspace.root) {
@@ -640,7 +657,7 @@ fn builder_workbench(run_dir: &Path, identity: Identity) -> Result<Option<PathBu
     if path.is_symlink() {
         return Err(format!("{} must be a directory, not a symlink.", path.display()));
     }
-    if let Some((uid, gid)) = identity.0 {
+    if let Some((uid, gid)) = identity.user {
         let mut test = identity.command("test");
         test.arg("-x").arg(run_dir);
         if !process::run(test, None, Duration::from_secs(60)).is_ok_and(|run| run.code == 0) {
@@ -669,7 +686,7 @@ fn assemble(
 ) -> Result<Session, String> {
     let scratch = run_dir.join("scratch");
     std::fs::create_dir_all(&scratch).map_err(|error| format!("Cannot create {}: {error}", scratch.display()))?;
-    if identity.0.is_some() {
+    if identity.user.is_some() {
         for (path, mode) in [(&run_dir, 0o711), (&scratch, 0o755)] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| error.to_string())?;
         }

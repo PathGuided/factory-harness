@@ -282,7 +282,11 @@ impl Session {
     }
 
     pub fn shell_user_arg(&self) -> Option<String> {
-        self.identity.0.map(|(uid, gid)| format!("--shell-user={uid}:{gid}"))
+        self.identity.user.map(|(uid, gid)| format!("--shell-user={uid}:{gid}"))
+    }
+
+    pub fn sandbox_profile_args(&self) -> Vec<std::ffi::OsString> {
+        self.identity.sandbox_profile_args()
     }
 
     /// Make a layer or a copy at `path`.
@@ -311,6 +315,7 @@ impl Session {
         command.args(self.stacks.iter().flat_map(|stack| ["--stack", stack]));
         command.arg(format!("--budget={}", order.budget));
         command.args(self.shell_user_arg());
+        command.args(self.sandbox_profile_args());
         if let Some(probes) = order.probes {
             command.arg("--probes").arg(probes);
         }
@@ -418,7 +423,7 @@ impl Session {
     /// Where copies of the checkout go. The run folder can be out of reach for the shell user,
     /// so for them it is a folder that only the harness can change.
     pub fn place_for_copies(&self) -> Result<Option<tempfile::TempDir>, String> {
-        if self.identity.0.is_none() {
+        if self.identity.user.is_none() {
             return Ok(None);
         }
         let dir = tempfile::tempdir_in("/tmp").map_err(|error| error.to_string())?;

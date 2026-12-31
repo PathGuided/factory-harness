@@ -239,7 +239,7 @@ impl Workspace {
             git add --intent-to-add --all --force"#;
         let failed = |problem: String| format!("Cannot copy the work: {problem}");
         std::fs::DirBuilder::new().mode(0o700).create(path).map_err(|error| failed(error.to_string()))?;
-        if let Some((uid, gid)) = self.identity.0 {
+        if let Some((uid, gid)) = self.identity.user {
             std::os::unix::fs::chown(path, Some(uid), Some(gid)).map_err(|error| failed(error.to_string()))?;
         }
         let mut command = self.identity.command("sh");
@@ -733,7 +733,7 @@ mod tests {
         run("for file in src/deep/export.mjs src/menu.a+b.ts src/list/index.ts app/shop/prices.py app/cart.ex app/stock/__init__.py .gitignore Makefile test/edited.test.js; do echo new > $file; done
             echo new > src/payment.js; echo new > src/refund.v2.js; mkdir src/more; echo new > src/more/unused.js
             rm test/deleted.test.js; echo \"import x from './export'\" > test/added.test.js");
-        let workspace = Workspace::open(root.path(), Identity(None), "id").unwrap();
+        let workspace = Workspace::open(root.path(), Identity::default(), "id").unwrap();
         let start = workspace.head().unwrap();
         let tree = workspace.working_tree().unwrap();
         let (mut found, deleted) = workspace.tests_around(&start, &tree).await.unwrap();

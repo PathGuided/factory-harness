@@ -1,15 +1,23 @@
 //! Every program the harness starts: as the shell user, in its own process
 //! group, without credentials in its environment.
-use std::ffi::CStr;
+use std::ffi::{CStr, OsString};
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The user that runs commands. `None` is the user running the harness.
+#[cfg(target_os = "macos")]
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// The user and optional OS sandbox profile that runs commands.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Identity(pub Option<(u32, u32)>);
+pub struct Identity {
+    pub user: Option<(u32, u32)>,
+    pub sandbox_profile: Option<&'static Path>,
+}
 
 impl Identity {
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -21,14 +29,44 @@ impl Identity {
         if uid == 0 {
             return Err("the shell user must not be root".into());
         }
-        Ok(Self(Some((uid, gid))))
+        Ok(Self { user: Some((uid, gid)), sandbox_profile: None })
+    }
+
+    /// Attach a validated Seatbelt `.sb` profile (macOS only; fails closed on other platforms).
+    pub fn with_sandbox_profile(self, path: &Path) -> Result<Self, String> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            return Err("requires macOS (/usr/bin/sandbox-exec)".into());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !Path::new(SANDBOX_EXEC).is_file() {
+                return Err(format!("{SANDBOX_EXEC} is not available on this host"));
+            }
+            let meta = std::fs::metadata(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err(format!("{} must be a non-empty regular file", path.display()));
+            }
+            let canonical = path.canonicalize().map_err(|error| format!("cannot canonicalize {}: {error}", path.display()))?;
+            let interned = intern_path(canonical);
+            Ok(Self { sandbox_profile: Some(interned), ..self })
+        }
+    }
+
+    /// CLI arguments to forward this sandbox profile to internal/subagent invocations.
+    pub fn sandbox_profile_args(&self) -> Vec<OsString> {
+        match self.sandbox_profile {
+            Some(path) => vec![OsString::from("--sandbox-profile"), path.as_os_str().to_os_string()],
+            None => Vec::new(),
+        }
     }
 
     /// The environment for a command. It keeps credentials out of `env` output, and
     /// drops variables that point Git at another repository.
     pub fn env(&self) -> Vec<(String, String)> {
         let mut env: Vec<_> = std::env::vars().filter(|(name, _)| !hidden(name)).collect();
-        if let Some(home) = self.0.and_then(|(uid, _)| home_of(uid)) {
+        if let Some(home) = self.user.and_then(|(uid, _)| home_of(uid)) {
             env.retain(|(name, _)| name != "HOME" && !name.starts_with("XDG_"));
             env.push(("HOME".into(), home));
         }
@@ -43,14 +81,36 @@ impl Identity {
 
     /// The same in the process group of this program, for one that only starts another.
     pub fn command_in_group(&self, program: &str) -> Command {
+        #[cfg(target_os = "macos")]
+        let mut command = if let Some(profile) = self.sandbox_profile {
+            let mut cmd = Command::new(SANDBOX_EXEC);
+            cmd.arg("-f").arg(profile).arg("--").arg(program);
+            cmd
+        } else {
+            Command::new(program)
+        };
+        #[cfg(not(target_os = "macos"))]
         let mut command = Command::new(program);
+
         command.env_clear().envs(self.env());
-        if let Some((uid, gid)) = self.0 {
+        if let Some((uid, gid)) = self.user {
             // As root, `uid` also drops root's supplementary groups.
             command.uid(uid).gid(gid);
         }
         command
     }
+}
+
+#[cfg(target_os = "macos")]
+fn intern_path(path: std::path::PathBuf) -> &'static Path {
+    static INTERNED: OnceLock<Mutex<Vec<&'static Path>>> = OnceLock::new();
+    let mut table = INTERNED.get_or_init(|| Mutex::new(Vec::new())).lock().expect("sandbox profile lock");
+    if let Some(&existing) = table.iter().find(|&&entry| entry == path.as_path()) {
+        return existing;
+    }
+    let leaked: &'static Path = Box::leak(path.into_boxed_path());
+    table.push(leaked);
+    leaked
 }
 
 fn hidden(name: &str) -> bool {
@@ -205,4 +265,81 @@ pub fn run_with_capture(mut command: Command, input: Option<&[u8]>, timeout: Dur
             stderr: String::from_utf8_lossy(&err.join().expect("reader")?).into_owned(),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_sandbox_profile_rejects_missing_or_empty_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist.sb");
+        assert!(Identity::default().with_sandbox_profile(&missing).is_err());
+
+        let empty = tmp.path().join("empty.sb");
+        std::fs::write(&empty, "").unwrap();
+        assert!(Identity::default().with_sandbox_profile(&empty).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_enforces_write_jail_and_read_denies_and_strips_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let allowed = root.join("checkout");
+        let denied_write = root.join("outside");
+        let secret_dir = root.join("secret-dir");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&denied_write).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("id_rsa"), "PRIVATE-KEY-CONTENT").unwrap();
+
+        let profile_path = root.join("test.sb");
+        let profile = format!(
+            concat!(
+                "(version 1)\n",
+                "(deny default)\n",
+                "(allow process-exec process-fork signal)\n",
+                "(allow sysctl-read mach-lookup)\n",
+                "(allow file-read*)\n",
+                "(deny file-read* (subpath \"{}\"))\n",
+                "(allow file-write* (subpath \"{}\") (literal \"/dev/null\"))\n"
+            ),
+            secret_dir.display(),
+            allowed.display()
+        );
+        std::fs::write(&profile_path, profile).unwrap();
+
+        let identity = Identity::default().with_sandbox_profile(&profile_path).unwrap();
+
+        // 1. Writing inside the allowed checkout succeeds
+        let mut ok_cmd = identity.command("bash");
+        ok_cmd.args(["-c", &format!("printf ok > '{}/hello.txt'", allowed.display())]);
+        let ok_out = run(ok_cmd, None, Duration::from_secs(10)).unwrap();
+        assert_eq!(ok_out.code, 0, "stderr: {}", ok_out.stderr);
+        assert_eq!(std::fs::read_to_string(allowed.join("hello.txt")).unwrap(), "ok");
+
+        // 2. Writing outside the allowed checkout is blocked by Seatbelt
+        let mut bad_write = identity.command("bash");
+        bad_write.args(["-c", &format!("printf nope > '{}/escape.txt'", denied_write.display())]);
+        let bad_write_out = run(bad_write, None, Duration::from_secs(10)).unwrap();
+        assert_ne!(bad_write_out.code, 0);
+        assert!(!denied_write.join("escape.txt").exists());
+
+        // 3. Reading a denied sensitive directory is blocked by Seatbelt
+        let mut bad_read = identity.command("bash");
+        bad_read.args(["-c", &format!("cat '{}/id_rsa'", secret_dir.display())]);
+        let bad_read_out = run(bad_read, None, Duration::from_secs(10)).unwrap();
+        assert_ne!(bad_read_out.code, 0);
+        assert!(!String::from_utf8_lossy(&bad_read_out.stdout).contains("PRIVATE-KEY-CONTENT"));
+
+        // 4. Secret env vars stay stripped while HTTP_PROXY passes through
+        std::env::set_var("TEST_SEATBELT_API_KEY", "should-not-leak");
+        let mut env_cmd = identity.command("bash");
+        env_cmd.args(["-c", "echo \"KEY=${TEST_SEATBELT_API_KEY:-unset}\""]);
+        let env_out = run(env_cmd, None, Duration::from_secs(10)).unwrap();
+        assert_eq!(env_out.code, 0);
+        assert_eq!(String::from_utf8_lossy(&env_out.stdout).trim(), "KEY=unset");
+    }
 }

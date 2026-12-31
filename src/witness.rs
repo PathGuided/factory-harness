@@ -231,7 +231,7 @@ impl Session {
         };
         let part = self.new_part(&parent, "Witness".into());
         let folder = parent.join(format!("{}-probes", part.number));
-        let made = std::fs::create_dir(&folder).and_then(|()| match self.identity.0 {
+        let made = std::fs::create_dir(&folder).and_then(|()| match self.identity.user {
             Some((uid, gid)) => std::os::unix::fs::chown(&folder, Some(uid), Some(gid)),
             None => Ok(()),
         });
@@ -423,6 +423,7 @@ impl Session {
             Some(mount) => {
                 let mut inside = vec!["in-shell".into()];
                 inside.extend(self.shell_user_arg().map(Into::into));
+                inside.extend(self.sandbox_profile_args());
                 inside.push("--".into());
                 inside.extend(args);
                 layer::command(mount, &self.workspace.root, &self.workspace.objects()?, copy, &inside)?
