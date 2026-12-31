@@ -1,9 +1,10 @@
 //! Every program the harness starts: as the shell user, in its own process
 //! group, without credentials in its environment.
+use serde_json::Value;
 use std::ffi::{CStr, OsString};
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -11,12 +12,74 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+#[cfg(target_os = "linux")]
+const BUBBLEWRAP: &str = "/usr/bin/bwrap";
+
+/// Validated Linux bubblewrap sandbox specification.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BwrapSpec {
+    pub config_path: PathBuf,
+    pub home: PathBuf,
+    pub unshare_net: bool,
+    pub writable_paths: Vec<PathBuf>,
+    pub readonly_paths: Vec<PathBuf>,
+}
+
+impl BwrapSpec {
+    fn load(path: &Path) -> Result<Self, String> {
+        let meta = std::fs::metadata(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(format!("{} must be a non-empty regular file", path.display()));
+        }
+        let canonical = path.canonicalize().map_err(|error| format!("cannot canonicalize {}: {error}", path.display()))?;
+        let raw = std::fs::read_to_string(&canonical).map_err(|error| format!("cannot read {}: {error}", canonical.display()))?;
+        let parsed: Value =
+            serde_json::from_str(&raw).map_err(|error| format!("invalid bwrap config {}: {error}", canonical.display()))?;
+        let version = parsed["version"].as_u64().unwrap_or(0);
+        if version != 1 {
+            return Err(format!("unsupported bwrap config version {version} (expected 1)"));
+        }
+        let home = parsed["home"]
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| "bwrap config home must be an absolute path".to_string())?;
+        let unshare_net = parsed["unshare_net"].as_bool().unwrap_or(false);
+        let parse_paths = |key: &str| -> Result<Vec<PathBuf>, String> {
+            match &parsed[key] {
+                Value::Null => Ok(Vec::new()),
+                Value::Array(items) => items
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(PathBuf::from)
+                            .filter(|p| p.is_absolute())
+                            .ok_or_else(|| format!("bwrap config {key} entries must be absolute path strings"))
+                    })
+                    .collect(),
+                _ => Err(format!("bwrap config {key} must be an array")),
+            }
+        };
+        let writable_paths = parse_paths("writable_paths")?;
+        let readonly_paths = parse_paths("readonly_paths")?;
+        Ok(Self { config_path: canonical, home, unshare_net, writable_paths, readonly_paths })
+    }
+}
+
+/// OS-native process sandbox attached to an `Identity`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub enum Sandbox {
+    Seatbelt(&'static Path),
+    Bwrap(&'static BwrapSpec),
+}
 
 /// The user and optional OS sandbox profile that runs commands.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Identity {
     pub user: Option<(u32, u32)>,
-    pub sandbox_profile: Option<&'static Path>,
+    pub sandbox: Option<Sandbox>,
+    pub allow_env: &'static [String],
 }
 
 impl Identity {
@@ -29,7 +92,7 @@ impl Identity {
         if uid == 0 {
             return Err("the shell user must not be root".into());
         }
-        Ok(Self { user: Some((uid, gid)), sandbox_profile: None })
+        Ok(Self { user: Some((uid, gid)), sandbox: None, allow_env: &[] })
     }
 
     /// Attach a validated Seatbelt `.sb` profile (macOS only; fails closed on other platforms).
@@ -50,22 +113,70 @@ impl Identity {
             }
             let canonical = path.canonicalize().map_err(|error| format!("cannot canonicalize {}: {error}", path.display()))?;
             let interned = intern_path(canonical);
-            Ok(Self { sandbox_profile: Some(interned), ..self })
+            Ok(Self { sandbox: Some(Sandbox::Seatbelt(interned)), ..self })
         }
     }
 
-    /// CLI arguments to forward this sandbox profile to internal/subagent invocations.
-    pub fn sandbox_profile_args(&self) -> Vec<OsString> {
-        match self.sandbox_profile {
-            Some(path) => vec![OsString::from("--sandbox-profile"), path.as_os_str().to_os_string()],
-            None => Vec::new(),
+    /// Attach a validated Linux bubblewrap JSON config (Linux only; fails closed on other platforms).
+    pub fn with_sandbox_bwrap(self, path: &Path) -> Result<Self, String> {
+        let spec = BwrapSpec::load(path)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = spec;
+            return Err("requires Linux (/usr/bin/bwrap)".into());
         }
+        #[cfg(target_os = "linux")]
+        {
+            if !Path::new(BUBBLEWRAP).is_file() {
+                return Err(format!("{BUBBLEWRAP} is not available on this host"));
+            }
+            let interned = intern_bwrap(spec);
+            Ok(Self { sandbox: Some(Sandbox::Bwrap(interned)), ..self })
+        }
+    }
+
+    /// Allow specific opted-in environment variable names (e.g. scoped workspace test
+    /// credentials) through `hidden()` filtering. Hard-hidden harness/Git variables
+    /// (`OPENROUTER_API_KEY`, `FACTORY_OPENROUTER_URL`, `GIT_*`) are never allowed.
+    pub fn with_allow_env(self, names: &[String]) -> Self {
+        let mut normalized: Vec<String> = names
+            .iter()
+            .map(|n| n.trim().to_uppercase())
+            .filter(|n| !n.is_empty() && !hard_hidden(n))
+            .collect();
+        normalized.sort();
+        normalized.dedup();
+        if normalized.is_empty() {
+            return Self { allow_env: &[], ..self };
+        }
+        Self { allow_env: intern_allow_env(normalized), ..self }
+    }
+
+    fn is_allowed_env(&self, name: &str) -> bool {
+        let upper = name.to_uppercase();
+        self.allow_env.iter().any(|allowed| allowed == &upper)
+    }
+
+    /// CLI arguments to forward this sandbox profile and env allowlist to internal/subagent invocations.
+    pub fn sandbox_args(&self) -> Vec<OsString> {
+        let mut args = match self.sandbox {
+            Some(Sandbox::Seatbelt(path)) => vec![OsString::from("--sandbox-profile"), path.as_os_str().to_os_string()],
+            Some(Sandbox::Bwrap(spec)) => vec![OsString::from("--sandbox-bwrap"), spec.config_path.as_os_str().to_os_string()],
+            None => Vec::new(),
+        };
+        for name in self.allow_env {
+            args.push(OsString::from("--allow-env"));
+            args.push(OsString::from(name));
+        }
+        args
     }
 
     /// The environment for a command. It keeps credentials out of `env` output, and
     /// drops variables that point Git at another repository.
     pub fn env(&self) -> Vec<(String, String)> {
-        let mut env: Vec<_> = std::env::vars().filter(|(name, _)| !hidden(name)).collect();
+        let mut env: Vec<_> = std::env::vars()
+            .filter(|(name, _)| !hard_hidden(name) && (!hidden(name) || self.is_allowed_env(name)))
+            .collect();
         if let Some(home) = self.user.and_then(|(uid, _)| home_of(uid)) {
             env.retain(|(name, _)| name != "HOME" && !name.starts_with("XDG_"));
             env.push(("HOME".into(), home));
@@ -81,16 +192,32 @@ impl Identity {
 
     /// The same in the process group of this program, for one that only starts another.
     pub fn command_in_group(&self, program: &str) -> Command {
-        #[cfg(target_os = "macos")]
-        let mut command = if let Some(profile) = self.sandbox_profile {
-            let mut cmd = Command::new(SANDBOX_EXEC);
-            cmd.arg("-f").arg(profile).arg("--").arg(program);
-            cmd
-        } else {
-            Command::new(program)
+        let mut command = match self.sandbox {
+            #[cfg(target_os = "macos")]
+            Some(Sandbox::Seatbelt(profile)) => {
+                let mut cmd = Command::new(SANDBOX_EXEC);
+                cmd.arg("-f").arg(profile).arg("--").arg(program);
+                cmd
+            }
+            #[cfg(target_os = "linux")]
+            Some(Sandbox::Bwrap(spec)) => {
+                let mut cmd = Command::new(BUBBLEWRAP);
+                cmd.args(["--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
+                cmd.arg("--tmpfs").arg(&spec.home);
+                for ro in &spec.readonly_paths {
+                    cmd.arg("--ro-bind").arg(ro).arg(ro);
+                }
+                for rw in &spec.writable_paths {
+                    cmd.arg("--bind").arg(rw).arg(rw);
+                }
+                if spec.unshare_net {
+                    cmd.arg("--unshare-net");
+                }
+                cmd.arg("--").arg(program);
+                cmd
+            }
+            _ => Command::new(program),
         };
-        #[cfg(not(target_os = "macos"))]
-        let mut command = Command::new(program);
 
         command.env_clear().envs(self.env());
         if let Some((uid, gid)) = self.user {
@@ -102,7 +229,7 @@ impl Identity {
 }
 
 #[cfg(target_os = "macos")]
-fn intern_path(path: std::path::PathBuf) -> &'static Path {
+fn intern_path(path: PathBuf) -> &'static Path {
     static INTERNED: OnceLock<Mutex<Vec<&'static Path>>> = OnceLock::new();
     let mut table = INTERNED.get_or_init(|| Mutex::new(Vec::new())).lock().expect("sandbox profile lock");
     if let Some(&existing) = table.iter().find(|&&entry| entry == path.as_path()) {
@@ -113,9 +240,38 @@ fn intern_path(path: std::path::PathBuf) -> &'static Path {
     leaked
 }
 
+#[cfg(target_os = "linux")]
+fn intern_bwrap(spec: BwrapSpec) -> &'static BwrapSpec {
+    static INTERNED: OnceLock<Mutex<Vec<&'static BwrapSpec>>> = OnceLock::new();
+    let mut table = INTERNED.get_or_init(|| Mutex::new(Vec::new())).lock().expect("bwrap spec lock");
+    if let Some(&existing) = table.iter().find(|&&entry| *entry == spec) {
+        return existing;
+    }
+    let leaked: &'static BwrapSpec = Box::leak(Box::new(spec));
+    table.push(leaked);
+    leaked
+}
+
+fn intern_allow_env(names: Vec<String>) -> &'static [String] {
+    static INTERNED: OnceLock<Mutex<Vec<&'static [String]>>> = OnceLock::new();
+    let mut table = INTERNED.get_or_init(|| Mutex::new(Vec::new())).lock().expect("allow_env lock");
+    if let Some(&existing) = table.iter().find(|&&entry| entry == names.as_slice()) {
+        return existing;
+    }
+    let leaked: &'static [String] = Box::leak(names.into_boxed_slice());
+    table.push(leaked);
+    leaked
+}
+
+fn hard_hidden(name: &str) -> bool {
+    let upper = name.to_uppercase();
+    upper == "OPENROUTER_API_KEY" || upper == "FACTORY_OPENROUTER_URL" || upper.starts_with("GIT_")
+}
+
 fn hidden(name: &str) -> bool {
     let upper = name.to_uppercase();
-    ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIALS"].iter().any(|end| upper.ends_with(end)) || upper.starts_with("GIT_")
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIALS"].iter().any(|end| upper.ends_with(end))
+        || hard_hidden(name)
 }
 
 fn home_of(uid: u32) -> Option<String> {
@@ -334,12 +490,71 @@ mod tests {
         assert_ne!(bad_read_out.code, 0);
         assert!(!String::from_utf8_lossy(&bad_read_out.stdout).contains("PRIVATE-KEY-CONTENT"));
 
-        // 4. Secret env vars stay stripped while HTTP_PROXY passes through
+        // 4. Secret env vars and FACTORY_OPENROUTER_URL stay stripped from child processes
         std::env::set_var("TEST_SEATBELT_API_KEY", "should-not-leak");
+        std::env::set_var("FACTORY_OPENROUTER_URL", "http://127.0.0.1:4000/internal/inference/v1");
         let mut env_cmd = identity.command("bash");
-        env_cmd.args(["-c", "echo \"KEY=${TEST_SEATBELT_API_KEY:-unset}\""]);
+        env_cmd.args(["-c", "echo \"KEY=${TEST_SEATBELT_API_KEY:-unset} URL=${FACTORY_OPENROUTER_URL:-unset}\""]);
         let env_out = run(env_cmd, None, Duration::from_secs(10)).unwrap();
         assert_eq!(env_out.code, 0);
-        assert_eq!(String::from_utf8_lossy(&env_out.stdout).trim(), "KEY=unset");
+        assert_eq!(String::from_utf8_lossy(&env_out.stdout).trim(), "KEY=unset URL=unset");
+    }
+
+    #[test]
+    fn bwrap_spec_parses_and_validates_and_fails_closed_off_linux() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad = tmp.path().join("bad.json");
+        std::fs::write(&bad, r#"{"version": 2, "home": "/home/dev"}"#).unwrap();
+        assert!(BwrapSpec::load(&bad).is_err());
+
+        let relative = tmp.path().join("rel.json");
+        std::fs::write(&relative, r#"{"version": 1, "home": "relative/home"}"#).unwrap();
+        assert!(BwrapSpec::load(&relative).is_err());
+
+        let good = tmp.path().join("good.json");
+        std::fs::write(
+            &good,
+            r#"{"version": 1, "home": "/home/dev", "unshare_net": true, "writable_paths": ["/tmp/work"]}"#,
+        )
+        .unwrap();
+        let spec = BwrapSpec::load(&good).unwrap();
+        assert!(spec.unshare_net);
+        assert_eq!(spec.writable_paths, vec![PathBuf::from("/tmp/work")]);
+
+        #[cfg(not(target_os = "linux"))]
+        assert!(Identity::default().with_sandbox_bwrap(&good).is_err());
+    }
+
+    #[test]
+    fn allow_env_passes_opted_in_secret_while_keeping_hard_hidden_stripped() {
+        std::env::set_var("TEST_OPTED_IN_RUN_TOKEN", "allowed-run-value");
+        std::env::set_var("TEST_AMBIENT_SECRET_TOKEN", "ambient-must-stay-hidden");
+        std::env::set_var("TEST_GIT_CHECK_VAR", "ok");
+        std::env::set_var("GIT_FACTORY_HARNESS_TEST_ONLY", "git-must-stay-hidden");
+        std::env::set_var("FACTORY_OPENROUTER_URL", "http://127.0.0.1:4000/internal/inference/v1");
+
+        assert!(hard_hidden("OPENROUTER_API_KEY"));
+        assert!(hard_hidden("FACTORY_OPENROUTER_URL"));
+        assert!(hard_hidden("GIT_DIR"));
+        assert!(hard_hidden("GIT_FACTORY_HARNESS_TEST_ONLY"));
+
+        let identity = Identity::default().with_allow_env(&[
+            "TEST_OPTED_IN_RUN_TOKEN".into(),
+            "OPENROUTER_API_KEY".into(),
+            "FACTORY_OPENROUTER_URL".into(),
+            "GIT_FACTORY_HARNESS_TEST_ONLY".into(),
+        ]);
+
+        let env_map: std::collections::HashMap<String, String> = identity.env().into_iter().collect();
+        assert_eq!(env_map.get("TEST_OPTED_IN_RUN_TOKEN").map(String::as_str), Some("allowed-run-value"));
+        assert!(!env_map.contains_key("TEST_AMBIENT_SECRET_TOKEN"));
+        assert!(!env_map.contains_key("OPENROUTER_API_KEY"));
+        assert!(!env_map.contains_key("FACTORY_OPENROUTER_URL"));
+        assert!(!env_map.contains_key("GIT_FACTORY_HARNESS_TEST_ONLY"));
+
+        std::env::remove_var("TEST_OPTED_IN_RUN_TOKEN");
+        std::env::remove_var("TEST_AMBIENT_SECRET_TOKEN");
+        std::env::remove_var("TEST_GIT_CHECK_VAR");
+        std::env::remove_var("GIT_FACTORY_HARNESS_TEST_ONLY");
     }
 }

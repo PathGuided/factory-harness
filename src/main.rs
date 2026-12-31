@@ -129,6 +129,10 @@ enum Task {
         shell_user: Option<String>,
         #[arg(long)]
         sandbox_profile: Option<PathBuf>,
+        #[arg(long)]
+        sandbox_bwrap: Option<PathBuf>,
+        #[arg(long)]
+        allow_env: Vec<String>,
         #[arg(last = true)]
         args: Vec<std::ffi::OsString>,
     },
@@ -170,6 +174,12 @@ struct Options {
     /// Wrap commands and file tools in a macOS Seatbelt (.sb) sandbox profile
     #[arg(long)]
     sandbox_profile: Option<PathBuf>,
+    /// Wrap commands and file tools in a Linux bubblewrap JSON sandbox specification
+    #[arg(long)]
+    sandbox_bwrap: Option<PathBuf>,
+    /// Explicitly allow a secret-named environment variable (e.g. a scoped workspace test token) into tool commands. Repeat for several
+    #[arg(long, value_name = "NAME")]
+    allow_env: Vec<String>,
     /// Keep running when stdin closes or SIGHUP arrives, and read commands from <run-dir>/control.jsonl
     #[arg(long)]
     detached: bool,
@@ -245,8 +255,8 @@ fn main() {
         note(&layer::enter(checkout, git_objects, upper, args));
         std::process::exit(1);
     }
-    if let Task::InShell { shell_user, sandbox_profile, args } = &task {
-        note(&match build_identity(shell_user.as_deref(), sandbox_profile.as_deref()) {
+    if let Task::InShell { shell_user, sandbox_profile, sandbox_bwrap, allow_env, args } = &task {
+        note(&match build_identity(shell_user.as_deref(), sandbox_profile.as_deref(), sandbox_bwrap.as_deref(), allow_env) {
             Ok(identity) => {
                 let mut bash = identity.command_in_group("bash");
                 std::os::unix::process::CommandExt::exec(bash.args(args)).to_string()
@@ -357,19 +367,36 @@ fn limits(options: &Options) -> Result<(Limits, Identity), String> {
         probes: options.probes.clone(),
         decision_wait,
     };
-    let identity = build_identity(options.shell_user.as_deref(), options.sandbox_profile.as_deref())?;
+    let identity = build_identity(
+        options.shell_user.as_deref(),
+        options.sandbox_profile.as_deref(),
+        options.sandbox_bwrap.as_deref(),
+        &options.allow_env,
+    )?;
     Ok((limits, identity))
 }
 
-fn build_identity(shell_user: Option<&str>, sandbox_profile: Option<&Path>) -> Result<Identity, String> {
+fn build_identity(
+    shell_user: Option<&str>,
+    sandbox_profile: Option<&Path>,
+    sandbox_bwrap: Option<&Path>,
+    allow_env: &[String],
+) -> Result<Identity, String> {
+    if sandbox_profile.is_some() && sandbox_bwrap.is_some() {
+        return Err("Cannot combine --sandbox-profile and --sandbox-bwrap.".into());
+    }
     let identity = shell_user
         .map(Identity::parse)
         .transpose()
         .map_err(|error| format!("--shell-user: {error}."))?
-        .unwrap_or_default();
-    match sandbox_profile {
-        Some(path) => identity.with_sandbox_profile(path).map_err(|error| format!("--sandbox-profile: {error}.")),
-        None => Ok(identity),
+        .unwrap_or_default()
+        .with_allow_env(allow_env);
+    if let Some(path) = sandbox_profile {
+        identity.with_sandbox_profile(path).map_err(|error| format!("--sandbox-profile: {error}."))
+    } else if let Some(path) = sandbox_bwrap {
+        identity.with_sandbox_bwrap(path).map_err(|error| format!("--sandbox-bwrap: {error}."))
+    } else {
+        Ok(identity)
     }
 }
 

@@ -286,7 +286,7 @@ impl Session {
     }
 
     pub fn sandbox_profile_args(&self) -> Vec<std::ffi::OsString> {
-        self.identity.sandbox_profile_args()
+        self.identity.sandbox_args()
     }
 
     /// Make a layer or a copy at `path`.
@@ -423,12 +423,18 @@ impl Session {
     /// Where copies of the checkout go. The run folder can be out of reach for the shell user,
     /// so for them it is a folder that only the harness can change.
     pub fn place_for_copies(&self) -> Result<Option<tempfile::TempDir>, String> {
-        if self.identity.user.is_none() {
-            return Ok(None);
+        if self.identity.user.is_some() {
+            let dir = tempfile::tempdir_in("/tmp").map_err(|error| error.to_string())?;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).map_err(|error| error.to_string())?;
+            return Ok(Some(dir));
         }
-        let dir = tempfile::tempdir_in("/tmp").map_err(|error| error.to_string())?;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).map_err(|error| error.to_string())?;
-        Ok(Some(dir))
+        if self.identity.sandbox.is_some() {
+            // Put review/subagent copies inside TMPDIR (already writable in Seatbelt/bwrap)
+            // so <run_dir> stays write-protected from sandboxed child processes.
+            let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+            return Ok(Some(dir));
+        }
+        Ok(None)
     }
 }
 

@@ -1,34 +1,58 @@
-# Process Sandboxing (`--sandbox-profile`)
+# Process Sandboxing (`--sandbox-profile` & `--sandbox-bwrap`)
 
-`factory-harness` supports wrapping every model-controlled tool execution and helper command in a macOS Seatbelt (`.sb`) sandbox profile via `--sandbox-profile <PATH>` on `run` and `resume`.
+`factory-harness` supports wrapping every model-controlled tool execution and helper command in an OS-native process sandbox without requiring Docker Desktop or a VM:
+
+- **macOS:** `--sandbox-profile <PATH>` (Seatbelt `.sb` profile via `/usr/bin/sandbox-exec`)
+- **Linux:** `--sandbox-bwrap <PATH>` (validated JSON specification via `/usr/bin/bwrap`)
+
+Both flags are accepted on `run` and `resume` (mutually exclusive; each fails closed on unsupported platforms).
 
 ## How It Works
 
 Every command executed on behalf of a run — `bash`, `file-tool` (`read`, `edit`, `write`), verification checks, existing-test probes, Git workspace helpers, QuickJS/Modulator host commands, and `in-shell` — is spawned through `process::Identity::command_in_group` (`src/process.rs`).
 
-When `--sandbox-profile <PATH>` is supplied:
-
-1. **Fail-closed validation (`Identity::with_sandbox_profile`):**
-   - On macOS, verifies `/usr/bin/sandbox-exec` exists and `<PATH>` is a non-empty regular file, then canonicalizes its path.
-   - On non-macOS platforms, exits with an error rather than silently running unsandboxed.
+1. **Fail-closed validation (`Identity::with_sandbox_profile` / `Identity::with_sandbox_bwrap`):**
+   - Verifies the OS binary (`/usr/bin/sandbox-exec` on macOS, `/usr/bin/bwrap` on Linux) and validates the non-empty config file before starting the run.
+   - Exits with an error on mismatched OSes rather than silently running unsandboxed.
 2. **Per-command wrapping (no Seatbelt nesting):**
-   - `Identity::command_in_group` invokes `/usr/bin/sandbox-exec -f <profile> -- <program> <args...>` while preserving `env_clear()`, credential stripping (`*KEY`, `*TOKEN`, `*SECRET`, `*PASSWORD`, `*CREDENTIALS`, `GIT_*`), process-group isolation, and timeouts.
-   - Because Seatbelt wraps child tool commands rather than the outer `factory-harness` process, the trusted Rust coordinator retains access to `<run-dir>` (`events.jsonl`, `control.jsonl`), can authenticate to a local inference proxy via `FACTORY_OPENROUTER_URL`, and can propagate `--sandbox-profile` cleanly to subagents without hitting macOS's prohibition on nested `sandbox-exec` calls.
-3. **Subagent and witness propagation:**
-   - `subagents.rs` and `witness.rs` automatically forward `--sandbox-profile <PATH>` to child `factory-harness` and `in-shell` invocations.
+   - Wraps child tool processes rather than the outer `factory-harness` coordinator, preserving `env_clear()`, credential stripping (`*KEY`, `*TOKEN`, `*SECRET`, `*PASSWORD`, `*CREDENTIALS`, `GIT_*`, and `FACTORY_OPENROUTER_URL`), process-group isolation, and timeouts.
+   - Keeps the trusted Rust coordinator able to manage `<run-dir>` (`events.jsonl`, `control.jsonl`), call a host or cloud inference proxy via `FACTORY_OPENROUTER_URL`, and forward the sandbox flag cleanly to subagents and witnesses.
+3. **Sandboxed temporary review/subagent copies:**
+   - When a sandbox is active (`identity.sandbox.is_some()`), `place_for_copies()` creates temporary review and subagent copies inside `TMPDIR` (`std::env::temp_dir()`) instead of inside `<run-dir>`. That keeps `<run-dir>` root (`events.jsonl`, `control.jsonl`) completely write-protected from sandboxed child processes.
 
-## Required Writable Paths in a Profile
+## Linux `bubblewrap` JSON Schema (`--sandbox-bwrap`)
 
-A Seatbelt profile used with `factory-harness` should grant `file-write*` only to:
+```json
+{
+  "version": 1,
+  "home": "/home/developer",
+  "unshare_net": false,
+  "writable_paths": [
+    "/path/to/checkout",
+    "/path/to/run/workbench",
+    "/path/to/run/scratch",
+    "/path/to/run.sandbox/tmp",
+    "/path/to/cache"
+  ],
+  "readonly_paths": []
+}
+```
 
+Every path must be absolute. `factory-harness` mounts `/` read-only, mounts an empty `tmpfs` over `home` (hiding `~/.ssh`, `~/.aws`, `~/.pi`, credentials, etc.), bind-mounts `readonly_paths` read-only and `writable_paths` read-write, adds `--unshare-net` when `unshare_net` is `true`, and sets `--die-with-parent`.
+
+## Required Writable Paths in a Seatbelt Profile (`--sandbox-profile`)
+
+Grant `file-write*` only to:
 - The canonicalized checkout directory (`<checkout>`)
-- `<run-dir>/workbench` (builder workbench)
-- `<run-dir>/scratch` (subagent copies and witness probes)
-- The run's `TMPDIR` (and optional redirected build caches such as `MIX_HOME`, `HEX_HOME`, `CARGO_HOME`, `npm_config_cache`)
+- `<run-dir>/workbench` and `<run-dir>/scratch`
+- The run's `TMPDIR` (e.g., `<run-dir>.sandbox/tmp`, also used for isolated review/subagent copies)
+- Optional redirected build caches (`MIX_HOME`, `HEX_HOME`, `CARGO_HOME`, `npm_config_cache`)
 - `/dev/null`, `/dev/tty`, and `/dev/dtracehelper`
 
-Do **not** grant write access to `<run-dir>` itself so sandboxed commands cannot tamper with `events.jsonl`, `control.jsonl`, or the `.sb` profile file.
+Do **not** grant write access to `<run-dir>` itself so sandboxed commands cannot tamper with `events.jsonl` or `control.jsonl`.
 
-## Pairing With an Inference Proxy
+## Pairing With an Inference Proxy & Scoped Workspace Secrets
 
-`factory-harness` reads `FACTORY_OPENROUTER_URL` (`src/openrouter.rs`, defaulting to `https://openrouter.ai/api/v1`) and authenticates with `OPENROUTER_API_KEY`. Pointing `FACTORY_OPENROUTER_URL` at a host-side or cloud credential-injecting proxy and passing a short-lived opaque lease token in `OPENROUTER_API_KEY` ensures raw provider keys never enter `factory-harness` or its child processes.
+`factory-harness` reads `FACTORY_OPENROUTER_URL` (`src/openrouter.rs`, defaulting to `https://openrouter.ai/api/v1`) and authenticates with `OPENROUTER_API_KEY`. Pointing `FACTORY_OPENROUTER_URL` at a host-side or cloud credential-injecting proxy and passing a short-lived opaque lease token in `OPENROUTER_API_KEY` ensures raw provider keys never enter `factory-harness`, and `process.rs` strips both `OPENROUTER_API_KEY` and `FACTORY_OPENROUTER_URL` from all child tool environments.
+
+To expose a specifically opted-in test/workspace secret whose name ends in `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, or `CREDENTIALS` to tool commands without relaxing ambient host stripping, pass `--allow-env <NAME>` (repeatable). `OPENROUTER_API_KEY`, `FACTORY_OPENROUTER_URL`, and `GIT_*` remain unconditionally blocked even if passed to `--allow-env`.
