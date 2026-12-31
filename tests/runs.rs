@@ -857,6 +857,52 @@ fn as_process_1_the_harness_collects_ended_programs_and_stops_on_a_signal() {
 
 const SUBAGENTS: [&str; 2] = ["--subagents", "3"];
 
+// cargo test --test runs subagent_uses_the_parent_proxy_and_keeps_it_out_of_tool_environments
+#[test]
+fn subagent_uses_the_parent_proxy_and_keeps_it_out_of_tool_environments() {
+    let (_root, project, provider) = setup(vec![
+        delegate(&["first"]),
+        part(
+            "first",
+            bash(
+                r#"test -z "$OPENROUTER_API_KEY$FACTORY_OPENROUTER_URL$OTHER_SECRET" &&
+            test "$WORKSPACE_TOKEN" = scoped && echo goodbye > greeting.txt"#,
+            ),
+        ),
+        part("first", Reply::Text("Done.")),
+        Reply::Text("Done."),
+    ]);
+    let args = ["run", "../spec.md", "--model", "example/model", "--run-dir", "../run", "--subagents", "1"];
+    let mut command = project.command(&provider, &project.checkout(), &args);
+    command.env("WORKSPACE_TOKEN", "scoped").env("OTHER_SECRET", "hidden");
+    for name in ["WORKSPACE_TOKEN", "OPENROUTER_API_KEY", "FACTORY_OPENROUTER_URL"] {
+        command.args(["--allow-env", name]);
+    }
+    let (code, result) = Run::spawn(command).end();
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(project.read("checkout/greeting.txt"), "goodbye\n", "{result}");
+}
+
+// cargo test --test runs sandboxed_subagent_can_copy_without_writing_to_the_run_folder
+#[cfg(target_os = "macos")]
+#[test]
+fn sandboxed_subagent_can_copy_without_writing_to_the_run_folder() {
+    let (_root, project, provider) =
+        setup(vec![delegate(&["first"]), part("first", edit()), part("first", Reply::Text("Changed the greeting.")), Reply::Text("Done.")]);
+    let profile = project.root.join("tool.sb");
+    let tmp = project.root.join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    std::fs::write(&profile, format!("(version 1)\n(allow default)\n(deny file-write* (subpath \"{}\"))\n", project.run_dir().display()))
+        .unwrap();
+    let args = ["run", "../spec.md", "--model", "example/model", "--run-dir", "../run", "--subagents", "1"];
+    let mut command = project.command(&provider, &project.checkout(), &args);
+    command.arg("--sandbox-profile").arg(profile).env("TMPDIR", &tmp);
+    let (code, result) = Run::spawn(command).end();
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(project.read("checkout/greeting.txt"), "goodbye\n", "{result}");
+    assert!(project.run_dir().join("subagents/1/events.jsonl").is_file());
+}
+
 #[test]
 fn subagents_work_at_the_same_time_and_their_changes_are_merged() {
     // Each waits for the other, so this ends only if they overlap.

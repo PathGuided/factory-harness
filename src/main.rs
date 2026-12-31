@@ -127,6 +127,12 @@ enum Task {
     InShell {
         #[arg(long)]
         shell_user: Option<String>,
+        #[arg(long)]
+        sandbox_profile: Option<PathBuf>,
+        #[arg(long)]
+        sandbox_bwrap: Option<PathBuf>,
+        #[arg(long)]
+        allow_env: Vec<String>,
         #[arg(last = true)]
         args: Vec<std::ffi::OsString>,
     },
@@ -136,6 +142,12 @@ enum Task {
         commit: String,
         #[arg(long)]
         shell_user: Option<String>,
+        #[arg(long)]
+        sandbox_profile: Option<PathBuf>,
+        #[arg(long)]
+        sandbox_bwrap: Option<PathBuf>,
+        #[arg(long)]
+        allow_env: Vec<String>,
     },
 }
 
@@ -165,6 +177,15 @@ struct Options {
     /// Run commands and file tools as <uid>:<gid>. Needs root
     #[arg(long)]
     shell_user: Option<String>,
+    /// Wrap commands and file tools in a macOS Seatbelt (.sb) sandbox profile
+    #[arg(long)]
+    sandbox_profile: Option<PathBuf>,
+    /// Wrap commands and file tools in a Linux bubblewrap JSON sandbox specification
+    #[arg(long)]
+    sandbox_bwrap: Option<PathBuf>,
+    /// Explicitly allow a secret-named environment variable (e.g. a scoped workspace test token) into tool commands. Repeat for several
+    #[arg(long, value_name = "NAME")]
+    allow_env: Vec<String>,
     /// Keep running when stdin closes or SIGHUP arrives, and read commands from <run-dir>/control.jsonl
     #[arg(long)]
     detached: bool,
@@ -240,26 +261,33 @@ fn main() {
         note(&layer::enter(checkout, git_objects, upper, args));
         std::process::exit(1);
     }
-    if let Task::InShell { shell_user, args } = &task {
-        note(&match shell_user.as_deref().map(Identity::parse).transpose() {
+    if let Task::InShell { shell_user, sandbox_profile, sandbox_bwrap, allow_env, args } = &task {
+        note(&match build_identity(shell_user.as_deref(), sandbox_profile.as_deref(), sandbox_bwrap.as_deref(), allow_env) {
             Ok(identity) => {
-                let mut bash = identity.unwrap_or_default().command_in_group("bash");
+                let mut bash = identity.command_in_group("bash");
                 std::os::unix::process::CommandExt::exec(bash.args(args)).to_string()
             }
             Err(problem) => problem,
         });
         std::process::exit(126);
     }
-    if let Task::CheckLayer { commit, shell_user } = &task {
-        let problem = check_layer(commit, shell_user.as_deref()).err();
+    if let Task::CheckLayer { commit, shell_user, sandbox_profile, sandbox_bwrap, allow_env } = &task {
+        let problem = build_identity(shell_user.as_deref(), sandbox_profile.as_deref(), sandbox_bwrap.as_deref(), allow_env)
+            .and_then(|identity| check_layer(commit, identity))
+            .err();
         problem.iter().for_each(|problem| note(problem));
         std::process::exit(problem.is_some() as i32);
     }
     if matches!(&task, Task::Run { options, .. } if options.part_of.is_some()) {
-        // It comes this way because others can read the environment of a program such as bubblewrap.
-        let mut key = String::new();
-        let _ = std::io::stdin().read_line(&mut key);
-        std::env::set_var("OPENROUTER_API_KEY", key.trim());
+        // Neither the key nor the proxy URL belongs in a layer launcher's environment.
+        let mut connection = String::new();
+        let _ = std::io::stdin().read_line(&mut connection);
+        let Ok([key, url]) = serde_json::from_str::<[String; 2]>(&connection) else {
+            note("Missing inference settings from the parent run.");
+            std::process::exit(1);
+        };
+        std::env::set_var("OPENROUTER_API_KEY", key);
+        std::env::set_var("FACTORY_OPENROUTER_URL", url);
     }
     if matches!(&task, Task::Run { options, .. } if options.detached && options.part_of.is_none())
         || matches!(&task, Task::Resume { options, .. } if options.detached)
@@ -352,8 +380,37 @@ fn limits(options: &Options) -> Result<(Limits, Identity), String> {
         probes: options.probes.clone(),
         decision_wait,
     };
-    let identity = options.shell_user.as_deref().map(Identity::parse).transpose().map_err(|error| format!("--shell-user: {error}."))?;
-    Ok((limits, identity.unwrap_or_default()))
+    let identity = build_identity(
+        options.shell_user.as_deref(),
+        options.sandbox_profile.as_deref(),
+        options.sandbox_bwrap.as_deref(),
+        &options.allow_env,
+    )?;
+    Ok((limits, identity))
+}
+
+fn build_identity(
+    shell_user: Option<&str>,
+    sandbox_profile: Option<&Path>,
+    sandbox_bwrap: Option<&Path>,
+    allow_env: &[String],
+) -> Result<Identity, String> {
+    if sandbox_profile.is_some() && sandbox_bwrap.is_some() {
+        return Err("Cannot combine --sandbox-profile and --sandbox-bwrap.".into());
+    }
+    let identity = shell_user
+        .map(Identity::parse)
+        .transpose()
+        .map_err(|error| format!("--shell-user: {error}."))?
+        .unwrap_or_default()
+        .with_allow_env(allow_env);
+    if let Some(path) = sandbox_profile {
+        identity.with_sandbox_profile(path).map_err(|error| format!("--sandbox-profile: {error}."))
+    } else if let Some(path) = sandbox_bwrap {
+        identity.with_sandbox_bwrap(path).map_err(|error| format!("--sandbox-bwrap: {error}."))
+    } else {
+        Ok(identity)
+    }
 }
 
 struct Models {
@@ -375,8 +432,7 @@ async fn connect(model: &Model, review_model: &Model, others: [Option<&Model>; 2
     Ok((client, [offer, review_offer]))
 }
 
-fn check_layer(commit: &str, shell_user: Option<&str>) -> Result<(), String> {
-    let identity = shell_user.map(Identity::parse).transpose()?.unwrap_or_default();
+fn check_layer(commit: &str, identity: Identity) -> Result<(), String> {
     let workspace = Workspace::open(&cwd()?, identity, "check")?;
     if workspace.head()? != commit {
         return Err("The layer shows the Git data of the checkout.".into());
@@ -449,7 +505,7 @@ async fn start(
     let text = |error: std::io::Error| format!("Cannot use {}: {error}", run_dir.display());
     // A separate shell user needs search permission through newly created parents.
     // Leave existing operator directories alone.
-    let mode = if identity.0.is_some() { 0o711 } else { 0o700 };
+    let mode = if identity.user.is_some() { 0o711 } else { 0o700 };
     std::fs::DirBuilder::new().recursive(true).mode(mode).create(&run_dir).map_err(text)?;
     let run_dir = run_dir.canonicalize().map_err(text)?;
     if run_dir.starts_with(&workspace.root) {
@@ -640,7 +696,7 @@ fn builder_workbench(run_dir: &Path, identity: Identity) -> Result<Option<PathBu
     if path.is_symlink() {
         return Err(format!("{} must be a directory, not a symlink.", path.display()));
     }
-    if let Some((uid, gid)) = identity.0 {
+    if let Some((uid, gid)) = identity.user {
         let mut test = identity.command("test");
         test.arg("-x").arg(run_dir);
         if !process::run(test, None, Duration::from_secs(60)).is_ok_and(|run| run.code == 0) {
@@ -669,7 +725,7 @@ fn assemble(
 ) -> Result<Session, String> {
     let scratch = run_dir.join("scratch");
     std::fs::create_dir_all(&scratch).map_err(|error| format!("Cannot create {}: {error}", scratch.display()))?;
-    if identity.0.is_some() {
+    if identity.user.is_some() {
         for (path, mode) in [(&run_dir, 0o711), (&scratch, 0o755)] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| error.to_string())?;
         }
