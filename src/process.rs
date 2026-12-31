@@ -33,8 +33,7 @@ impl BwrapSpec {
         }
         let canonical = path.canonicalize().map_err(|error| format!("cannot canonicalize {}: {error}", path.display()))?;
         let raw = std::fs::read_to_string(&canonical).map_err(|error| format!("cannot read {}: {error}", canonical.display()))?;
-        let parsed: Value =
-            serde_json::from_str(&raw).map_err(|error| format!("invalid bwrap config {}: {error}", canonical.display()))?;
+        let parsed: Value = serde_json::from_str(&raw).map_err(|error| format!("invalid bwrap config {}: {error}", canonical.display()))?;
         let version = parsed["version"].as_u64().unwrap_or(0);
         if version != 1 {
             return Err(format!("unsupported bwrap config version {version} (expected 1)"));
@@ -44,7 +43,11 @@ impl BwrapSpec {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .ok_or_else(|| "bwrap config home must be an absolute path".to_string())?;
-        let unshare_net = parsed["unshare_net"].as_bool().unwrap_or(false);
+        let unshare_net = match parsed.get("unshare_net") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err("bwrap config unshare_net must be a boolean".into()),
+        };
         let parse_paths = |key: &str| -> Result<Vec<PathBuf>, String> {
             match &parsed[key] {
                 Value::Null => Ok(Vec::new()),
@@ -139,11 +142,8 @@ impl Identity {
     /// credentials) through `hidden()` filtering. Hard-hidden harness/Git variables
     /// (`OPENROUTER_API_KEY`, `FACTORY_OPENROUTER_URL`, `GIT_*`) are never allowed.
     pub fn with_allow_env(self, names: &[String]) -> Self {
-        let mut normalized: Vec<String> = names
-            .iter()
-            .map(|n| n.trim().to_uppercase())
-            .filter(|n| !n.is_empty() && !hard_hidden(n))
-            .collect();
+        let mut normalized: Vec<String> =
+            names.iter().map(|n| n.trim().to_uppercase()).filter(|n| !n.is_empty() && !hard_hidden(n)).collect();
         normalized.sort();
         normalized.dedup();
         if normalized.is_empty() {
@@ -174,9 +174,8 @@ impl Identity {
     /// The environment for a command. It keeps credentials out of `env` output, and
     /// drops variables that point Git at another repository.
     pub fn env(&self) -> Vec<(String, String)> {
-        let mut env: Vec<_> = std::env::vars()
-            .filter(|(name, _)| !hard_hidden(name) && (!hidden(name) || self.is_allowed_env(name)))
-            .collect();
+        let mut env: Vec<_> =
+            std::env::vars().filter(|(name, _)| !hard_hidden(name) && (!hidden(name) || self.is_allowed_env(name))).collect();
         if let Some(home) = self.user.and_then(|(uid, _)| home_of(uid)) {
             env.retain(|(name, _)| name != "HOME" && !name.starts_with("XDG_"));
             env.push(("HOME".into(), home));
@@ -208,7 +207,9 @@ impl Identity {
                     cmd.arg("--ro-bind").arg(ro).arg(ro);
                 }
                 for rw in &spec.writable_paths {
-                    cmd.arg("--bind").arg(rw).arg(rw);
+                    // Early Git checks precede the run's scratch and workbench directories.
+                    // Missing paths stay under the read-only root until a later invocation.
+                    cmd.arg("--bind-try").arg(rw).arg(rw);
                 }
                 if spec.unshare_net {
                     cmd.arg("--unshare-net");
@@ -270,8 +271,7 @@ fn hard_hidden(name: &str) -> bool {
 
 fn hidden(name: &str) -> bool {
     let upper = name.to_uppercase();
-    ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIALS"].iter().any(|end| upper.ends_with(end))
-        || hard_hidden(name)
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIALS"].iter().any(|end| upper.ends_with(end)) || hard_hidden(name)
 }
 
 fn home_of(uid: u32) -> Option<String> {
@@ -511,12 +511,13 @@ mod tests {
         std::fs::write(&relative, r#"{"version": 1, "home": "relative/home"}"#).unwrap();
         assert!(BwrapSpec::load(&relative).is_err());
 
+        std::fs::write(&bad, r#"{"version": 1, "home": "/home/dev", "unshare_net": "true"}"#).unwrap();
+        assert!(BwrapSpec::load(&bad).unwrap_err().contains("unshare_net"));
+        std::fs::write(&bad, r#"{"version": 1, "home": "/home/dev"}"#).unwrap();
+        assert!(!BwrapSpec::load(&bad).unwrap().unshare_net);
+
         let good = tmp.path().join("good.json");
-        std::fs::write(
-            &good,
-            r#"{"version": 1, "home": "/home/dev", "unshare_net": true, "writable_paths": ["/tmp/work"]}"#,
-        )
-        .unwrap();
+        std::fs::write(&good, r#"{"version": 1, "home": "/home/dev", "unshare_net": true, "writable_paths": ["/tmp/work"]}"#).unwrap();
         let spec = BwrapSpec::load(&good).unwrap();
         assert!(spec.unshare_net);
         assert_eq!(spec.writable_paths, vec![PathBuf::from("/tmp/work")]);

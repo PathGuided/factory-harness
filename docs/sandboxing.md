@@ -40,6 +40,8 @@ Every command executed on behalf of a run — `bash`, `file-tool` (`read`, `edit
 
 Every path must be absolute. `factory-harness` mounts `/` read-only, mounts an empty `tmpfs` over `home` (hiding `~/.ssh`, `~/.aws`, `~/.pi`, credentials, etc.), bind-mounts `readonly_paths` read-only and `writable_paths` read-write, adds `--unshare-net` when `unshare_net` is `true`, and sets `--die-with-parent`.
 
+The optional `unshare_net` field defaults to `false` and must be a boolean when supplied. Writable paths that do not exist yet are skipped for that command. This lets the first Git checks run before the harness creates the workbench and scratch directories. Set `TMPDIR` to an existing writable directory in the sandbox. If you use `--shell-user`, that user must also be able to traverse it.
+
 ## Required Writable Paths in a Seatbelt Profile (`--sandbox-profile`)
 
 Grant `file-write*` only to:

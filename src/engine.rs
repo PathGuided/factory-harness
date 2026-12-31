@@ -281,7 +281,7 @@ fn host<'js>(ctx: &Ctx<'js>, identity: Identity, cwd: &Path) -> rquickjs::Result
         let path = Path::new(&path);
         let workbench = workbench.as_deref().map(Path::new).filter(|dir| path.starts_with(dir));
         let root = workbench.unwrap_or(&checkout);
-        if identity.user.is_none() {
+        if identity.user.is_none() && identity.sandbox.is_none() {
             return reply(crate::tools::preview(root, path));
         }
         let input = serde_json::json!({ "path": path });

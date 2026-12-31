@@ -142,6 +142,12 @@ enum Task {
         commit: String,
         #[arg(long)]
         shell_user: Option<String>,
+        #[arg(long)]
+        sandbox_profile: Option<PathBuf>,
+        #[arg(long)]
+        sandbox_bwrap: Option<PathBuf>,
+        #[arg(long)]
+        allow_env: Vec<String>,
     },
 }
 
@@ -265,16 +271,23 @@ fn main() {
         });
         std::process::exit(126);
     }
-    if let Task::CheckLayer { commit, shell_user } = &task {
-        let problem = check_layer(commit, shell_user.as_deref()).err();
+    if let Task::CheckLayer { commit, shell_user, sandbox_profile, sandbox_bwrap, allow_env } = &task {
+        let problem = build_identity(shell_user.as_deref(), sandbox_profile.as_deref(), sandbox_bwrap.as_deref(), allow_env)
+            .and_then(|identity| check_layer(commit, identity))
+            .err();
         problem.iter().for_each(|problem| note(problem));
         std::process::exit(problem.is_some() as i32);
     }
     if matches!(&task, Task::Run { options, .. } if options.part_of.is_some()) {
-        // It comes this way because others can read the environment of a program such as bubblewrap.
-        let mut key = String::new();
-        let _ = std::io::stdin().read_line(&mut key);
-        std::env::set_var("OPENROUTER_API_KEY", key.trim());
+        // Neither the key nor the proxy URL belongs in a layer launcher's environment.
+        let mut connection = String::new();
+        let _ = std::io::stdin().read_line(&mut connection);
+        let Ok([key, url]) = serde_json::from_str::<[String; 2]>(&connection) else {
+            note("Missing inference settings from the parent run.");
+            std::process::exit(1);
+        };
+        std::env::set_var("OPENROUTER_API_KEY", key);
+        std::env::set_var("FACTORY_OPENROUTER_URL", url);
     }
     if matches!(&task, Task::Run { options, .. } if options.detached && options.part_of.is_none())
         || matches!(&task, Task::Resume { options, .. } if options.detached)
@@ -419,8 +432,7 @@ async fn connect(model: &Model, review_model: &Model, others: [Option<&Model>; 2
     Ok((client, [offer, review_offer]))
 }
 
-fn check_layer(commit: &str, shell_user: Option<&str>) -> Result<(), String> {
-    let identity = shell_user.map(Identity::parse).transpose()?.unwrap_or_default();
+fn check_layer(commit: &str, identity: Identity) -> Result<(), String> {
     let workspace = Workspace::open(&cwd()?, identity, "check")?;
     if workspace.head()? != commit {
         return Err("The layer shows the Git data of the checkout.".into());

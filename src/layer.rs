@@ -30,7 +30,14 @@ pub fn work(upper: &Path) -> PathBuf {
 }
 
 /// Run this program with `args` on the checkout with the layer `upper` over it.
-pub fn command(mount: Mount, checkout: &Path, git_objects: &Path, upper: &Path, args: &[OsString]) -> Result<Command, String> {
+pub fn command(
+    mount: Mount,
+    checkout: &Path,
+    git_objects: &Path,
+    upper: &Path,
+    args: &[OsString],
+    identity: Identity,
+) -> Result<Command, String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let (work, objects) = (work(upper), objects(upper));
     let mut command;
@@ -48,7 +55,9 @@ pub fn command(mount: Mount, checkout: &Path, git_objects: &Path, upper: &Path, 
         }
     }
     // Bubblewrap stays, and other programs of the same user can read its environment.
-    command.env_clear().envs(Identity::default().env()).current_dir(checkout);
+    // Keep the coordinator's HOME until it launches tools as the shell user.
+    let coordinator = Identity { user: None, ..identity };
+    command.env_clear().envs(coordinator.env()).current_dir(checkout);
     Ok(command)
 }
 

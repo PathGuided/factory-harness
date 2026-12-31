@@ -426,7 +426,7 @@ impl Session {
                 inside.extend(self.sandbox_profile_args());
                 inside.push("--".into());
                 inside.extend(args);
-                layer::command(mount, &self.workspace.root, &self.workspace.objects()?, copy, &inside)?
+                layer::command(mount, &self.workspace.root, &self.workspace.objects()?, copy, &inside, self.identity)?
             }
             None => {
                 let mut command = self.identity.command("bash");

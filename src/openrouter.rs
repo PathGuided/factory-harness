@@ -45,7 +45,7 @@ fn failure(reason: impl Into<String>, retry: bool) -> Failure {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
-    url: String,
+    pub url: String,
     pub key: String,
 }
 

@@ -234,11 +234,19 @@ impl Session {
         std::fs::create_dir_all(&parent)
             .and_then(|()| std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o711)))
             .map_err(|error| error.to_string())?;
-        // The shell user must be able to reach the files.
-        let mut reach = self.identity.command("test");
-        reach.arg("-x").arg(&parent);
-        let reachable = process::run(reach, None, CHECK).is_ok_and(|run| run.code == 0);
-        let copies = if reachable { None } else { self.place_for_copies()? };
+        // Sandboxes can traverse the run folder but cannot write copies there.
+        let copies = if self.identity.sandbox.is_some() {
+            self.place_for_copies()?
+        } else {
+            let mut reach = self.identity.command("test");
+            reach.arg("-x").arg(&parent);
+            let reachable = process::run(reach, None, CHECK).is_ok_and(|run| run.code == 0);
+            if reachable {
+                None
+            } else {
+                self.place_for_copies()?
+            }
+        };
         Ok((copies.as_ref().map_or(parent, |dir| dir.path().into()), copies))
     }
 
@@ -269,9 +277,10 @@ impl Session {
         self.workspace.layer(&Snapshot { head: start.commit.clone(), ..start.clone() }, path)?;
         let mut args = vec!["check-layer".into(), start.commit.clone().into()];
         args.extend(self.shell_user_arg().map(Into::into));
+        args.extend(self.sandbox_profile_args());
         let mut problems = vec![];
         for mount in [Mount::Own, Mount::Bubblewrap] {
-            let check = layer::command(mount, &self.workspace.root, &self.workspace.objects()?, path, &args)?;
+            let check = layer::command(mount, &self.workspace.root, &self.workspace.objects()?, path, &args, self.identity)?;
             match process::run(check, None, CHECK) {
                 Ok(run) if run.code == 0 => return Ok(mount),
                 Ok(run) => problems.push(run.stderr.trim().lines().last().unwrap_or("It failed.").to_string()),
@@ -324,10 +333,10 @@ impl Session {
         }
         let args: Vec<_> = command.get_args().map(Into::into).collect();
         let mut command = match mount {
-            Some(mount) => layer::command(mount, root, &self.workspace.objects()?, &part.copy, &args)?,
+            Some(mount) => layer::command(mount, root, &self.workspace.objects()?, &part.copy, &args, self.identity)?,
             None => {
                 let mut command = std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
-                command.args(&args).current_dir(&part.copy).env_remove("OPENROUTER_API_KEY");
+                command.args(&args).current_dir(&part.copy).env_remove("OPENROUTER_API_KEY").env_remove("FACTORY_OPENROUTER_URL");
                 self.workspace.python_path(&mut command, &part.copy);
                 command
             }
@@ -345,7 +354,8 @@ impl Session {
         }
         let mut input = child.stdin.take().expect("piped stdin");
         // If it has already ended, that shows when it is waited for.
-        let _ = input.write_all(format!("{}\n", self.client.key).as_bytes()).await;
+        let connection = json!([self.client.key, self.client.url]);
+        let _ = input.write_all(format!("{connection}\n").as_bytes()).await;
         // Drain stderr concurrently, but keep ownership of the child until it is reaped.
         let mut stderr = child.stderr.take().expect("piped stderr");
         let errors = tokio::spawn(async move {
@@ -423,18 +433,18 @@ impl Session {
     /// Where copies of the checkout go. The run folder can be out of reach for the shell user,
     /// so for them it is a folder that only the harness can change.
     pub fn place_for_copies(&self) -> Result<Option<tempfile::TempDir>, String> {
+        let dir = if self.identity.sandbox.is_some() {
+            tempfile::tempdir()
+        } else if self.identity.user.is_some() {
+            tempfile::tempdir_in("/tmp")
+        } else {
+            return Ok(None);
+        }
+        .map_err(|error| error.to_string())?;
         if self.identity.user.is_some() {
-            let dir = tempfile::tempdir_in("/tmp").map_err(|error| error.to_string())?;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).map_err(|error| error.to_string())?;
-            return Ok(Some(dir));
         }
-        if self.identity.sandbox.is_some() {
-            // Put review/subagent copies inside TMPDIR (already writable in Seatbelt/bwrap)
-            // so <run_dir> stays write-protected from sandboxed child processes.
-            let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-            return Ok(Some(dir));
-        }
-        Ok(None)
+        Ok(Some(dir))
     }
 }
 
